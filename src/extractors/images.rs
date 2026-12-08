@@ -556,8 +556,10 @@ impl PdfImage {
                     jpeg_data.len(),
                     &jpeg_data[..min(jpeg_data.len(), 16)]
                 );
-                image::load_from_memory(jpeg_data)
+                // ── pdf_manipulator patch: the format is known, so no codec is chosen by sniffing ──
+                image::load_from_memory_with_format(jpeg_data, image::ImageFormat::Jpeg)
                     .map_err(|e| Error::Decode(format!("Failed to decode JPEG: {}", e)))
+                // ── end pdf_manipulator patch ──
             },
             ImageData::Raw { pixels, format } => {
                 if self.bits_per_component == 1

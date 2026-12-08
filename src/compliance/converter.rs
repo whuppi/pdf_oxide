@@ -1457,7 +1457,9 @@ impl PdfAConverter {
                     };
 
                 // Decode PNG to raw RGB bytes so we can embed as a /ColorSpace /DeviceRGB image.
-                let img = match image::load_from_memory(&rendered.data) {
+                // ── pdf_manipulator patch: the render is a PNG, so no codec is chosen by sniffing ──
+                let img = match image::load_from_memory_with_format(&rendered.data, image::ImageFormat::Png) {
+                    // ── end pdf_manipulator patch ──
                     Ok(i) => i.to_rgb8(),
                     Err(_) => continue,
                 };
