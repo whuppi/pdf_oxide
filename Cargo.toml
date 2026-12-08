@@ -189,7 +189,9 @@ unicode-bidi = { version = "0.3", default-features = false }
 unicode-normalization = "0.1"                                # NFC composition of overlapping combining marks emitted as separate glyph runs (e.g. "´" + "E" → "É")
 
 # Image processing
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff"] }
+# ── pdf_manipulator patch: no TIFF codec, the API accepts PNG and JPEG only ──
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# ── end pdf_manipulator patch ──
 # ── pdf_manipulator patch: the render path writes PNG rows through png::StreamWriter ──
 png = "0.18"
 # ── end pdf_manipulator patch ──

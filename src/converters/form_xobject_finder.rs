@@ -349,7 +349,9 @@ pub fn rasterize_form_and_inline_regions(
         Ok(i) => i,
         Err(_) => return Vec::new(),
     };
-    let full_img = match image::load_from_memory(&full.data) {
+    // ── pdf_manipulator patch: the render is a PNG, so no codec is chosen by sniffing ──
+    let full_img = match image::load_from_memory_with_format(&full.data, image::ImageFormat::Png) {
+        // ── end pdf_manipulator patch ──
         Ok(i) => i,
         Err(_) => return Vec::new(),
     };

@@ -302,7 +302,9 @@ impl BarcodeGenerator {
             .generate(&encoded)
             .map_err(|e| Error::Barcode(format!("Image generation error: {}", e)))?;
 
-        if let Ok(img) = image::load_from_memory(&png_bytes) {
+        // ── pdf_manipulator patch: the generator writes a PNG, so no codec is chosen by sniffing ──
+        if let Ok(img) = image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png) {
+            // ── end pdf_manipulator patch ──
             let scaled = img.resize_exact(
                 options.width,
                 options.height,
