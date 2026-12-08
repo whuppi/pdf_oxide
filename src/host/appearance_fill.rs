@@ -238,7 +238,7 @@ fn embed_fonts(
                     &HashMap::new(),
                 )
                 .map_err(|e| format!("Font '{base}' cannot be embedded: {e}"))?;
-                let built = retrofit(face, &codes, &mut || editor.alloc_id())
+                let built = retrofit(&face, &codes, &mut || editor.alloc_id())
                     .map_err(|e| format!("Font '{base}' cannot be embedded: {e}"))?;
                 for (object_id, object) in built.objects {
                     editor.insert_modified(object_id, object);
