@@ -77,11 +77,10 @@ pub(crate) fn with_cmap(font: &[u8], cmap: &[u8]) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
-    const SANS: &[u8] = include_bytes!("../../compliance/fonts/LiberationSans-Regular.ttf");
-
     fn subset_of_sans() -> Vec<u8> {
+        let sans = super::super::faces::standard_text_face("Helvetica").unwrap();
         let used = std::collections::BTreeSet::from([36u16, 37, 38]);
-        crate::fonts::subset_font_bytes(SANS, 0, &used).unwrap().0
+        crate::fonts::subset_font_bytes(&sans, 0, &used).unwrap().0
     }
 
     #[test]

@@ -1004,7 +1004,7 @@ impl PdfAConverter {
             }
             let index = match made.iter().position(|(known, _)| *known == codes) {
                 Some(index) => index,
-                None => match retrofit(face, &codes, &mut || editor.alloc_id()) {
+                None => match retrofit(&face, &codes, &mut || editor.alloc_id()) {
                     Ok(built) => {
                         made.push((codes, built));
                         made.len() - 1
