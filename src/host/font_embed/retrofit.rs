@@ -291,7 +291,8 @@ mod tests {
     fn every_standard_and_winansi_code_has_a_glyph_in_all_twelve_faces() {
         let mut missing = Vec::new();
         for name in TWELVE {
-            let face = ttf_parser::Face::parse(standard_text_face(name).unwrap(), 0).unwrap();
+            let bytes = standard_text_face(name).unwrap();
+            let face = ttf_parser::Face::parse(&bytes, 0).unwrap();
             for encoding in ["StandardEncoding", "WinAnsiEncoding"] {
                 for code in 0..=255u8 {
                     let Some(ch) = standard_encoding_lookup(encoding, code).and_then(single_char)
@@ -310,10 +311,10 @@ mod tests {
     #[test]
     fn a_retrofit_font_draws_each_code_with_its_glyph() {
         let face_bytes = standard_text_face("Helvetica").unwrap();
-        let made = run(face_bytes, &standard());
+        let made = run(&face_bytes, &standard());
         let program = program(&made);
         let subset = ttf_parser::Face::parse(&program, 0).unwrap();
-        let whole = ttf_parser::Face::parse(face_bytes, 0).unwrap();
+        let whole = ttf_parser::Face::parse(&face_bytes, 0).unwrap();
         let cmap = subset.tables().cmap.unwrap();
         let mac = cmap.subtables.into_iter().next().unwrap();
         for (code, ch) in [(0x27u32, '\u{2019}'), (0xA9, '\u{0027}'), (0xAE, '\u{FB01}')] {
@@ -337,7 +338,7 @@ mod tests {
     #[test]
     fn widths_are_the_program_s_advances() {
         let face_bytes = standard_text_face("Times-Roman").unwrap();
-        let made = run(face_bytes, &standard());
+        let made = run(&face_bytes, &standard());
         let program = program(&made);
         let subset = ttf_parser::Face::parse(&program, 0).unwrap();
         let mac = subset.tables().cmap.unwrap().subtables.into_iter().next().unwrap();
@@ -362,8 +363,8 @@ mod tests {
     #[test]
     fn the_same_input_gives_the_same_bytes() {
         let face = standard_text_face("Courier-Bold").unwrap();
-        let one = run(face, &standard());
-        let two = run(face, &standard());
+        let one = run(&face, &standard());
+        let two = run(&face, &standard());
         assert_eq!(program(&one), program(&two));
         assert_eq!(one.font["BaseFont"], two.font["BaseFont"]);
     }
