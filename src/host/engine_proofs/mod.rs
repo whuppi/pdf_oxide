@@ -49,6 +49,7 @@ mod ext_gstate_lines;
 #[cfg(feature = "rendering")]
 mod unembedded_faces;
 mod filter_readers;
+mod form_images;
 #[cfg(feature = "rendering")]
 mod extract_1bit;
 #[cfg(feature = "rendering")]

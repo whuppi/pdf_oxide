@@ -15,12 +15,12 @@ use crate::redaction::serialize::serialize_operator;
 use std::collections::HashMap;
 use std::io::{self, Write};
 
-type M = [f32; 6];
+pub(super) type M = [f32; 6];
 
-const IDENTITY: M = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+pub(super) const IDENTITY: M = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
 /// `m` applied first, then `n` (row-vector convention).
-fn mul(m: M, n: M) -> M {
+pub(super) fn mul(m: M, n: M) -> M {
     [
         m[0] * n[0] + m[1] * n[2],
         m[0] * n[1] + m[1] * n[3],
@@ -96,7 +96,15 @@ pub(super) struct ImageModStage<'a, W: Write> {
 
 impl<'a, W: Write> ImageModStage<'a, W> {
     pub fn new(mods: &'a HashMap<String, ImageModification>, out: W) -> Self {
-        Self { mods, out, ctm: IDENTITY, saved: Vec::new(), held: None, bytes: Vec::new() }
+        Self::within(mods, out, IDENTITY)
+    }
+
+    /// A stage over the content of a form whose own space sits at `outer` in
+    /// page space: the modifications are asked for in page space, so they are
+    /// made on the composed matrix and mapped back through `outer` and the
+    /// content's own transforms.
+    pub fn within(mods: &'a HashMap<String, ImageModification>, out: W, outer: M) -> Self {
+        Self { mods, out, ctm: outer, saved: Vec::new(), held: None, bytes: Vec::new() }
     }
 
     fn emit(&mut self, op: &Operator) -> io::Result<()> {

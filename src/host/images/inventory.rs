@@ -88,7 +88,7 @@ pub fn page_image_xobject_names(
 }
 
 /// The page's own `/Resources`, else the first one found walking `/Parent`.
-fn inherited_resources(
+pub(crate) fn inherited_resources(
     source: &PdfDocument,
     page_ref: ObjectRef,
 ) -> Result<Option<HashMap<String, Object>>> {
@@ -111,6 +111,6 @@ fn inherited_resources(
     Ok(None)
 }
 
-fn xobject_dict(source: &PdfDocument, value: &Object) -> Option<HashMap<String, Object>> {
+pub(crate) fn xobject_dict(source: &PdfDocument, value: &Object) -> Option<HashMap<String, Object>> {
     source.resolve_object(value).ok()?.as_dict().cloned()
 }
