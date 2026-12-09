@@ -93,6 +93,7 @@ mod source_failure;
 mod span_dedupe_same;
 mod assembly_state;
 mod filter_in_place;
+mod row_snapping_state;
 mod sort_in_place;
 mod sort_sites_same;
 mod span_merge_same;
