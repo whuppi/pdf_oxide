@@ -17506,7 +17506,9 @@ impl PdfDocument {
     /// at one of two X positions (left-column-start or right-column-
     /// start), and the wide gutter between the columns produces a
     /// long zero-count stretch.
-    fn has_bimodal_line_starts(spans: &[crate::layout::TextSpan]) -> bool {
+    // ── pdf_manipulator patch: the proof calls this and the function it replaced ──
+    pub(crate) fn has_bimodal_line_starts(spans: &[crate::layout::TextSpan]) -> bool {
+    // ── end pdf_manipulator patch ──
         const Y_BAND: f32 = 2.0;
         const BIN_PT: f32 = 5.0;
         const MIN_PEAK_COUNT: usize = 4;
@@ -17518,18 +17520,18 @@ impl PdfDocument {
 
         // Cluster spans into lines by Y (descending so top-of-page first).
         let mut lines: Vec<(f32, f32)> = Vec::new(); // (y, line_x_min)
-        let mut sorted = spans.to_vec();
+        // ── pdf_manipulator patch: only a span's y and x are read, so those are what is sorted, not a clone of every span ──
+        let mut sorted: Vec<(f32, f32)> = spans.iter().map(|s| (s.bbox.y, s.bbox.x)).collect();
         sorted.sort_by(|a, b| {
-            crate::utils::safe_float_cmp(b.bbox.y, a.bbox.y)
-                .then_with(|| crate::utils::safe_float_cmp(a.bbox.x, b.bbox.x))
+            crate::utils::safe_float_cmp(b.0, a.0).then_with(|| crate::utils::safe_float_cmp(a.1, b.1))
         });
 
         let mut current_y: Option<f32> = None;
         let mut current_xmin: f32 = f32::INFINITY;
-        for s in &sorted {
+        for &(span_y, span_x) in &sorted {
             match current_y {
-                Some(y) if (y - s.bbox.y).abs() <= Y_BAND => {
-                    current_xmin = current_xmin.min(s.bbox.x);
+                Some(y) if (y - span_y).abs() <= Y_BAND => {
+                    current_xmin = current_xmin.min(span_x);
                 },
                 _ => {
                     if let Some(y) = current_y {
@@ -17537,11 +17539,12 @@ impl PdfDocument {
                             lines.push((y, current_xmin));
                         }
                     }
-                    current_y = Some(s.bbox.y);
-                    current_xmin = s.bbox.x;
+                    current_y = Some(span_y);
+                    current_xmin = span_x;
                 },
             }
         }
+        // ── end pdf_manipulator patch ──
         if let Some(y) = current_y {
             if current_xmin.is_finite() {
                 lines.push((y, current_xmin));

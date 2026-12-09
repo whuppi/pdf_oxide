@@ -6,6 +6,7 @@
 
 #[cfg(feature = "rendering")]
 mod band_proof;
+mod bimodal_line_starts;
 #[cfg(feature = "rendering")]
 mod cancel_at_every_poll;
 mod alone;
