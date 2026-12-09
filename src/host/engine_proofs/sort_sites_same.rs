@@ -306,3 +306,105 @@ fn the_converters_and_the_profile_paths_give_the_order_they_always_gave() {
         }
     }
 }
+
+/// A ruled table of `rows` rows and `cols` columns under a few lines of flow
+/// text, so that the spans in its cells are the ones the table takes over and
+/// the flow spans stay. The cells are the size of the ones the table proofs
+/// use, and a number in each.
+pub(super) fn ruled_table_page(seed: u64, rows: usize, cols: usize) -> Vec<u8> {
+    let (x0, col_w, row_h, y0) = (50.0f32, 70.0f32, 12.0f32, 60.0f32);
+    let (x1, top) = (x0 + col_w * cols as f32, y0 + row_h * rows as f32);
+    let mut content = String::from("0.5 w\n");
+    for r in 0..=rows {
+        let y = y0 + row_h * r as f32;
+        content.push_str(&format!("{x0} {y} m {x1} {y} l S\n"));
+    }
+    for c in 0..=cols {
+        let x = x0 + col_w * c as f32;
+        content.push_str(&format!("{x} {y0} m {x} {top} l S\n"));
+    }
+    for i in 0..4 {
+        content.push_str(&format!(
+            "BT /F1 10 Tf 50 {} Td (This flow text line {i} sits above the table and stays) Tj ET\n",
+            top as u32 + 30 + 12 * i
+        ));
+    }
+    let mut state = seed;
+    for r in 0..rows {
+        for c in 0..cols {
+            let value = xorshift(&mut state) % 10_000;
+            content.push_str(&format!(
+                "BT /F1 6 Tf {} {} Td ({value}.5) Tj ET\n",
+                x0 + col_w * c as f32 + 3.0,
+                y0 + row_h * r as f32 + 3.0
+            ));
+        }
+    }
+    simple_page(&content, 700, top as u32 + 120)
+}
+
+/// A manuscript: every line of the body at one place, and a rail of line
+/// numbers at the left edge, one beside each line, the strip the page's spans
+/// are searched for and lifted out of the body.
+pub(super) fn manuscript_page(seed: u64, lines: usize) -> Vec<u8> {
+    const WORDS: [&str; 6] = ["the", "paper", "shows", "that", "columns", "read"];
+    let mut state = seed;
+    let mut content = String::new();
+    for i in 0..lines {
+        let y = 750.0 - 11.0 * i as f32;
+        content.push_str(&format!("BT /F1 8 Tf 24 {y} Td ({}) Tj ET\n", i + 1));
+        let n = 5 + xorshift(&mut state) % 4;
+        let words: Vec<&str> = (0..n).map(|_| WORDS[(xorshift(&mut state) % 6) as usize]).collect();
+        content.push_str(&format!("BT /F1 10 Tf 80 {y} Td ({}) Tj ET\n", words.join(" ")));
+    }
+    simple_page(&content, 612, 792)
+}
+
+fn simple_page(content: &str, width: u32, height: u32) -> Vec<u8> {
+    let objects = vec![
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec(),
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_vec(),
+        format!(
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] \
+             /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>\nendobj\n"
+        )
+        .into_bytes(),
+        stream_object(4, "", content.as_bytes()),
+        b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_vec(),
+    ];
+    pdf_from_objects(&objects)
+}
+
+/// The digests of the text, the spans and the markdown of the three filtered
+/// pages, recorded before the filters stopped building a second list.
+const GOLDEN_FILTERS: [[u64; 3]; 3] = [
+    [4285331407066312732, 16229039089177891216, 17360028120310355374],
+    [6336892929786772468, 5093217542878732324, 4041784275430421559],
+    [9666463156911077871, 17566778105477239198, 15438800625267821906],
+];
+
+/// A page whose table takes over the spans in its cells, and a page whose
+/// marginal rail is lifted out of its body, give the spans and the text they
+/// always gave. No Dart battery can observe this: it sees the text of a page,
+/// not the spans a filter built it from.
+#[test]
+fn the_filters_of_a_pages_spans_give_the_spans_they_always_gave() {
+    let pages = [ruled_table_page(1, 100, 6), ruled_table_page(2, 60, 5), manuscript_page(3, 70)];
+    let got: Vec<[u64; 3]> = pages
+        .into_iter()
+        .map(|bytes| {
+            let doc = PdfDocument::from_bytes(bytes).unwrap();
+            [
+                digest_string(&doc.extract_text(0).unwrap()),
+                digest(&doc.extract_spans(0).unwrap()),
+                digest_string(&doc.to_markdown(0, &ConversionOptions::default()).unwrap()),
+            ]
+        })
+        .collect();
+    println!("filters {got:?}");
+    for (i, (g, want)) in got.iter().zip(GOLDEN_FILTERS).enumerate() {
+        for (k, name) in ["extract_text", "extract_spans", "to_markdown"].iter().enumerate() {
+            assert_eq!(g[k], want[k], "page {i}, {name}");
+        }
+    }
+}
