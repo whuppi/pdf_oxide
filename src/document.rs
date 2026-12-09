@@ -7272,24 +7272,19 @@ impl PdfDocument {
                 // `render_text()` will not emit them again. Membership cannot
                 // see multiplicity. Spans no cell can absorb stay in the
                 // flow: better to duplicate than to silently drop.
-                let mut kept: Vec<crate::layout::TextSpan> = Vec::with_capacity(spans.len());
-                for (i, s) in spans.drain(..).enumerate() {
+                // ── pdf_manipulator patch: the page's spans are filtered where they stand, not into a second list ──
+                // The spans are filtered where they stand: a second list of
+                // the page's spans would hold them twice while it is built.
+                crate::host::filter_in_place::retain_by_place(&mut spans, |i, s| {
                     if preserved_label_indices.contains(&i) {
-                        kept.push(s);
-                        continue;
+                        return true;
                     }
                     if !table_cell_mcids.is_empty() {
                         // Tagged PDF: MCID decides ownership precisely. A span
                         // with no MCID (widget/annotation) stays in flow —
                         // better to duplicate than to silently drop.
-                        if s.mcid.is_some_and(|m| table_cell_mcids.contains(&m)) {
-                            continue;
-                        }
-                        kept.push(s);
-                        continue;
+                        return !s.mcid.is_some_and(|m| table_cell_mcids.contains(&m));
                     }
-                    // Inner scope: every borrow of `s.text` ends before the
-                    // span is moved into `kept`.
                     let dropped = {
                         let trimmed = s.text.trim();
                         // A span rarely carries more than a few tokens; a
@@ -7359,11 +7354,9 @@ impl PdfDocument {
                         }
                         decided
                     };
-                    if !dropped {
-                        kept.push(s);
-                    }
-                }
-                spans = kept;
+                    !dropped
+                });
+                // ── end pdf_manipulator patch ──
             }
 
             // Row-aware ordering: quantize Y into bands and sort band-
@@ -7398,19 +7391,15 @@ impl PdfDocument {
             let marginalia_trailing: Vec<crate::layout::TextSpan> =
                 if let Some(idx) = Self::lift_marginalia_column(&spans) {
                     let idxset: std::collections::HashSet<usize> = idx.into_iter().collect();
-                    let mut keep = Vec::with_capacity(spans.len());
-                    let mut marg = Vec::new();
-                    for (i, s) in std::mem::take(&mut spans).into_iter().enumerate() {
-                        if idxset.contains(&i) {
-                            marg.push(s);
-                        } else {
-                            keep.push(s);
-                        }
-                    }
+                    // ── pdf_manipulator patch: the rail is lifted out of the list where it stands, not into a second list ──
+                    // The rail leaves the list where it stands and the body
+                    // closes up over it, in order: no second list of the page's
+                    // spans.
+                    let mut marg = crate::host::filter_in_place::take_places(&mut spans, &idxset);
+                    // ── end pdf_manipulator patch ──
                     marg.sort_by(|a, b| {
                         crate::utils::row_aware_span_cmp(a.bbox.y, a.bbox.x, b.bbox.y, b.bbox.x)
                     });
-                    spans = keep;
                     marg
                 } else {
                     Vec::new()
