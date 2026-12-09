@@ -9,6 +9,10 @@
 //! that differ by less than a factor of two). Members of one class near a new
 //! run are few, because members overlap little, so a probe reads each class's
 //! members whose left edge lies within one class width of the run.
+//!
+//! The first member of a row is kept in the row itself and the map is built
+//! for the second: a row of one run is the usual row on a page whose runs sit
+//! one to a line, and a map holding one extent takes a node of about 190 bytes.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -34,7 +38,11 @@ impl Ord for Key {
 /// The extents of one row's members.
 #[derive(Default)]
 pub(crate) struct RowSpace {
+    /// The width classes of the members; no member while it is 0.
     classes: u64,
+    /// The first member: its class, left edge and id. Valid once `classes` is not 0.
+    first: (u8, f32, usize),
+    /// The members after the first.
     by_left: BTreeMap<(u8, Key, usize), ()>,
 }
 
@@ -59,6 +67,11 @@ impl RowSpace {
     /// Records member `id`, whose extent `left..right` is finite and not empty.
     pub(crate) fn insert(&mut self, id: usize, left: f32, right: f32) {
         let class = Self::class(right - left);
+        if self.classes == 0 {
+            self.first = (class, left, id);
+            self.classes = 1 << class;
+            return;
+        }
         self.classes |= 1 << class;
         self.by_left.insert((class, Key(left), id), ());
     }
@@ -78,6 +91,15 @@ impl RowSpace {
             }
             // A margin over the bound absorbs the rounding of `left + width`.
             let from = left - Self::bound(class) * 1.001 - 1e-3;
+            let (first_class, first_left, first_id) = self.first;
+            // The first member is in the range when a map holding it would hold it there.
+            if first_class == class
+                && Key(from) <= Key(first_left)
+                && Key(first_left) < Key(right)
+                && shares(first_id)
+            {
+                return true;
+            }
             let range = (class, Key(from), 0)..(class, Key(right), 0);
             if self.by_left.range(range).any(|(&(_, _, id), _)| shares(id)) {
                 return true;
