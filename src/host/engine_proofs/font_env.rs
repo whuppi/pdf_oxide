@@ -110,3 +110,37 @@ fn a_family_of_the_caller_answers_by_name_and_the_fallbacks_by_coverage() {
     assert!(env.covering("東京").is_none(), "no Liberation face has Han glyphs");
     assert_eq!(&*env.fallback_for('H').unwrap(), &*face("Courier"), "the first listed covers first");
 }
+
+/// Two executors alive together each draw with their own env: one installs
+/// a custom sans, the other keeps the bundled faces, and neither sees the
+/// other's. A process-wide env would give both pages the same ink.
+#[test]
+fn two_live_executors_draw_with_their_own_env() {
+    use std::sync::Barrier;
+    let baseline = {
+        let _lane = EngineState::new();
+        ink()
+    };
+    let installed = Barrier::new(2);
+    let (custom, plain) = std::thread::scope(|s| {
+        let a = s.spawn(|| {
+            let _lane = EngineState::new();
+            let mono = FontSet { regular: Some(face("Courier")), ..FontSet::default() };
+            font_env::install(FontEnv::new(
+                StandardFaces::Custom { sans: mono, serif: FontSet::default(), mono: FontSet::default() },
+                Vec::new(),
+                Vec::new(),
+            ));
+            installed.wait();
+            ink()
+        });
+        let b = s.spawn(|| {
+            let _lane = EngineState::new();
+            installed.wait();
+            ink()
+        });
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert_eq!(plain, baseline, "the executor that installed nothing drew another executor's face");
+    assert_ne!(custom, baseline, "the executor that installed a custom sans drew the bundled one");
+}
