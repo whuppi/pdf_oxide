@@ -163,6 +163,7 @@ const KINDS: &[(&str, &str, &[&str])] = &[
     ("refused_page_content", "refused", &["modified_content", "structure_modified"]),
     ("refused_erase_region", "refused", &["erase_regions"]),
     ("refused_image_modification", "refused", &["image_modifications"]),
+    ("refused_nested_image_edit", "refused", &["nested_image_edits"]),
     ("refused_annotation", "refused", &["modified_annotations"]),
     ("refused_flatten_annotations", "refused", &["flatten_annotations_pages"]),
     ("refused_flatten_forms_on_page", "refused", &["flatten_forms_pages"]),
@@ -421,6 +422,20 @@ fn refused_image_modification() {
         "image modification",
         &two_pages(),
         |e| e.reposition_image(0, "Im1", 10.0, 10.0).unwrap(),
+        DRAWN,
+    );
+}
+
+/// No Dart battery sees it: the wall pairs each refused field of the editor,
+/// which Dart cannot see, with its own test.
+#[test]
+fn refused_nested_image_edit() {
+    refused(
+        "nested image edit",
+        &super::form_images::two_pages_one_form(),
+        |e| {
+            e.set_nested_image_bounds(0, &["Fm1".to_string()], "Im1", [1.0, 2.0, 3.0, 4.0]).unwrap()
+        },
         DRAWN,
     );
 }

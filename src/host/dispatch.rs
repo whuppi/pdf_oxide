@@ -377,8 +377,12 @@ pub fn extract_text_framed<W: std::io::Write>(
 /// with the case and whole-word options.
 #[derive(Clone, Copy, Debug)]
 pub struct SearchMode {
+    /// The query is a regular expression, not the text it names.
     pub regex: bool,
+    /// A letter matches only itself in its case.
     pub case_sensitive: bool,
+    /// A match does not run into a word character where the query starts or
+    /// ends with one.
     pub whole_word: bool,
 }
 
@@ -903,24 +907,16 @@ fn check_pages(editor: &DocumentEditor, pages: &[usize]) -> Result<()> {
     }
 }
 
-/// List the image XObjects placed on a page: resource name, placement
-/// bounds and the full transform. The name is what `edit_set_image_bounds`
-/// takes; an out-of-range page is an error, a page without images an
-/// empty list.
-pub fn edit_page_images(
+/// List the image XObjects placed on a page, through its forms too: the
+/// names of the forms that lead to it, its resource name, placement bounds and
+/// the full transform. The path and the name are what `edit_set_image_bounds`
+/// takes; an out-of-range page is an error, a page without images an empty
+/// list.
+pub(crate) fn edit_page_images(
     editor: &mut DocumentEditor,
     page: usize,
-) -> Result<Vec<crate::editor::ImageInfo>> {
-    // Upstream records every `Do` (forms included); the contract is images.
-    let placed = editor.get_page_images(page)?;
-    let source_page = editor.source_page_index(page)?;
-    let page_ref = editor.source().get_page_ref(source_page)?;
-    let image_names =
-        crate::host::images::inventory::page_image_xobject_names(editor.source(), page_ref)?;
-    Ok(placed
-        .into_iter()
-        .filter(|i| image_names.contains(&i.name))
-        .collect())
+) -> Result<Vec<crate::editor::ImagePlacement>> {
+    editor.get_page_image_placements(page)
 }
 
 // ── Metadata ──
@@ -1600,17 +1596,24 @@ pub fn edit_set_form_field_flags(editor: &mut DocumentEditor, name: &str, flags:
     editor.set_form_field_flags(name, flags)
 }
 
-/// Move and resize a named image XObject on a page in one edit.
+/// Move and resize a named image XObject on a page in one edit. `form_path`
+/// names the forms the page draws it through; empty for an image the page's
+/// own content draws.
 pub fn edit_set_image_bounds(
     editor: &mut DocumentEditor,
     page: usize,
+    form_path: &[String],
     name: &str,
     x: f32,
     y: f32,
     width: f32,
     height: f32,
 ) -> Result<()> {
-    editor.set_image_bounds(page, name, x, y, width, height)
+    if form_path.is_empty() {
+        editor.set_image_bounds(page, name, x, y, width, height)
+    } else {
+        editor.set_nested_image_bounds(page, form_path, name, [x, y, width, height])
+    }
 }
 
 /// Convert the document to PDF/A at the given level (1=A1b, 2=A2b, 3=A3b).

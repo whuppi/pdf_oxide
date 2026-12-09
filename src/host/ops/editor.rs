@@ -96,6 +96,8 @@ op_unit!(
             w.put_map_list("images", images.len(), |i, item| {
                 let img = &images[i];
                 item.put_str("name", &img.name);
+                let path: Vec<&str> = img.form_path.iter().map(String::as_str).collect();
+                item.put_string_list("formPath", &path);
                 item.put_f64("x", img.bounds[0] as f64);
                 item.put_f64("y", img.bounds[1] as f64);
                 item.put_f64("width", img.bounds[2] as f64);
@@ -718,9 +720,16 @@ fn do_editor_mutate(
             ok_response()
         }
         "setImageBounds" => {
+            let form_path: Vec<String> = req
+                .get_string_list("formPath")
+                .unwrap_or_default()
+                .into_iter()
+                .map(str::to_string)
+                .collect();
             dispatch::edit_set_image_bounds(
                 editor,
                 page!(),
+                &form_path,
                 req.get_str("imageName").unwrap_or(""),
                 req.get_f64("x").unwrap_or(0.0) as f32,
                 req.get_f64("y").unwrap_or(0.0) as f32,

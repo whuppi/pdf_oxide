@@ -37,6 +37,11 @@ mod redact_scrub;
 #[path = "../host/image_mods.rs"]
 mod image_mods;
 // ── end pdf_manipulator patch ──
+// ── pdf_manipulator patch: images a page draws through forms ──
+#[path = "../host/nested_images.rs"]
+mod nested_images;
+pub(crate) use nested_images::ImagePlacement;
+// ── end pdf_manipulator patch ──
 
 /// Document metadata (Info dictionary).
 #[derive(Debug, Clone, Default)]
@@ -862,6 +867,11 @@ pub struct DocumentEditor {
     // ── end pdf_manipulator patch ──
     /// Image modifications per page: page_index -> (image_name -> modification)
     image_modifications: HashMap<usize, HashMap<String, ImageModification>>,
+    // ── pdf_manipulator patch: the images a page draws through forms, moved on copies of the forms ──
+    /// Nested image edits per source page: the copies of the forms on the
+    /// edited paths and the moves of the images in them.
+    nested_image_edits: HashMap<usize, nested_images::NestedEdits>,
+    // ── end pdf_manipulator patch ──
     /// Pages where form fields should be flattened
     flatten_forms_pages: std::collections::HashSet<usize>,
     /// Flag to remove AcroForm from catalog after form flattening
@@ -982,6 +992,7 @@ impl DocumentEditor {
             redacted_orphan_ids: _,
             redacted_image_originals: _,
             image_modifications: _,
+            nested_image_edits: _,
             flatten_forms_pages: _,
             remove_acroform: _,
             rewrite_required: _,
@@ -1022,6 +1033,7 @@ impl DocumentEditor {
             ("redacted_orphan_ids", IncrementalClass::Refused.name(), "'content was redacted or scrubbed'"),
             ("redacted_image_originals", IncrementalClass::Refused.name(), "not named by the refusal; set only with redacted_pages, which is"),
             ("image_modifications", IncrementalClass::Refused.name(), "'page content was drawn, erased or rebuilt'"),
+            ("nested_image_edits", IncrementalClass::Refused.name(), "'page content was drawn, erased or rebuilt'"),
             ("flatten_forms_pages", IncrementalClass::Refused.name(), "'annotations were changed or flattened'"),
             ("remove_acroform", IncrementalClass::Refused.name(), "'form fields were removed'"),
             ("rewrite_required", IncrementalClass::Refused.name(), "'the source's own bytes break a rule the edits promise to leave clean'"),
@@ -1341,6 +1353,7 @@ impl DocumentEditor {
             redacted_image_originals: std::collections::HashSet::new(),
             // ── end pdf_manipulator patch ──
             image_modifications: HashMap::new(),
+            nested_image_edits: HashMap::new(),
             flatten_forms_pages: std::collections::HashSet::new(),
             remove_acroform: false,
             // ── pdf_manipulator patch: a save that keeps the source's bytes cannot carry the edits ──
@@ -1401,6 +1414,7 @@ impl DocumentEditor {
             redacted_image_originals: std::collections::HashSet::new(),
             // ── end pdf_manipulator patch ──
             image_modifications: HashMap::new(),
+            nested_image_edits: HashMap::new(),
             flatten_forms_pages: std::collections::HashSet::new(),
             remove_acroform: false,
             // ── pdf_manipulator patch: a save that keeps the source's bytes cannot carry the edits ──
@@ -1465,6 +1479,7 @@ impl DocumentEditor {
             redacted_image_originals: std::collections::HashSet::new(),
             // ── end pdf_manipulator patch ──
             image_modifications: HashMap::new(),
+            nested_image_edits: HashMap::new(),
             flatten_forms_pages: std::collections::HashSet::new(),
             remove_acroform: false,
             // ── pdf_manipulator patch: a save that keeps the source's bytes cannot carry the edits ──
@@ -2782,6 +2797,7 @@ impl DocumentEditor {
             || !self.overlay_additions.is_empty()
             || !self.erase_regions.is_empty()
             || !self.image_modifications.is_empty()
+            || !self.nested_image_edits.is_empty()
         {
             "page content was drawn, erased or rebuilt"
         } else if !self.modified_annotations.is_empty()
@@ -3678,6 +3694,7 @@ impl DocumentEditor {
         indices.extend(self.overlay_additions.keys());
         indices.extend(self.erase_regions.keys());
         indices.extend(self.image_modifications.keys());
+        indices.extend(self.nested_image_edits.keys());
         indices.extend(self.modified_annotations.keys());
         indices.extend(&self.flatten_annotations_pages);
         indices.extend(&self.flatten_forms_pages);
@@ -6267,6 +6284,17 @@ impl DocumentEditor {
                                         "Contents".to_string(),
                                         Object::Reference(ObjectRef::new(content_id, 0)),
                                     );
+                                    final_page_obj = Object::Dictionary(new_dict);
+                                }
+                                // ── end pdf_manipulator patch ──
+
+                                // ── pdf_manipulator patch: the page draws the copies of the forms whose images were moved ──
+                                if let (Some(resources), Some(page_dict)) = (
+                                    self.nested_page_resources(source_page_index)?,
+                                    final_page_obj.as_dict(),
+                                ) {
+                                    let mut new_dict = page_dict.clone();
+                                    new_dict.insert("Resources".to_string(), resources);
                                     final_page_obj = Object::Dictionary(new_dict);
                                 }
                                 // ── end pdf_manipulator patch ──
