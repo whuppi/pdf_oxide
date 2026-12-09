@@ -104,7 +104,7 @@ fn reader(which: usize, notify: unsafe extern "C" fn()) -> CallbackReader {
     let buf = channel(rc::TOTAL_SIZE, rc::OFFSET_SYNC_PTR);
     CHANNEL[which].store(buf, Ordering::SeqCst);
     let len = SOURCE.lock().unwrap()[which].len() as u64;
-    unsafe { CallbackReader::new(buf, notify, len, CancelFlags::unconnected()) }
+    unsafe { CallbackReader::new(buf, notify, len, CancelFlags::unconnected(), crate::host::read_blocks::blocks_for(1)) }
 }
 
 // ── Requests ──

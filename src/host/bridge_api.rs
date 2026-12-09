@@ -402,8 +402,11 @@ mod wasm_entry {
     ) -> Vec<u8> {
         let state = unsafe { &mut *(state_ptr as *mut EngineState) };
 
-        let sources = own_sources(source_lengths, held_count)
-            .map(|(i, len)| BoxedReader(Box::new(JsCallbackReader::new(i, len))))
+        let own: Vec<(u32, u64)> = own_sources(source_lengths, held_count).collect();
+        let keep = crate::host::read_blocks::blocks_for(own.len());
+        let sources = own
+            .into_iter()
+            .map(|(i, len)| BoxedReader(Box::new(JsCallbackReader::new(i, len, keep))))
             .collect();
 
         let mut sinks = Vec::new();
