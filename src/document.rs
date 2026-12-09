@@ -7396,10 +7396,10 @@ impl PdfDocument {
                     // closes up over it, in order: no second list of the page's
                     // spans.
                     let mut marg = crate::host::filter_in_place::take_places(&mut spans, &idxset);
-                    // ── end pdf_manipulator patch ──
-                    marg.sort_by(|a, b| {
+                    crate::host::sort_in_place::sort_by(&mut marg, |a, b| {
                         crate::utils::row_aware_span_cmp(a.bbox.y, a.bbox.x, b.bbox.y, b.bbox.x)
                     });
+                    // ── end pdf_manipulator patch ──
                     marg
                 } else {
                     Vec::new()
