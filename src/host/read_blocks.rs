@@ -14,10 +14,11 @@
 //! A block is fetched at an aligned offset, so a read that goes backwards
 //! lands in a block already held. The blocks of a reader are a budget of the
 //! job: the more sources a job reads, the fewer blocks each keeps (down to
-//! one). A block is as large as the reader's window: the native channel moves
-//! at most one 64 KiB buffer a trip, and on web the worker serves a window of
-//! up to 1 MiB at once from a Blob or a copy it holds itself. A host that
-//! answers fewer bytes than asked (a source served by the page) shrinks the
+//! one). A block is as large as the reader's window, which the host and the
+//! engine take from the source's length (`constants::source_window`): the
+//! native channel moves one window a trip, and on web the worker serves a
+//! window at once from a Blob or a copy it holds itself, or from the page's
+//! shared buffer. A host that answers fewer bytes than asked shrinks the
 //! window to what it answers.
 
 use std::cell::Cell;
@@ -25,8 +26,8 @@ use std::io;
 
 use crate::host::constants::READ_WINDOW_BUDGET;
 
-/// The block of a native reader: the one trip the shared buffer holds.
-#[cfg(not(target_arch = "wasm32"))]
+/// The least window of a reader.
+#[cfg(any(test, not(target_arch = "wasm32")))]
 pub(crate) const BLOCK: usize = crate::host::constants::READ_BUF_CAPACITY;
 
 /// The most blocks one reader keeps.
@@ -59,18 +60,20 @@ impl Plan {
         Self { window, keep }
     }
 
-    /// A native reader's blocks are the shared buffer's size.
+    /// A native reader's blocks are the size of its channel's payload: the
+    /// window the host sized the channel to (`constants::source_window`).
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn native(readers: usize) -> Self {
-        Self::of(readers, BLOCK, budget_left())
+    pub(crate) fn native(readers: usize, window: usize) -> Self {
+        Self::of(readers, window, budget_left())
     }
 
-    /// A web reader's window is its share of what the budget has left, up to
-    /// the largest window the worker serves in one read.
+    /// A web reader's window is the one `constants::source_window` gives its
+    /// length among `readers` sources, within what the budget has left.
     #[cfg(any(target_arch = "wasm32", test))]
-    pub(crate) fn web(readers: usize) -> Self {
+    pub(crate) fn web(readers: usize, length: u64) -> Self {
+        let window = crate::host::constants::source_window(length, readers);
         let left = budget_left();
-        Self::of(readers, crate::host::constants::read_window_in(left, readers), left)
+        Self::of(readers, window.min(crate::host::constants::read_window_in(left, readers)), left)
     }
 }
 
@@ -254,6 +257,16 @@ mod tests {
         RESERVED.with(Cell::get)
     }
 
+    /// The plan of a native reader whose channel holds the least window.
+    fn native(readers: usize) -> Plan {
+        Plan::native(readers, BLOCK)
+    }
+
+    /// The plan of a web reader over a source longer than any window.
+    fn web(readers: usize) -> Plan {
+        Plan::web(readers, u64::MAX)
+    }
+
     /// The two shapes of a merge and of a rewrite of every page: two ascending
     /// runs far apart read in turn, and one run read backwards, each over a
     /// source of ten blocks. A reader asks the host for each block about once.
@@ -262,7 +275,7 @@ mod tests {
     #[test]
     fn two_ascending_runs_and_a_backward_run_take_one_trip_a_block() {
         for readers in [1, 2, 8, 16] {
-            let mut blocks = Blocks::new(Plan::native(readers));
+            let mut blocks = Blocks::new(native(readers));
             let mut source = Counted::new(LEN);
             for step in 0..1000u64 {
                 let a = 8_000 + step * 166;
@@ -276,7 +289,7 @@ mod tests {
                 source.trips
             );
 
-            let mut blocks = Blocks::new(Plan::native(readers));
+            let mut blocks = Blocks::new(native(readers));
             let mut source = Counted::new(LEN);
             for step in 0..1000u64 {
                 let at = LEN - 4_000 - step * 428;
@@ -288,14 +301,14 @@ mod tests {
 
     #[test]
     fn the_budget_shares_out_between_readers_and_never_reaches_zero() {
-        assert_eq!(Plan::native(0).keep, BLOCKS_MAX);
-        assert_eq!(Plan::native(1).keep, BLOCKS_MAX);
-        assert_eq!(Plan::native(16).keep, BLOCKS_MAX);
-        assert_eq!(Plan::native(32).keep, 2);
-        assert_eq!(Plan::native(64).keep, 1);
-        assert_eq!(Plan::native(1000).keep, 1);
+        assert_eq!(native(0).keep, BLOCKS_MAX);
+        assert_eq!(native(1).keep, BLOCKS_MAX);
+        assert_eq!(native(16).keep, BLOCKS_MAX);
+        assert_eq!(native(32).keep, 2);
+        assert_eq!(native(64).keep, 1);
+        assert_eq!(native(1000).keep, 1);
         for readers in 1..=1000 {
-            let plan = Plan::native(readers);
+            let plan = native(readers);
             assert!(readers * plan.keep * plan.window <= READ_WINDOW_BUDGET.max(readers * BLOCK));
         }
     }
@@ -307,7 +320,7 @@ mod tests {
     fn the_readers_a_handle_holds_count_against_the_budget_of_the_next_job() {
         use crate::host::constants::READ_WINDOW_MAX;
         assert_eq!(reserved(), 0);
-        for plan in [Plan::native as fn(usize) -> Plan, Plan::web] {
+        for plan in [native as fn(usize) -> Plan, web] {
             let mut held = Vec::new();
             for _ in 0..100 {
                 held.push(Blocks::new(plan(1)));
@@ -317,7 +330,7 @@ mod tests {
             drop(held);
             assert_eq!(reserved(), 0, "a dropped reader gives its share back");
         }
-        let one = Blocks::new(Plan::web(1));
+        let one = Blocks::new(web(1));
         assert_eq!(one.window, READ_WINDOW_MAX);
         assert_eq!(one.keep, BLOCKS_MAX);
     }
@@ -325,7 +338,7 @@ mod tests {
     #[test]
     fn the_blocks_of_a_web_job_hold_the_budget_but_by_the_least_window() {
         for sources in 1..=1000 {
-            let plan = Plan::web(sources);
+            let plan = web(sources);
             let held = sources * plan.keep * plan.window;
             assert!(held <= READ_WINDOW_BUDGET.max(sources * BLOCK), "{sources} sources hold {held}");
         }
@@ -413,7 +426,7 @@ mod tests {
         let mut source = Counted::new(8 * READ_WINDOW_MAX as u64);
         let window = read_window(1);
         assert_eq!(window, READ_WINDOW_MAX);
-        let mut blocks = Blocks::new(Plan::web(1));
+        let mut blocks = Blocks::new(web(1));
         assert_eq!(read_through(&mut blocks, &mut source, 4096), 8);
     }
 

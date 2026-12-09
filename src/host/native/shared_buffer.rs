@@ -67,13 +67,19 @@ pub const REQUEST_SEQ_MASK: u32 = u32::MAX >> RESPONSE_SEQ_SHIFT;
 // 28      cancel             4      Rust-written word: FLAG_CANCELLED
 // 32      sync_ptr           8      *mut SyncPair (Rust-side only, Dart never reads)
 // 40      request            4      Rust-written word: request number
-// 44      (reserved)         116
-// 160     data               64KB   response byte payload
+// 44      capacity           4      Dart-written word: payload bytes the buffer holds (0 = the least)
+// 48      (reserved)         112
+// 160     data               64KB to 1MB   response byte payload
 
 /// Byte layout constants for the read (source) channel.
 pub mod read_channel {
-    /// Maximum payload bytes per read request.
+    /// The least payload bytes per read request: what a buffer holds when its
+    /// capacity word is 0, and the size of a read window of a small source.
     pub const DATA_CAPACITY: usize = crate::host::constants::READ_BUF_CAPACITY;
+
+    /// Offset of the capacity word (u32), written only by Dart before the
+    /// first request.
+    pub const OFFSET_CAPACITY: usize = 44;
 
     /// Offset of the requested byte position (i64).
     pub const OFFSET_REQUEST_OFFSET: usize = 0;
@@ -92,8 +98,25 @@ pub mod read_channel {
     /// Offset where the payload data begins.
     pub const OFFSET_DATA: usize = 160;
 
-    /// Total buffer size in bytes.
+    /// Total size in bytes of a buffer that holds the least payload.
     pub const TOTAL_SIZE: usize = OFFSET_DATA + DATA_CAPACITY;
+
+    /// Total buffer size in bytes for a payload of `capacity` bytes.
+    pub const fn total_size(capacity: usize) -> usize {
+        OFFSET_DATA + capacity
+    }
+
+    /// The payload bytes the buffer at `base` holds: its capacity word, or
+    /// the least when the word is 0.
+    ///
+    /// # Safety
+    /// `base` must point to a read-channel buffer.
+    pub unsafe fn capacity(base: *const u8) -> usize {
+        match (base.add(OFFSET_CAPACITY) as *const u32).read() as usize {
+            0 => DATA_CAPACITY,
+            held => held,
+        }
+    }
 }
 
 // ── Write channel byte layout ──────────────────────────────────────
@@ -366,8 +389,19 @@ mod tests {
         assert_eq!(read_channel::OFFSET_CANCEL, 28);
         assert_eq!(read_channel::OFFSET_SYNC_PTR, 32);
         assert_eq!(read_channel::OFFSET_REQUEST_SEQ, 40);
+        assert_eq!(read_channel::OFFSET_CAPACITY, 44);
         assert_eq!(read_channel::OFFSET_DATA, 160);
         assert_eq!(read_channel::TOTAL_SIZE, 160 + read_channel::DATA_CAPACITY);
+        assert_eq!(read_channel::total_size(1 << 20), 160 + (1 << 20));
+    }
+
+    #[test]
+    fn a_read_buffer_holds_the_capacity_its_host_wrote() {
+        let mut buf = vec![0u8; read_channel::total_size(1 << 20)];
+        let base = buf.as_mut_ptr();
+        assert_eq!(unsafe { read_channel::capacity(base) }, read_channel::DATA_CAPACITY);
+        unsafe { (base.add(read_channel::OFFSET_CAPACITY) as *mut u32).write(1 << 20) };
+        assert_eq!(unsafe { read_channel::capacity(base) }, 1 << 20);
     }
 
     #[test]

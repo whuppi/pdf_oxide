@@ -547,9 +547,13 @@ fn run_job(state: &mut EngineState, controller: &ExecutorController, job: Job) -
         // An empty source stays in the list: dropping it would shift every
         // later source's index, and the op must see the empty input to
         // refuse it as a corrupt file.
-        let plan = crate::host::read_blocks::Plan::native(job.sources.len());
         for s in &job.sources {
             if s.buf != 0 && s.notify.is_some() {
+                // The host sized each channel to its source's window; the
+                // reader's blocks are that big.
+                let plan = crate::host::read_blocks::Plan::native(job.sources.len(), unsafe {
+                    rc::capacity(s.buf as *const u8)
+                });
                 let reader = unsafe {
                     CallbackReader::new(
                         s.buf as *mut u8,

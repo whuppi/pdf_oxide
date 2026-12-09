@@ -50,8 +50,8 @@ pub struct JsCallbackReader {
 
 impl JsCallbackReader {
     /// Create a reader for the source at `source_index`, holding the blocks
-    /// of `plan`: the job's share of the read window budget ([`Plan::web`] of
-    /// its sources).
+    /// of `plan`: the source's window out of the job's read window budget
+    /// ([`Plan::web`] of its length and the job's sources).
     pub(crate) fn new(source_index: u32, length: u64, plan: Plan) -> Self {
         Self { source_index, length, position: 0, blocks: Blocks::new(plan) }
     }
