@@ -11290,6 +11290,15 @@ impl DocumentEditor {
                             return Ok(None);
                         },
                     };
+                    // A face whose licence forbids embedding it, or a subset
+                    // of it, is no fallback: the value would not be baked.
+                    if let Some(reason) = crate::host::font_env::embedding_refusal(&bytes, true) {
+                        return Err(crate::error::Error::FontNotEmbeddable {
+                            op: "flattenForms".to_string(),
+                            font_name: crate::host::font_env::family_name(&bytes),
+                            reason: reason.to_string(),
+                        });
+                    }
                     match EmbeddedFont::from_data(None, bytes.to_vec()) {
                         // ── end pdf_manipulator patch ──
                         Ok(f) => {

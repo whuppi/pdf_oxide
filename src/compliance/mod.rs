@@ -89,7 +89,7 @@ pub(crate) mod types;
 mod validators;
 
 pub use converter::{
-    convert_to_pdf_a, ActionType, ConversionAction, ConversionConfig, ConversionError,
+    convert_to_pdf_a, ActionType, ConversionAction, ConversionConfig, ConversionError, FontFault,
     ConversionResult, PdfAConverter,
 };
 pub use pdf_a::{validate_pdf_a, PdfAValidator};

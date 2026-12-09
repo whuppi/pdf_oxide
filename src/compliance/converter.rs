@@ -232,12 +232,24 @@ pub struct ConversionError {
     pub error_code: ErrorCode,
     /// Description of why it couldn't be fixed.
     pub reason: String,
-    // ── pdf_manipulator patch: the font a refusal names, so the host can say which family to add ──
-    /// The font the instance's fonts have no face for, when that is the
-    /// reason.
-    pub font_name: Option<String>,
+    // ── pdf_manipulator patch: the font a refusal names, so the host can say what is wrong with it ──
+    /// The font the refusal is about, with what is wrong with it, when it is
+    /// about a font.
+    pub font: Option<(String, FontFault)>,
     // ── end pdf_manipulator patch ──
 }
+
+// ── pdf_manipulator patch: a font fault the host reports as its own error ──
+/// What is wrong with the font a conversion could not embed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FontFault {
+    /// No face of the instance's fonts stands for it.
+    Missing,
+    /// The face the instance supplied may not be embedded; the licence flag
+    /// that says so.
+    NotEmbeddable(&'static str),
+}
+// ── end pdf_manipulator patch ──
 
 impl ConversionError {
     /// Create a new conversion error.
@@ -245,13 +257,13 @@ impl ConversionError {
         Self {
             error_code,
             reason: reason.into(),
-            font_name: None,
+            font: None,
         }
     }
 
-    /// Names the font no face of the instance's fonts supplies.
-    fn with_font(mut self, name: &str) -> Self {
-        self.font_name = Some(name.to_string());
+    /// Names the font the refusal is about, and what is wrong with it.
+    fn with_font(mut self, name: &str, fault: FontFault) -> Self {
+        self.font = Some((name.to_string(), fault));
         self
     }
 }
@@ -825,10 +837,21 @@ impl PdfAConverter {
                         "Font '{}' has no face in the instance's fonts; add its family to PdfConfig.fonts to embed it",
                         font_name
                     ),
-                ).with_font(&font_name));
+                ).with_font(&font_name, FontFault::Missing));
                 return Ok(());
             },
         };
+
+        if let Some(reason) = crate::host::font_env::embedding_refusal(&font_bytes, false) {
+            result.add_error(
+                ConversionError::new(
+                    ErrorCode::FontNotEmbedded,
+                    format!("Font '{font_name}' cannot be embedded: {reason}"),
+                )
+                .with_font(&font_name, FontFault::NotEmbeddable(reason)),
+            );
+            return Ok(());
+        }
 
         // Write the font file as a FontFile2 stream.
         let mut ff_dict = std::collections::HashMap::new();
@@ -958,10 +981,20 @@ impl PdfAConverter {
                     ErrorCode::FontNotEmbedded,
                     format!("Font '{name}' has no face in the instance's fonts; add its family to PdfConfig.fonts to embed it"),
                 )
-                .with_font(&name),
+                .with_font(&name, FontFault::Missing),
             );
             return Ok(());
         };
+        if let Some(reason) = crate::host::font_env::embedding_refusal(&face, true) {
+            result.add_error(
+                ConversionError::new(
+                    ErrorCode::FontNotEmbedded,
+                    format!("Font '{name}' cannot be embedded: {reason}"),
+                )
+                .with_font(&name, FontFault::NotEmbeddable(reason)),
+            );
+            return Ok(());
+        }
         if drawn.is_none() {
             let pages = editor
                 .source_mut()

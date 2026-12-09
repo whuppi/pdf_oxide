@@ -120,6 +120,35 @@ impl FontEnv {
     }
 }
 
+/// Why a file may not carry `face`: the licence flags of its OS/2 table
+/// (`fsType`) forbid embedding it, or, when only a subset of it is to be
+/// embedded (`subset`), forbid subsetting it. `None` when it may be embedded,
+/// and for a face that has no such table, which states no restriction.
+pub fn embedding_refusal(face: &[u8], subset: bool) -> Option<&'static str> {
+    let parsed = ttf_parser::Face::parse(face, 0).ok()?;
+    if matches!(parsed.permissions(), Some(ttf_parser::Permissions::Restricted)) {
+        return Some("its licence forbids embedding it in a file");
+    }
+    if subset && parsed.tables().os2.is_some() && !parsed.is_subsetting_allowed() {
+        return Some("its licence forbids embedding a subset of it");
+    }
+    None
+}
+
+/// The family name a face gives itself, or its first name record: what an
+/// error says when it names a font the caller supplied.
+pub fn family_name(face: &[u8]) -> String {
+    let Ok(parsed) = ttf_parser::Face::parse(face, 0) else {
+        return String::new();
+    };
+    parsed
+        .names()
+        .into_iter()
+        .filter(|n| n.name_id == ttf_parser::name_id::FAMILY && n.is_unicode())
+        .find_map(|n| n.to_string())
+        .unwrap_or_default()
+}
+
 /// Whether the face has a glyph for every character of `text` that draws.
 pub fn covers(face: &[u8], text: &str) -> bool {
     let Ok(parsed) = ttf_parser::Face::parse(face, 0) else {

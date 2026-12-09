@@ -142,6 +142,18 @@ pub enum Error {
         sample_text: String,
     },
 
+    /// A font the caller supplied may not be embedded in a file: the licence
+    /// flags of the face forbid it.
+    #[error("The font '{font_name}' cannot be embedded for {op}: {reason}")]
+    FontNotEmbeddable {
+        /// The operation that had to embed the font.
+        op: String,
+        /// The family name of the font, or the name the text asks for.
+        font_name: String,
+        /// Which licence flag forbids it.
+        reason: String,
+    },
+
     /// A PDF/A conversion left problems it cannot fix, so it wrote nothing.
     #[error("PDF/A conversion refused: {}", .0.join("; "))]
     PdfARefused(Vec<String>),
