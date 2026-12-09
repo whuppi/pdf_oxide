@@ -845,5 +845,19 @@ fn a_span_costs_what_its_fields_and_its_buffers_hold() {
             per(held)
         );
         assert!(held <= RUNS * 256, "the finished spans hold {} bytes a run", per(held));
+
+        // The two passes that look for a run drawn twice, each on a copy of the
+        // finished spans: what each takes at its peak over the spans it is given.
+        let pass_peak = |pass: &dyn Fn(&mut Vec<TextSpan>)| {
+            let mut list = spans.clone();
+            heap::growth(|| pass(&mut list)).1
+        };
+        let stroke_fill = pass_peak(&|l| crate::extractors::TextExtractor::dedup_stroke_fill_spans(l));
+        let positional = pass_peak(&|l| crate::extractors::TextExtractor::dedup_positional_spans(l));
+        println!(
+            "a run: the stroke and fill pass peaks at {:.1} over its spans, the positional pass at {:.1}",
+            per(stroke_fill),
+            per(positional)
+        );
     });
 }
