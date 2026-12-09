@@ -810,7 +810,7 @@ impl ImageRows {
         // padding is the bit that does, ISO 32000-1 §8.9.6.2).
         let white_pad = if decode_reverses { 0xFF } else { 0x00 };
         let kind = if is_filter(&filters, &["JBIG2Decode"]) {
-            // The exception (d-122): the format composes its page bitmap
+            // The exception: the format composes its page bitmap
             // before any row could leave it, so its packed rows are held
             // whole. A mask the codec could not decode has no sample to
             // test: it reads as the base image visible, the same result an
@@ -1399,7 +1399,7 @@ enum SampleKind {
     /// padding of a stream too short for its declared rows is zeroes.
     Reader { reader: Box<dyn Read>, row: Vec<u8> },
     /// The packed rows a JBIG2 decode keeps whole (the ruled exception:
-    /// d-122 composes the page bitmap before any row could leave it). Bits
+    /// JBIG2 composes the page bitmap before any row could leave it). Bits
     /// are the samples, MSB first, padded to a byte.
     Packed { packed: Bilevel, at: u32, scratch: Vec<u8> },
     /// A stencil or an explicit mask's sample bits a row at a time, off the

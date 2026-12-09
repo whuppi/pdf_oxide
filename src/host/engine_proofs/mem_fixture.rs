@@ -1,4 +1,4 @@
-//! One document, built in code, that every memory site of t-441 reads: an
+//! One document, built in code, that every memory proof of the engine reads: an
 //! XMP packet of 64 MiB once decoded, an article thread of 6,000 beads
 //! (more than the old cap of 4,096), a ToUnicode CMap whose ranges are
 //! hostile, and a file the public incremental save appends to.
