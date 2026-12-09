@@ -20,8 +20,9 @@
 //! answers fewer bytes than asked (a source served by the page) shrinks the
 //! window to what it answers.
 
-use std::cell::Cell;
 use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use crate::host::constants::READ_WINDOW_BUDGET;
 
@@ -39,9 +40,11 @@ thread_local! {
     /// The bytes the live readers of this executor may fill with blocks: each
     /// reserves its share when it is made and gives it back when it is dropped,
     /// so the readers a handle holds from earlier jobs count against the budget
-    /// of the next. A reader dropped on another thread leaves its share
-    /// reserved here, which only makes later readers smaller.
-    static RESERVED: Cell<usize> = const { Cell::new(0) };
+    /// of the next. A reader keeps the budget it reserved from and gives its
+    /// share back to that one, on whatever thread it is dropped: a handle can be
+    /// disposed anywhere, and a share that stayed reserved would only ever make
+    /// later readers smaller.
+    static BUDGET: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
 }
 
 /// The window and the number of blocks each reader of a job gets.
@@ -75,7 +78,7 @@ impl Plan {
 }
 
 fn budget_left() -> usize {
-    READ_WINDOW_BUDGET.saturating_sub(RESERVED.with(Cell::get))
+    READ_WINDOW_BUDGET.saturating_sub(BUDGET.with(|b| b.load(Ordering::Relaxed)))
 }
 
 struct Block {
@@ -89,6 +92,8 @@ struct Block {
 pub(crate) struct Blocks {
     window: usize,
     keep: usize,
+    /// The budget the share was reserved from, and the share.
+    budget: Arc<AtomicUsize>,
     reserved: usize,
     tick: u64,
     held: Vec<Block>,
@@ -100,8 +105,9 @@ impl Blocks {
     pub(crate) fn new(plan: Plan) -> Self {
         let (window, keep) = (plan.window.max(1), plan.keep.max(1));
         let reserved = window * keep;
-        RESERVED.with(|r| r.set(r.get() + reserved));
-        Self { window, keep, reserved, tick: 0, held: Vec::new() }
+        let budget = BUDGET.with(Arc::clone);
+        budget.fetch_add(reserved, Ordering::Relaxed);
+        Self { window, keep, budget, reserved, tick: 0, held: Vec::new() }
     }
 
     /// Copies the bytes at `pos` that a held block has into `out`, and counts
@@ -184,7 +190,7 @@ impl Blocks {
 
 impl Drop for Blocks {
     fn drop(&mut self) {
-        RESERVED.with(|r| r.set(r.get().saturating_sub(self.reserved)));
+        self.budget.fetch_sub(self.reserved, Ordering::Relaxed);
     }
 }
 
@@ -251,7 +257,7 @@ mod tests {
     }
 
     fn reserved() -> usize {
-        RESERVED.with(Cell::get)
+        BUDGET.with(|b| b.load(Ordering::Relaxed))
     }
 
     /// The two shapes of a merge and of a rewrite of every page: two ascending
@@ -320,6 +326,72 @@ mod tests {
         let one = Blocks::new(Plan::web(1));
         assert_eq!(one.window, READ_WINDOW_MAX);
         assert_eq!(one.keep, BLOCKS_MAX);
+    }
+
+    /// A reader that is dropped on another thread than the one that made it
+    /// gives back the share it reserved from the budget of the thread that made
+    /// it: a handle can be disposed anywhere, and a budget that only shrinks
+    /// would take a long-running app's read windows away a handle at a time. No
+    /// Dart battery sees the budget, only the reads it changes.
+    #[test]
+    fn readers_dropped_on_another_thread_give_their_share_back() {
+        assert_eq!(reserved(), 0);
+        let readers: Vec<Blocks> = (0..8).map(|_| Blocks::new(Plan::native(8))).collect();
+        assert!(budget_left() < READ_WINDOW_BUDGET, "the readers reserved a share");
+        std::thread::spawn(move || drop(readers)).join().unwrap();
+        assert_eq!(reserved(), 0, "the readers' share is back");
+        assert_eq!(budget_left(), READ_WINDOW_BUDGET);
+    }
+
+    /// The same when the readers are made on a thread that stays alive and
+    /// dropped on this one: it is the budget of the thread that made them that
+    /// gets its share back.
+    #[test]
+    fn readers_made_on_another_thread_and_dropped_here_give_that_threads_budget_back() {
+        use std::sync::mpsc::channel;
+        let (readers_out, readers_in) = channel::<Vec<Blocks>>();
+        let (dropped_out, dropped_in) = channel::<()>();
+        let maker = std::thread::spawn(move || {
+            let readers: Vec<Blocks> = (0..8).map(|_| Blocks::new(Plan::native(8))).collect();
+            assert!(budget_left() < READ_WINDOW_BUDGET);
+            readers_out.send(readers).unwrap();
+            dropped_in.recv().unwrap();
+            (reserved(), budget_left())
+        });
+        drop(readers_in.recv().unwrap());
+        dropped_out.send(()).unwrap();
+        let (reserved_there, left_there) = maker.join().unwrap();
+        assert_eq!(reserved_there, 0, "the maker's share is back");
+        assert_eq!(left_there, READ_WINDOW_BUDGET);
+    }
+
+    /// A share is given back once: dropping one of two readers gives back its
+    /// share and not the other's.
+    #[test]
+    fn a_share_is_given_back_exactly_once() {
+        let first = Blocks::new(Plan { window: BLOCK, keep: 2 });
+        let second = Blocks::new(Plan { window: BLOCK, keep: 3 });
+        assert_eq!(reserved(), 5 * BLOCK);
+        drop(first);
+        assert_eq!(reserved(), 3 * BLOCK, "only the first reader's share went back");
+        std::thread::spawn(move || drop(second)).join().unwrap();
+        assert_eq!(reserved(), 0, "the second reader's share went back once, from another thread");
+    }
+
+    /// Jobs of sixteen readers, half dropped here and half on another thread,
+    /// over and over, leave the budget full and the plan of the next job what
+    /// it was for the first.
+    #[test]
+    fn readers_made_and_dropped_across_threads_never_shrink_the_budget() {
+        let first = Plan::native(16);
+        for _ in 0..300 {
+            let mut readers: Vec<Blocks> = (0..16).map(|_| Blocks::new(first)).collect();
+            let elsewhere = readers.split_off(8);
+            std::thread::spawn(move || drop(elsewhere)).join().unwrap();
+            drop(readers);
+        }
+        assert_eq!(reserved(), 0);
+        assert_eq!(Plan::native(16), first, "the plan of a job after three hundred jobs");
     }
 
     #[test]
