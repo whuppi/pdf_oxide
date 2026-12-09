@@ -126,7 +126,7 @@ fn a_cyclic_tree_ends() {
     // Document, one Sect, one P, one Span: the later listings are skipped.
     assert_eq!(count_elements(&tree.root_elements[0]), 4);
     let header = open_structure_tree(&doc).unwrap().unwrap();
-    let structure = page_structure(&doc, &header, 0).unwrap();
+    let structure = page_structure(&doc, &header, 0, 0).unwrap();
     assert_eq!(structure.content.len(), 1, "the Sect names MCID 0 once");
     assert!(streamed_actualtext_index(&doc, &header).unwrap().covered_mcids.is_empty());
 }
@@ -171,7 +171,7 @@ fn a_walk_gives_what_the_whole_tree_traversals_give() {
     let header = open_structure_tree(&doc).unwrap().unwrap();
     let mut seen = 0;
     for page in 0..2u32 {
-        let walked = page_structure(&doc, &header, page).unwrap();
+        let walked = page_structure(&doc, &header, page, 0).unwrap();
         let expected = all.get(&page).cloned().unwrap_or_default();
         seen += expected.len();
         assert_eq!(format!("{:?}", walked.content), format!("{:?}", expected), "page {page}");
@@ -204,7 +204,7 @@ mod alone {
     let doc = PdfDocument::from_bytes(tagged(200, 200_000)).unwrap();
     let (structure, walked) = thread_growth(|| {
         let header = open_structure_tree(&doc).unwrap().expect("a tagged document");
-        page_structure(&doc, &header, 7).unwrap()
+        page_structure(&doc, &header, 7, 0).unwrap()
     });
     println!("200,000 elements walked for one page: peak growth {walked} bytes");
     let mcids: Vec<u32> = structure.content.iter().filter_map(|c| c.mcid).collect();

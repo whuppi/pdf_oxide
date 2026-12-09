@@ -4727,13 +4727,24 @@ impl PdfDocument {
         header: &crate::structure::StructHeader,
         page_index: u32,
     ) -> Arc<crate::structure::PageStructure> {
+        self.page_structure_expecting(header, page_index, 0)
+    }
+
+    /// [`Self::page_structure`] for a caller that knows about how many marked
+    /// content references the page holds, so the walk reserves them at once.
+    pub(crate) fn page_structure_expecting(
+        &self,
+        header: &crate::structure::StructHeader,
+        page_index: u32,
+        expected_items: usize,
+    ) -> Arc<crate::structure::PageStructure> {
         if let Some((cached, structure)) = self.structure_page_cache.lock_or_recover().as_ref() {
             if *cached == page_index {
                 return Arc::clone(structure);
             }
         }
         let structure = Arc::new(
-            crate::structure::traversal::page_structure(self, header, page_index).unwrap_or_else(
+            crate::structure::traversal::page_structure(self, header, page_index, expected_items).unwrap_or_else(
                 |e| {
                     log::warn!("Structure tree of page {} could not be walked: {}", page_index, e);
                     crate::structure::PageStructure {
@@ -11999,7 +12010,7 @@ impl PdfDocument {
         };
         let actions = Self::actualtext_actions_for_page(
             at_index.as_deref(),
-            &mcid_order,
+            mcid_order.iter().cloned(),
             |scope, m| bucket_for(&(scope.clone(), m)).is_some(),
             &mc_wins,
             // ── pdf_manipulator patch: the §14.9.4 gate asks the id's runs, not a copy of their text ──
@@ -12724,7 +12735,7 @@ impl PdfDocument {
             .unwrap_or_default();
         let actions = Self::actualtext_actions_for_page(
             Some(&idx),
-            &mcid_order,
+            mcid_order.iter().cloned(),
             |scope, m| present.contains(&(scope.clone(), m)),
             &mc_wins,
             // ── pdf_manipulator patch: the name of a span's font is shared ──
@@ -12888,7 +12899,7 @@ impl PdfDocument {
             .unwrap_or_default();
         let actions = Self::actualtext_actions_for_page(
             Some(&idx),
-            &mcid_order,
+            mcid_order.iter().cloned(),
             |scope, m| present.contains(&(scope.clone(), m)),
             &mc_wins,
             // ── pdf_manipulator patch: the name of a span's font is shared ──
@@ -12973,7 +12984,7 @@ impl PdfDocument {
         G: Fn(&crate::structure::McidScope, u32) -> bool,
     >(
         idx: Option<&crate::structure::ActualTextIndex>,
-        mcid_order: &[(crate::structure::McidScope, u32)],
+        mcid_order: impl IntoIterator<Item = (crate::structure::McidScope, u32)>,
         visible: F,
         mc_wins: &HashSet<u32>,
         glyphs_carry_alphanumeric: G,
@@ -12997,18 +13008,20 @@ impl PdfDocument {
         // covered keys with no text (defensive — shouldn't happen
         // given the builder invariants).
         let mut entries: Vec<(crate::structure::McidScope, u32, Option<&str>)> = Vec::new();
+        // ── pdf_manipulator patch: the references are walked, not read from a list ──
         for (scope, m) in mcid_order {
-            let key = (scope.clone(), *m);
+            let key = (scope, m);
             if !idx.covered_mcids.contains(&key) {
                 continue;
             }
             if idx.suppress_only.contains(&key) {
-                entries.push((scope.clone(), *m, None));
+                entries.push((key.0, m, None));
                 continue;
             }
             let text = idx.mcid_to_actual_text.get(&key).map(|s| &**s);
-            entries.push((scope.clone(), *m, text));
+            entries.push((key.0, m, text));
         }
+        // ── end pdf_manipulator patch ──
 
         // Walk entries and assign actions per consecutive same-
         // replacement run.
@@ -13168,7 +13181,9 @@ impl PdfDocument {
 
         // Step 3: Get pre-computed ordered content for this page (O(1) lookup)
         // ── pdf_manipulator patch: the page's content comes from its own walk ──
-        let page_structure = self.page_structure(struct_tree, page_index as u32);
+        // The runs are grouped by id already: a well-formed page references each id
+        // once, so the walk reserves for that many.
+        let page_structure = self.page_structure_expecting(struct_tree, page_index as u32, mcid_map.len());
         let ordered_content: &[crate::structure::OrderedContent] = &page_structure.content;
         // ── end pdf_manipulator patch ──
 
@@ -13188,13 +13203,14 @@ impl PdfDocument {
             .cloned()
             .unwrap_or_default();
         let default_scope = crate::structure::McidScope::Page(page_index as u32);
-        let mcid_order: Vec<(crate::structure::McidScope, u32)> = ordered_content
-            .iter()
-            .filter_map(|c| {
+        // ── pdf_manipulator patch: the references are walked where they are, not copied into a list of their own ──
+        let mcid_order = || {
+            ordered_content.iter().filter_map(|c| {
                 c.mcid
                     .map(|m| (c.mcid_scope.clone().unwrap_or(default_scope.clone()), m))
             })
-            .collect();
+        };
+        // ── end pdf_manipulator patch ──
         // A reference and the glyphs it names can disagree about scope without
         // colliding: a producer that draws part of a page through a Form
         // XObject numbers one continuous id space across both and references it
@@ -13207,7 +13223,7 @@ impl PdfDocument {
         // ── end pdf_manipulator patch ──
         let actions = Self::actualtext_actions_for_page(
             at_index.as_deref(),
-            &mcid_order,
+            mcid_order(),
             |scope, m| bucket_for(&(scope.clone(), m)).is_some(),
             &mc_wins,
             // ── pdf_manipulator patch: the §14.9.4 gate asks the id's runs, not a copy of their text ──
@@ -13233,7 +13249,10 @@ impl PdfDocument {
         // ── end pdf_manipulator patch ──
         let mut prev_span: Option<TextSpan> = None;
         let mut prev_in_table = false;
-        let mut consumed_mcids: HashSet<(crate::structure::McidScope, u32)> = HashSet::new();
+        // ── pdf_manipulator patch: the ids emitted are a bit each, by the place their bucket begins ──
+        let mut consumed_mcids = crate::host::consumed_ids::Consumed::new(marked.len());
+        let slot_of = |key: &(crate::structure::McidScope, u32)| mcid_map.get(key).map(|r| r.start);
+        // ── end pdf_manipulator patch ──
 
         for content in ordered_content {
             if content.is_word_break {
@@ -13256,7 +13275,7 @@ impl PdfDocument {
             // single emit.)
             let mcid_scope_key = content.mcid_scope.clone().unwrap_or(default_scope.clone());
             let content_key = (mcid_scope_key.clone(), mcid);
-            if !consumed_mcids.insert(content_key.clone()) {
+            if !consumed_mcids.insert(&content_key, slot_of(&content_key)) {
                 continue;
             }
             // The bucket this reference names, which is not always its own key.
@@ -13265,7 +13284,7 @@ impl PdfDocument {
             match actions.get(&(mcid_scope_key, mcid)) {
                 Some(ActualTextAction::EmitAndSuppress(repl)) => {
                     if let Some(k) = bucket_key {
-                        consumed_mcids.insert(k);
+                        consumed_mcids.insert(&k, slot_of(&k));
                     }
                     if !text.is_empty() && !text.ends_with(' ') && !text.ends_with('\n') {
                         text.push('\n');
@@ -13275,7 +13294,7 @@ impl PdfDocument {
                 },
                 Some(ActualTextAction::Suppress) => {
                     if let Some(k) = bucket_key {
-                        consumed_mcids.insert(k);
+                        consumed_mcids.insert(&k, slot_of(&k));
                     }
                     continue;
                 },
@@ -13286,7 +13305,7 @@ impl PdfDocument {
             if let Some(spans) = bucket_key.as_ref().and_then(|k| mcid_map.get(k)).map(runs_of) {
             // ── end pdf_manipulator patch ──
                 if let Some(k) = bucket_key.clone() {
-                    consumed_mcids.insert(k);
+                    consumed_mcids.insert(&k, slot_of(&k));
                 }
                 let rtl_run = Self::mcid_run_is_pure_rtl(spans);
                 // Repair the cross-span Arabic glyph-interleave defect (zero-width
@@ -13328,7 +13347,7 @@ impl PdfDocument {
         let mut unconsumed: Vec<(&(crate::structure::McidScope, u32), &[TextSpan])> = mcid_map
         // ── end pdf_manipulator patch ──
             .iter()
-            .filter(|(key, _)| !consumed_mcids.contains(*key))
+            .filter(|(key, range)| !consumed_mcids.contains(key, Some(range.start)))
             // ── pdf_manipulator patch: the name of a span's font is shared ──
             .map(|(key, range)| (key, runs_of(range)))
             // ── end pdf_manipulator patch ──
