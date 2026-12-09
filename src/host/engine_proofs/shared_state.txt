@@ -26,7 +26,7 @@ src/host/heap.rs::PROCESS_PEAK  machine  the most the whole process held, a coun
 src/host/native/executor_table.rs::BUDGET  registry  the executor thread budget and its waiters
 src/host/native/executor_table.rs::NEXT_EXECUTOR_KEY  registry  the next executor key
 src/host/native/executor_table.rs::TABLE  registry  the table of live executors by key
-src/host/read_blocks.rs::RESERVED  thread  the bytes of read windows this executor's live readers hold, a counter that holds no data; a reader gives its share back when dropped
+src/host/read_blocks.rs::BUDGET  thread  the bytes of read windows this executor's live readers hold, a counter that holds no data; a reader gives its share back to this budget when dropped, on any thread
 src/html_css/html/tokenizer.rs::NAMED_ENTITIES  machine  the HTML named-entity table, built once from literals
 src/pipeline/reading_order/xycut.rs::SMOOTH_SCRATCH  thread  a buffer one thread clears and refills on every call
 src/python.rs::PYO3_LOG_RESET_HANDLE  upstream-binding  the Python logging handle, set only by the python binding
