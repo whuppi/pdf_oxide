@@ -4937,7 +4937,9 @@ impl<'doc> TextExtractor<'doc> {
 
         // Take ownership of spans to avoid cloning during iteration
         let old_len = self.spans.len();
-        let spans = std::mem::take(&mut self.spans);
+        // ── pdf_manipulator patch: the joined spans are written back into the list this reads, so no second list is held ──
+        let mut spans = std::mem::take(&mut self.spans);
+        // ── end pdf_manipulator patch ──
         // Geometry of every drawn (non-whitespace) glyph run, captured
         // before the fold consumes the list. The decimal-merge branch below
         // needs it: a separator glyph between two digit runs — the comma of
@@ -4958,7 +4960,10 @@ impl<'doc> TextExtractor<'doc> {
         // used below to rescue a narrow word gap the fixed kerning guard
         // suppressed. Computed before the fold consumes the list.
         let line_thresholds = Self::bimodal_line_gap_thresholds(&spans);
-        let mut merged = Vec::with_capacity(old_len);
+        // ── pdf_manipulator patch: a span read leaves a placeholder that costs no allocation (its font name is shared) ──
+        let placeholder = TextSpan::default();
+        let mut merged_len = 0usize;
+        // ── end pdf_manipulator patch ──
         let mut current_span: Option<TextSpan> = None;
         // ── pdf_manipulator patch: the open span's character count and script are kept, not recounted ──
         // The span being folded into grows with every merge; counting its
@@ -4975,7 +4980,10 @@ impl<'doc> TextExtractor<'doc> {
         let mut current_arabic = false;
         // ── end pdf_manipulator patch ──
 
-        for (span_idx, span) in spans.into_iter().enumerate() {
+        for span_idx in 0..old_len {
+            // ── pdf_manipulator patch: the span is taken out of its place ──
+            let span = std::mem::replace(&mut spans[span_idx], placeholder.clone());
+            // ── end pdf_manipulator patch ──
             if current_span.is_none() {
                 // First span — move, no clone needed
                 // ── pdf_manipulator patch: the open span's character count and script are kept, not recounted ──
@@ -5632,7 +5640,10 @@ impl<'doc> TextExtractor<'doc> {
                         );
                     }
                 }
-                merged.push(current);
+                // ── pdf_manipulator patch: at most `span_idx` spans are joined by now, so this place has been read ──
+                spans[merged_len] = current;
+                merged_len += 1;
+                // ── end pdf_manipulator patch ──
                 // ── pdf_manipulator patch: the open span's character count and script are kept ──
                 current_chars = span_char_count;
                 current_arabic = touches_arabic(&span.text);
@@ -5643,12 +5654,19 @@ impl<'doc> TextExtractor<'doc> {
 
         // Don't forget the last span
         if let Some(last) = current_span {
-            merged.push(last);
+            // ── pdf_manipulator patch: the places before the last one have been read ──
+            spans[merged_len] = last;
+            merged_len += 1;
+            // ── end pdf_manipulator patch ──
         }
 
-        log::debug!("Merged adjacent spans: {} -> {} spans", old_len, merged.len());
+        log::debug!("Merged adjacent spans: {} -> {} spans", old_len, merged_len);
 
-        self.spans = merged;
+        // ── pdf_manipulator patch: the places past the joined spans hold placeholders, and the list keeps the room of its spans, not of the doubling that grew it ──
+        spans.truncate(merged_len);
+        spans.shrink_to_fit();
+        self.spans = spans;
+        // ── end pdf_manipulator patch ──
     }
 
     /// Sort extracted characters by reading order (top-to-bottom, left-to-right).
