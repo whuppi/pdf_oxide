@@ -108,56 +108,13 @@ fn cmap_byte_to_gid(face: &ttf_parser::Face, byte: u8) -> Option<u16> {
     face.glyph_index(byte as char).map(|g| g.0)
 }
 
-/// Process-wide cache for the system font database.
-///
-/// `fontdb::Database::load_system_fonts()` walks every font directory on
-/// the host and parses each face it finds, which typically takes several
-/// seconds on first call. Before this cache was introduced, every
-/// `TextRasterizer::new()` (and therefore every `PageRenderer::new()`)
-/// paid that cost, and callers who constructed a fresh `PageRenderer`
-/// per page — which is the obvious first-draft usage from the Python /
-/// CLI surface — hit the scan once per page. A cold-cache ORAFOL 5400
-/// render took ~4.1 s on a warm machine for a single page because of
-/// this. See issue #331.
-///
-/// Switching to a process-wide `OnceLock<Arc<fontdb::Database>>` loads
-/// the database exactly once per process, and every subsequent
-/// `TextRasterizer` constructor takes a cheap `Arc::clone`. Wrapping
-/// in `Arc` is important so that the cache is still cheaply shareable
-/// across `TextRasterizer` instances in different rendering contexts
-/// without re-copying the full parsed font metadata. Callers that want
-/// a private / modified database can still construct one by hand and
-/// bypass this cache via `TextRasterizer::with_fontdb()`.
-static SYSTEM_FONTDB: std::sync::OnceLock<std::sync::Arc<fontdb::Database>> =
-    std::sync::OnceLock::new();
-
-fn system_fontdb() -> std::sync::Arc<fontdb::Database> {
-    // ── pdf_manipulator patch: the machine's font database is charged to the process, never to the lane that builds it first ──
-    crate::host::heap::process_owned(|| {
-    SYSTEM_FONTDB
-        .get_or_init(|| {
-            let mut db = fontdb::Database::new();
-            db.load_system_fonts();
-            // Guarantee a CJK-covering face exists no matter which fonts the
-            // host has installed. Registered under its real family name
-            // ("Droid Sans Fallback"), so the existing fallback resolver only
-            // reaches it as a last resort — after any system CJK font (Noto
-            // Sans/Serif CJK, SimSun, …). Without this, a composite (Type 0)
-            // font that references a glyph collection but embeds no outlines
-            // renders blank on CJK-fontless hosts. ISO 32000-2 §9.7.5.2: a
-            // processor shall support the Adobe predefined character
-            // collections even when the PDF embeds no outlines for them.
-            #[cfg(feature = "cjk-render-fallback")]
-            db.load_font_data(
-                crate::fonts::form_fallback::font_bytes(crate::fonts::form_fallback::Fallback::Cjk)
-                    .to_vec(),
-            );
-            std::sync::Arc::new(db)
-        })
-        .clone()
-    })
-    // ── end pdf_manipulator patch ──
+// ── pdf_manipulator patch: the faces a render draws unembedded fonts with are the executor's font env, never the machine's ──
+/// The face database of the executor's font env: the bundled standard faces
+/// and the families and fallbacks of `PdfConfig.fonts`, in memory.
+fn env_fontdb() -> std::sync::Arc<crate::host::font_env::FontDb> {
+    crate::host::font_env::current().db()
 }
+// ── end pdf_manipulator patch ──
 
 /// Process-wide cache mapping fontdb::ID → (font bytes, face index).
 ///
@@ -168,21 +125,26 @@ fn system_fontdb() -> std::sync::Arc<fontdb::Database> {
 /// subsequent access to a cheap `Arc::clone`.
 // ── pdf_manipulator patch: the cache holds a byte budget of the machine's fonts, evicting the least recently used ──
 static FONT_BYTES_CACHE: std::sync::OnceLock<
-    std::sync::Mutex<crate::host::font_budget::ByteCache<fontdb::ID, (Arc<Vec<u8>>, u32)>>,
+    std::sync::Mutex<crate::host::font_budget::ByteCache<(u64, fontdb::ID), (Arc<Vec<u8>>, u32)>>,
 > = std::sync::OnceLock::new();
 
-fn cached_font_bytes(id: fontdb::ID, db: &fontdb::Database) -> Option<(Arc<Vec<u8>>, u32)> {
+/// The bytes of face `id` of `db`. The cache is keyed by the database's serial
+/// too: the ids of two envs' databases name different faces.
+fn cached_font_bytes(
+    id: fontdb::ID,
+    db: &crate::host::font_env::FontDb,
+) -> Option<(Arc<Vec<u8>>, u32)> {
     use crate::host::font_budget::{ByteCache, MACHINE_FONT_BYTES};
     let cache = FONT_BYTES_CACHE
         .get_or_init(|| std::sync::Mutex::new(ByteCache::lru(MACHINE_FONT_BYTES)));
     {
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get(&id) {
+        if let Some(entry) = guard.get(&(db.serial, id)) {
             return Some(entry.clone());
         }
     }
     // ── end pdf_manipulator patch ──
-    // ── pdf_manipulator patch: the machine's fonts are the process's bytes, not the lane's ──
+    // ── pdf_manipulator patch: a face's bytes are the process's, not the lane's ──
     crate::host::heap::process_owned(|| {
         let mut result: Option<(Arc<Vec<u8>>, u32)> = None;
         db.with_face_data(id, |data, index| {
@@ -190,7 +152,7 @@ fn cached_font_bytes(id: fontdb::ID, db: &fontdb::Database) -> Option<(Arc<Vec<u
         });
         if let Some(ref entry) = result {
             let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-            guard.insert_charged(id, entry.clone(), entry.0.len());
+            guard.insert_charged((db.serial, id), entry.clone(), entry.0.len());
         }
         result
     })
@@ -248,15 +210,15 @@ impl CachedFace {
 
 // ── pdf_manipulator patch: the cache holds a byte budget of faces, evicting the least recently used ──
 static FACE_CACHE: std::sync::OnceLock<
-    std::sync::Mutex<crate::host::font_budget::ByteCache<(fontdb::ID, u32), Arc<CachedFace>>>,
+    std::sync::Mutex<crate::host::font_budget::ByteCache<(u64, fontdb::ID, u32), Arc<CachedFace>>>,
 > = std::sync::OnceLock::new();
 
-fn cached_face(id: fontdb::ID, data: Arc<Vec<u8>>, index: u32) -> Option<Arc<CachedFace>> {
+fn cached_face(serial: u64, id: fontdb::ID, data: Arc<Vec<u8>>, index: u32) -> Option<Arc<CachedFace>> {
     use crate::host::font_budget::{ByteCache, MACHINE_FACE_BYTES};
     let cache = FACE_CACHE.get_or_init(|| std::sync::Mutex::new(ByteCache::lru(MACHINE_FACE_BYTES)));
     {
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get(&(id, index)) {
+        if let Some(entry) = guard.get(&(serial, id, index)) {
             return Some(entry.clone());
         }
     }
@@ -268,72 +230,24 @@ fn cached_face(id: fontdb::ID, data: Arc<Vec<u8>>, index: u32) -> Option<Arc<Cac
         let arc = Arc::new(face);
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         // a face above the budget is returned but not kept
-        guard.insert_charged((id, index), arc.clone(), charge);
+        guard.insert_charged((serial, id, index), arc.clone(), charge);
         Some(arc)
     })
     // ── end pdf_manipulator patch ──
 }
 
-/// Process-wide CJK fallback font — loaded once per process, shared by all
-/// TextRasterizer instances.
-///
-/// Before this cache, every glyph that fell through to the CJK path called
-/// `load_cjk_fallback()`, which iterated 7+ fontdb queries and cloned a
-/// 10–20 MB Noto CJK binary. Now that work is done exactly once.
-static CJK_FALLBACK: std::sync::OnceLock<Option<(fontdb::ID, Arc<Vec<u8>>, u32)>> =
-    std::sync::OnceLock::new();
-
-fn get_cjk_fallback_cached(db: &fontdb::Database) -> Option<(fontdb::ID, Arc<Vec<u8>>, u32)> {
-    // ── pdf_manipulator patch: the CJK fallback font is charged to the process, never to the lane that builds it first ──
-    crate::host::heap::process_owned(|| {
-    CJK_FALLBACK
-        .get_or_init(|| {
-            let prioritized_variants = [
-                "Noto Sans CJK SC",
-                "Noto Serif CJK SC",
-                "Droid Sans Fallback",
-                "SimSun",
-                "WenQuanYi Micro Hei",
-                "Noto Sans CJK JP",
-                "Noto Serif CJK JP",
-            ];
-            for variant in prioritized_variants {
-                let query = fontdb::Query {
-                    families: &[fontdb::Family::Name(variant)],
-                    weight: fontdb::Weight::NORMAL,
-                    stretch: fontdb::Stretch::Normal,
-                    style: fontdb::Style::Normal,
-                };
-                if let Some(id) = db.query(&query) {
-                    if let Some((arc, idx)) = cached_font_bytes(id, db) {
-                        log::debug!(
-                            "CJK fallback: matched '{}', idx={}, size={} bytes",
-                            variant,
-                            idx,
-                            arc.len()
-                        );
-                        return Some((id, arc, idx));
-                    }
-                }
-            }
-            let query = fontdb::Query {
-                families: &[fontdb::Family::SansSerif],
-                weight: fontdb::Weight::NORMAL,
-                stretch: fontdb::Stretch::Normal,
-                style: fontdb::Style::Normal,
-            };
-            if let Some(id) = db.query(&query) {
-                if let Some((arc, idx)) = cached_font_bytes(id, db) {
-                    return Some((id, arc, idx));
-                }
-            }
-            None
-        })
-        .as_ref()
-        .map(|(id, arc, idx)| (*id, Arc::clone(arc), *idx))
-    })
-    // ── end pdf_manipulator patch ──
+// ── pdf_manipulator patch: a glyph the face lacks comes from the first fallback of the env that has it ──
+/// The first fallback face of `db` whose cmap has a glyph for `c`, with its
+/// bytes; the fallbacks are the caller's, in the order it listed them.
+fn fallback_with_glyph(
+    db: &crate::host::font_env::FontDb,
+    c: char,
+) -> Option<(fontdb::ID, Arc<Vec<u8>>, u32)> {
+    let id = db.fallback_with_glyph(c)?;
+    let (bytes, index) = cached_font_bytes(id, db)?;
+    Some((id, bytes, index))
 }
+// ── end pdf_manipulator patch ──
 
 /// Process-wide cache for the bundled Droid Sans Fallback face used by the
 /// page-render substitution path (ISO 32000-2 §9.7.5.2 — predefined CIDFont
@@ -436,13 +350,11 @@ impl GlyphDropTally {
 
 /// Rasterizer for PDF text operations.
 pub struct TextRasterizer {
-    /// Font database for system font fallback.
-    ///
-    /// Shared across rasterizers via a process-wide `OnceLock` cache so
-    /// we don't re-scan the system font directories on every new
-    /// `PageRenderer`. See the `SYSTEM_FONTDB` docstring for the
-    /// measurement that motivated the switch.
-    fontdb: std::sync::Arc<fontdb::Database>,
+    // ── pdf_manipulator patch: the faces of the executor's font env ──
+    /// The faces unembedded fonts are drawn with: the executor's font env,
+    /// built once for the env and shared by every rasterizer of the lane.
+    fontdb: std::sync::Arc<crate::host::font_env::FontDb>,
+    // ── end pdf_manipulator patch ──
 
     /// Fonts already named in a glyph-drop warning on the current page.
     ///
@@ -486,24 +398,15 @@ fn paint_glyph(
 // ── end pdf_manipulator patch ──
 
 impl TextRasterizer {
-    /// Create a new text rasterizer using the cached system font database.
+    // ── pdf_manipulator patch: the faces of the executor's font env ──
+    /// Create a new text rasterizer over the executor's font env.
     pub fn new() -> Self {
         Self {
-            fontdb: system_fontdb(),
+            fontdb: env_fontdb(),
             warned_fonts: Default::default(),
         }
     }
-
-    /// Construct with a caller-supplied font database. Bypasses the
-    /// process-wide cache — useful for tests or callers that need to
-    /// pre-populate the database with non-system fonts.
-    #[allow(dead_code)]
-    pub fn with_fontdb(fontdb: std::sync::Arc<fontdb::Database>) -> Self {
-        Self {
-            fontdb,
-            warned_fonts: Default::default(),
-        }
-    }
+    // ── end pdf_manipulator patch ──
 
     /// Forget which fonts a glyph-drop warning has named. `PageRenderer`
     /// calls this at the start of every page, making the warning
@@ -1040,158 +943,22 @@ impl TextRasterizer {
         Err(Error::InvalidPdf(format!("Font {} not found", font_name)))
     }
 
-    /// Find and load font data from system. Returns a `fontdb::ID` alongside
-    /// the `Arc`-wrapped bytes so callers can look up the parsed-face cache.
+    // ── pdf_manipulator patch: an unembedded font is drawn with the face its env gives its name, never one of the machine's ──
+    /// The face that draws the unembedded font `pdf_font_name`, with its
+    /// bytes: a family of `PdfConfig.fonts` by name, else the standard face of
+    /// the name's class (sans, serif or mono). `None` when the env holds
+    /// neither, which drops the glyphs and warns. Returns a `fontdb::ID`
+    /// alongside the `Arc`-wrapped bytes so callers can look up the
+    /// parsed-face cache.
     fn load_font_data(&self, pdf_font_name: &str) -> Option<(fontdb::ID, Arc<Vec<u8>>, u32)> {
-        // Strip subset prefix (e.g., "ABCDEF+FontName" -> "FontName")
-        let clean_name = if let Some(plus_idx) = pdf_font_name.find('+') {
-            &pdf_font_name[plus_idx + 1..]
-        } else {
-            pdf_font_name
+        let Some(id) = self.fontdb.resolve(pdf_font_name) else {
+            log::debug!("No face of the font env draws '{}'", pdf_font_name);
+            return None;
         };
-
-        // Handle common CJK names and encoding markers
-        let is_cjk_probability = clean_name.contains("GB2312") 
-            || clean_name.contains("Identity")
-            || clean_name.contains("楷体") 
-            || clean_name.contains("æ¥·ä½") // Mojibake variant
-            || clean_name.contains("宋体")
-            || clean_name.contains("å®\u{008b}ä½") // Mojibake variant
-            || clean_name.contains("黑体")
-            || clean_name.contains("é»\u{0091}ä½") // Mojibake variant
-            || clean_name.contains("FangSong")
-            || clean_name.contains("SimSun")
-            || clean_name.contains("SimHei")
-            || clean_name.contains("KaiTi")
-            || pdf_font_name == "F1";
-
-        let final_name = if clean_name.contains("楷体")
-            || clean_name.contains("æ¥·ä½")
-            || clean_name.contains("KaiTi")
-        {
-            "KaiTi"
-        } else if clean_name.contains("宋体")
-            || clean_name.contains("å®\u{008b}ä½")
-            || clean_name.contains("SimSun")
-        {
-            "SimSun"
-        } else if clean_name.contains("黑体")
-            || clean_name.contains("é»\u{0091}ä½")
-            || clean_name.contains("SimHei")
-        {
-            "SimHei"
-        } else {
-            clean_name
-        };
-
-        // Map well-known PDF/LaTeX font names to system font equivalents
-        let mut variants = vec![final_name.to_string()];
-
-        // URW/TeX font mappings to URW base35 system fonts
-        if clean_name.contains("URWPalladioL") || clean_name.contains("Palatino") {
-            variants.insert(0, "P052".to_string());
-            variants.push("Palatino Linotype".to_string());
-            variants.push("TeX Gyre Pagella".to_string());
-        } else if clean_name.contains("NimbusRomNo9L") || clean_name.contains("NimbusRoman") {
-            variants.insert(0, "Nimbus Roman".to_string());
-            variants.push("Times New Roman".to_string());
-        } else if clean_name.contains("NimbusSanL") || clean_name.contains("NimbusSans") {
-            variants.insert(0, "Nimbus Sans".to_string());
-            variants.push("Arial".to_string());
-        } else if clean_name.contains("NimbusMonL") || clean_name.contains("NimbusMono") {
-            variants.insert(0, "Nimbus Mono PS".to_string());
-            variants.push("Courier New".to_string());
-        } else if clean_name.contains("CMSS")
-            || clean_name.contains("CMR")
-            || clean_name.contains("CMBX")
-        {
-            // Computer Modern fonts (LaTeX) — use Latin Modern or serif fallback
-            variants.push("Latin Modern Roman".to_string());
-            variants.push("Computer Modern".to_string());
-        } else if clean_name.contains("URWBookmanL") || clean_name.contains("Bookman") {
-            variants.insert(0, "Bookman URW".to_string());
-        } else if clean_name.contains("CenturySchL") || clean_name.contains("NewCentury") {
-            variants.insert(0, "C059".to_string());
-        } else if clean_name.contains("URWChanceryL") || clean_name.contains("Chancery") {
-            variants.insert(0, "Z003".to_string());
-        }
-
-        if is_cjk_probability {
-            variants.push("Noto Sans CJK SC".to_string());
-            variants.push("Noto Serif CJK SC".to_string());
-            variants.push("WenQuanYi Micro Hei".to_string());
-            variants.push("Droid Sans Fallback".to_string());
-        }
-
-        // Generic fallbacks — detect serif vs sans-serif
-        let is_serif = clean_name.contains("Roman")
-            || clean_name.contains("Serif")
-            || clean_name.contains("Times")
-            || clean_name.contains("Palladio")
-            || clean_name.contains("Palatino")
-            || clean_name.contains("Bookman")
-            || clean_name.contains("Garamond")
-            || clean_name.contains("Century")
-            || clean_name.contains("Georgia")
-            || clean_name.contains("CMR")
-            || clean_name.contains("CMBX")
-            || clean_name.contains("CMTI");
-        if is_serif {
-            variants.push("Times New Roman".to_string());
-            variants.push("Liberation Serif".to_string());
-            variants.push("DejaVu Serif".to_string());
-        }
-        variants.push("Arial".to_string());
-        variants.push("Helvetica".to_string());
-        variants.push("Liberation Sans".to_string());
-        variants.push("DejaVu Sans".to_string());
-        variants.push("Noto Sans".to_string());
-        variants.push("FreeSans".to_string());
-
-        let weight = if pdf_font_name.contains("Bold") || pdf_font_name.contains("Black") {
-            fontdb::Weight::BOLD
-        } else {
-            fontdb::Weight::NORMAL
-        };
-
-        let style = if pdf_font_name.contains("Italic") || pdf_font_name.contains("Oblique") {
-            fontdb::Style::Italic
-        } else {
-            fontdb::Style::Normal
-        };
-
-        for variant in variants {
-            let families = [
-                fontdb::Family::Name(&variant),
-                fontdb::Family::Serif,
-                fontdb::Family::SansSerif,
-            ];
-            let query = fontdb::Query {
-                families: &families,
-                weight,
-                stretch: fontdb::Stretch::Normal,
-                style,
-            };
-
-            if let Some(id) = self.font_db().query(&query) {
-                if let Some((arc_data, index)) = cached_font_bytes(id, self.font_db()) {
-                    log::debug!(
-                        "Matched system font for {}: variant={}, index={}, size={} bytes",
-                        pdf_font_name,
-                        variant,
-                        index,
-                        arc_data.len()
-                    );
-                    return Some((id, arc_data, index));
-                }
-            }
-        }
-        log::debug!(
-            "No system font matched for '{}' after trying all fallback variants",
-            pdf_font_name
-        );
-        None
+        let (data, index) = cached_font_bytes(id, &self.fontdb)?;
+        Some((id, data, index))
     }
+    // ── end pdf_manipulator patch ──
 
     // ── pdf_manipulator patch: expose the face an unembedded font is drawn with, so the text-mode oracle uses the rasteriser's own resolution ──
     #[cfg(test)]
@@ -1200,11 +967,6 @@ impl TextRasterizer {
         Some((data, index))
     }
     // ── end pdf_manipulator patch ──
-
-    /// Access the font database.
-    fn font_db(&self) -> &fontdb::Database {
-        &self.fontdb
-    }
 
     /// Render Unicode text using shaped glyphs.
     /// Returns the total horizontal advance in PDF points.
@@ -1231,7 +993,7 @@ impl TextRasterizer {
         //    on every text segment.  Embedded fonts (font_id == None) are not cached
         //    because they are unique per-PDF and typically only rendered once.
         let cached_arc: Option<Arc<CachedFace>> =
-            font_id.and_then(|id| cached_face(id, Arc::clone(&font_data), index));
+            font_id.and_then(|id| cached_face(self.fontdb.serial, id, Arc::clone(&font_data), index));
 
         // ── pdf_manipulator patch: the face is parsed once for outlines and cmap; no shaper is built ──
         // Storage for locally-created faces when there is no cache entry
@@ -1574,11 +1336,14 @@ impl TextRasterizer {
                 last_fallback_cluster = Some(cluster);
 
                 // Try to find character in fallback CJK fonts.
-                // get_cjk_fallback_cached() hits a process-wide OnceLock after the
-                // first call — no fontdb queries or font clones on subsequent glyphs.
-                if let Some((cjk_id, cjk_arc, cjk_index)) = get_cjk_fallback_cached(self.font_db())
+                // ── pdf_manipulator patch: the glyph comes from the first fallback of the env that has it ──
+                if let Some((cjk_id, cjk_arc, cjk_index)) =
+                    fallback_with_glyph(&self.fontdb, char_at_pos)
                 {
-                    if let Some(cjk_cached) = cached_face(cjk_id, cjk_arc, cjk_index) {
+                    if let Some(cjk_cached) =
+                        cached_face(self.fontdb.serial, cjk_id, cjk_arc, cjk_index)
+                    {
+                    // ── end pdf_manipulator patch ──
                         if let Some(cjk_glyph_id) = cjk_cached.ttf_face.glyph_index(char_at_pos) {
                             let mut cjk_pb = PathBuilder::new();
                             let mut cjk_builder = SkiaOutlineBuilder(&mut cjk_pb);
@@ -2280,7 +2045,7 @@ mod tests {
     /// next page names the same broken font again.
     #[test]
     fn glyph_drop_report_is_once_per_font_per_page() {
-        let rasterizer = TextRasterizer::with_fontdb(std::sync::Arc::new(fontdb::Database::new()));
+        let rasterizer = TextRasterizer::new();
         assert!(rasterizer.first_report_for("OncePerPage+UniqueA"));
         assert!(!rasterizer.first_report_for("OncePerPage+UniqueA"));
         assert!(rasterizer.first_report_for("OncePerPage+UniqueB"));
@@ -2329,20 +2094,6 @@ mod tests {
             })
             .expect("bundled face data must be present");
         assert!(covered, "bundled CJK fallback must cover representative CJK glyphs");
-    }
-
-    /// The process-wide system font database must always expose a CJK-capable
-    /// "Droid Sans Fallback" face when the feature is on — the guaranteed
-    /// last-resort lookup key `get_cjk_fallback_cached` and `load_font_data`
-    /// rely on. Without the feature this would be absent on a CJK-fontless host
-    /// and composite fonts with no embedded outlines would render blank.
-    #[cfg(feature = "cjk-render-fallback")]
-    #[test]
-    fn system_fontdb_registers_cjk_fallback() {
-        assert!(
-            query_droid_fallback(&system_fontdb()).is_some(),
-            "system_fontdb must expose Droid Sans Fallback under cjk-render-fallback"
-        );
     }
 
     /// Build a minimal Type0 FontInfo for advance-measurement tests.
@@ -2591,7 +2342,7 @@ mod tests {
         font.cjk_substitution =
             Some(crate::fonts::predefined_cidfont::CharacterCollection::AdobeJapan1);
 
-        let rasterizer = TextRasterizer::with_fontdb(std::sync::Arc::new(fontdb::Database::new()));
+        let rasterizer = TextRasterizer::new();
         let mut pixmap = Pixmap::new(16, 16).expect("pixmap");
         let paint = Paint::default();
         // CID 1200 (一) twice — default width 1000 ⇒ 10 pt per glyph at Tfs 10.

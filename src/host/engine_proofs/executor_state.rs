@@ -4,7 +4,6 @@
 use super::support::{pdf_from_objects, stream_object};
 use crate::document::PdfDocument;
 use crate::fonts::cmap::cmap_cache_size;
-use crate::fonts::form_fallback::{self, Fallback};
 use crate::fonts::global_cache::global_font_cache_stats;
 use crate::host::engine_state::EngineState;
 
@@ -90,19 +89,22 @@ fn fonts_that_load_fonts_render_and_extract_inside_a_lane() {
     }
 }
 
-/// Registering a fallback font twice keeps the second, and the form-flatten
-/// lookup returns it. No Dart battery can observe this: the router replays one
-/// registration to every lane, and which bytes a lane holds shows only in the
+/// Configuring the fonts twice keeps the second env, and the form-flatten
+/// lookup reads it. No Dart battery can observe this: the router replays one
+/// configuration to every lane, and which fonts a lane holds shows only in the
 /// font the engine embeds, which a form fixture would have to render to tell.
 #[test]
-fn a_fallback_font_registered_twice_is_the_second() {
+fn a_font_env_installed_twice_is_the_second() {
+    use crate::host::font_env::{self, FontEnv, StandardFaces};
+    use std::sync::Arc;
     let _lane = EngineState::new();
-    crate::host::dispatch::register_fallback_font("cjk", vec![1, 2, 3]).unwrap();
-    crate::host::dispatch::register_fallback_font("cjk", vec![9, 8]).unwrap();
+    let env_of = |bytes: Vec<u8>| FontEnv::new(StandardFaces::None, Vec::new(), vec![Arc::from(bytes)]);
+    font_env::install(env_of(vec![1, 2, 3]));
+    font_env::install(env_of(vec![9, 8]));
 
-    let registered = crate::host::caches::with(|e| e.registered(Fallback::Cjk));
-    assert_eq!(registered.as_deref(), Some(&[9u8, 8][..]));
-    let resolved = form_fallback::resolve_font_bytes(Fallback::Cjk).expect("a registered font");
-    assert_eq!(&*resolved, &[9u8, 8][..]);
-    assert!(crate::host::caches::with(|e| e.registered(Fallback::Emoji)).is_none());
+    let held = font_env::current();
+    assert_eq!(held.fallbacks().len(), 1);
+    assert_eq!(&*held.fallbacks()[0], &[9u8, 8][..]);
+    // Bytes that are no font cover nothing, so no run is baked from them.
+    assert!(held.covering("東").is_none());
 }

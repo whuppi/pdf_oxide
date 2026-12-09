@@ -1,0 +1,425 @@
+//! The fonts one executor draws and embeds with: the standard faces, the
+//! families the caller named and the fallbacks it supplied.
+//!
+//! This file is part of the pdf_manipulator host layer (NOT upstream).
+//!
+//! A [`FontEnv`] is immutable. The caller's `PdfConfig.fonts` reaches each lane
+//! as one `configureFonts` job, and `EngineCaches` holds the env it made for
+//! the lane's life; a new env replaces the old, a reset drops it. Nothing reads
+//! the machine's fonts: a font the env does not hold is a font the document
+//! gets no face for.
+//!
+//! The env answers three questions:
+//! - which face stands in for an unembedded font of this name and style
+//!   (`FontDb::resolve`): a family of the caller's, else the standard face of
+//!   the name's class (sans, serif or mono), else none;
+//! - which fallback covers a glyph the face lacks (`FontEnv::fallback_for`),
+//!   by the fallback's own cmap, in the order the caller listed them;
+//! - which fallback covers a whole text (`FontEnv::covering`), for a form
+//!   value baked into one embedded font.
+
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+
+/// The faces of one family, by style. A style the caller left out falls back
+/// to the nearest one it gave.
+#[derive(Clone, Default)]
+pub struct FontSet {
+    /// The upright face at normal weight.
+    pub regular: Option<Arc<[u8]>>,
+    /// The upright bold face.
+    pub bold: Option<Arc<[u8]>>,
+    /// The italic face at normal weight.
+    pub italic: Option<Arc<[u8]>>,
+    /// The italic bold face.
+    pub bold_italic: Option<Arc<[u8]>>,
+}
+
+impl FontSet {
+    fn faces(&self) -> impl Iterator<Item = (&Arc<[u8]>, bool, bool)> {
+        [
+            (&self.regular, false, false),
+            (&self.bold, true, false),
+            (&self.italic, false, true),
+            (&self.bold_italic, true, true),
+        ]
+        .into_iter()
+        .filter_map(|(face, bold, italic)| face.as_ref().map(|f| (f, bold, italic)))
+    }
+}
+
+/// Where the faces of an unembedded standard font (Helvetica, Times, Courier
+/// and every name of their class) come from.
+#[derive(Clone)]
+pub enum StandardFaces {
+    /// The twelve Liberation faces compiled into the engine.
+    Bundled,
+    /// None: only the caller's families and fallbacks draw.
+    None,
+    /// The caller's own faces for each class.
+    Custom {
+        /// The sans-serif faces.
+        sans: FontSet,
+        /// The serif faces.
+        serif: FontSet,
+        /// The monospaced faces.
+        mono: FontSet,
+    },
+}
+
+/// One executor's fonts.
+pub struct FontEnv {
+    standard: StandardFaces,
+    families: Vec<(String, FontSet)>,
+    fallbacks: Vec<Arc<[u8]>>,
+    #[cfg(feature = "system-fonts")]
+    db: OnceLock<Arc<FontDb>>,
+    #[cfg(not(feature = "system-fonts"))]
+    _db: OnceLock<()>,
+}
+
+impl FontEnv {
+    /// The env of an instance that configured no fonts: the bundled standard
+    /// faces and nothing else.
+    pub fn bundled() -> Self {
+        Self::new(StandardFaces::Bundled, Vec::new(), Vec::new())
+    }
+
+    /// An env of the standard faces, the named families and the fallbacks.
+    pub fn new(
+        standard: StandardFaces,
+        families: Vec<(String, FontSet)>,
+        fallbacks: Vec<Arc<[u8]>>,
+    ) -> Self {
+        Self {
+            standard,
+            families,
+            fallbacks,
+            #[cfg(feature = "system-fonts")]
+            db: OnceLock::new(),
+            #[cfg(not(feature = "system-fonts"))]
+            _db: OnceLock::new(),
+        }
+    }
+
+    /// The fallbacks, in the order the caller listed them.
+    pub fn fallbacks(&self) -> &[Arc<[u8]>] {
+        &self.fallbacks
+    }
+
+    /// The first fallback whose cmap covers every glyph of `text` that is not
+    /// a space or a control character; None when no single fallback does.
+    pub fn covering(&self, text: &str) -> Option<Arc<[u8]>> {
+        self.fallbacks.iter().find(|face| covers(face, text)).cloned()
+    }
+
+    /// The first fallback whose cmap has a glyph for `c`.
+    pub fn fallback_for(&self, c: char) -> Option<Arc<[u8]>> {
+        let one = c.to_string();
+        self.fallbacks.iter().find(|face| covers(face, &one)).cloned()
+    }
+}
+
+/// Whether the face has a glyph for every character of `text` that draws.
+pub fn covers(face: &[u8], text: &str) -> bool {
+    let Ok(parsed) = ttf_parser::Face::parse(face, 0) else {
+        return false;
+    };
+    text.chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .all(|c| parsed.glyph_index(c).is_some())
+}
+
+/// The env of the executor on the calling thread.
+pub fn current() -> Arc<FontEnv> {
+    crate::host::caches::with(|e| e.font_env())
+}
+
+/// Makes `env` the calling thread's executor's fonts.
+pub fn install(env: FontEnv) {
+    crate::host::caches::with(|e| e.set_font_env(Arc::new(env)));
+}
+
+// ── The face database an env draws from ──
+
+#[cfg(feature = "system-fonts")]
+pub(crate) use database::FontDb;
+
+#[cfg(feature = "system-fonts")]
+mod database {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// One face of the database.
+    #[derive(Clone, Copy)]
+    struct Entry {
+        id: fontdb::ID,
+        bold: bool,
+        italic: bool,
+    }
+
+    /// An in-memory `fontdb` database of an env's faces, and the tables that
+    /// say which face answers a name. Nothing in it came from the machine.
+    pub(crate) struct FontDb {
+        /// Names this database among all the envs of the process, so a cache
+        /// keyed by a face id never mixes the faces of two envs.
+        pub serial: u64,
+        db: fontdb::Database,
+        named: HashMap<String, Vec<Entry>>,
+        sans: Vec<Entry>,
+        serif: Vec<Entry>,
+        mono: Vec<Entry>,
+        fallbacks: Vec<fontdb::ID>,
+    }
+
+    impl std::ops::Deref for FontDb {
+        type Target = fontdb::Database;
+
+        fn deref(&self) -> &fontdb::Database {
+            &self.db
+        }
+    }
+
+    /// The name of a family as the caller and the PDF spell it, for comparing:
+    /// lower case, with spaces, hyphens and underscores dropped.
+    fn key(name: &str) -> String {
+        name.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    }
+
+    fn load(db: &mut fontdb::Database, bytes: &[u8]) -> Vec<Entry> {
+        let before: std::collections::HashSet<fontdb::ID> = db.faces().map(|f| f.id).collect();
+        db.load_font_data(bytes.to_vec());
+        db.faces()
+            .filter(|f| !before.contains(&f.id))
+            .map(|f| Entry {
+                id: f.id,
+                bold: f.weight.0 >= 600,
+                italic: f.style != fontdb::Style::Normal,
+            })
+            .collect()
+    }
+
+    fn load_set(db: &mut fontdb::Database, set: &FontSet) -> Vec<Entry> {
+        let mut entries = Vec::new();
+        for (face, bold, italic) in set.faces() {
+            for mut entry in load(db, face) {
+                // The slot the caller put the face in says its style, whatever
+                // the face's own tables claim.
+                entry.bold = bold;
+                entry.italic = italic;
+                entries.push(entry);
+            }
+        }
+        entries
+    }
+
+    /// The face of `entries` that suits `bold` and `italic` best: the exact
+    /// style, then the same weight, then the first.
+    fn pick(entries: &[Entry], bold: bool, italic: bool) -> Option<fontdb::ID> {
+        entries
+            .iter()
+            .find(|e| e.bold == bold && e.italic == italic)
+            .or_else(|| entries.iter().find(|e| e.bold == bold))
+            .or_else(|| entries.first())
+            .map(|e| e.id)
+    }
+
+    /// The class of a font name: monospaced, serif or sans.
+    fn class_of(name: &str) -> Class {
+        let lower = name.to_lowercase();
+        let has = |words: &[&str]| words.iter().any(|w| lower.contains(w));
+        if has(&["courier", "mono", "consolas", "typewriter", "menlo", "fixed", "lucida console"]) {
+            Class::Mono
+        } else if has(&[
+            "times", "roman", "serif", "georgia", "garamond", "palatino", "palladio", "bookman",
+            "century", "minion", "cambria", "didot", "cmr", "cmbx", "cmti", "nimbusrom",
+        ]) && !has(&["sans"])
+        {
+            Class::Serif
+        } else {
+            Class::Sans
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Class {
+        Sans,
+        Serif,
+        Mono,
+    }
+
+    impl FontDb {
+        fn build(env: &FontEnv) -> Self {
+            static SERIAL: AtomicU64 = AtomicU64::new(1);
+            let mut db = fontdb::Database::new();
+            let (mut sans, mut serif, mut mono) = (Vec::new(), Vec::new(), Vec::new());
+            match &env.standard {
+                StandardFaces::Bundled => {
+                    for (names, into) in [
+                        (
+                            ["Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique"],
+                            &mut sans,
+                        ),
+                        (["Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic"], &mut serif),
+                        (["Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique"], &mut mono),
+                    ] {
+                        for (name, (bold, italic)) in
+                            names.iter().zip([(false, false), (true, false), (false, true), (true, true)])
+                        {
+                            // The faces ship with the build that embeds them
+                            // (`pdfa`); a render-only build draws no standard font.
+                            #[cfg(all(feature = "pdfa", feature = "rendering"))]
+                            if let Some(face) = bundled_face(name) {
+                                for mut entry in load(&mut db, &face) {
+                                    entry.bold = bold;
+                                    entry.italic = italic;
+                                    into.push(entry);
+                                }
+                            }
+                            #[cfg(not(all(feature = "pdfa", feature = "rendering")))]
+                            let _ = (name, bold, italic, &mut *into);
+                        }
+                    }
+                },
+                StandardFaces::None => {},
+                StandardFaces::Custom { sans: s, serif: r, mono: m } => {
+                    sans = load_set(&mut db, s);
+                    serif = load_set(&mut db, r);
+                    mono = load_set(&mut db, m);
+                },
+            }
+            let mut named: HashMap<String, Vec<Entry>> = HashMap::new();
+            for (name, set) in &env.families {
+                named.entry(key(name)).or_default().extend(load_set(&mut db, set));
+            }
+            let fallbacks = env
+                .fallbacks
+                .iter()
+                .flat_map(|face| load(&mut db, face))
+                .map(|e| e.id)
+                .collect();
+            Self { serial: SERIAL.fetch_add(1, Ordering::Relaxed), db, named, sans, serif, mono, fallbacks }
+        }
+
+        /// The face that draws an unembedded font called `pdf_font_name`:
+        /// a family of the caller's by name, else the standard face of the
+        /// name's class; None when the env holds neither.
+        pub(crate) fn resolve(&self, pdf_font_name: &str) -> Option<fontdb::ID> {
+            let name = match pdf_font_name.split_once('+') {
+                Some((tag, rest)) if tag.len() == 6 && tag.bytes().all(|b| b.is_ascii_uppercase()) => rest,
+                _ => pdf_font_name,
+            };
+            let lower = name.to_lowercase();
+            let bold = lower.contains("bold") || lower.contains("black") || lower.contains("heavy");
+            let italic = lower.contains("italic") || lower.contains("oblique");
+            // The family part: before the style, `Arial-BoldMT` is `arial`.
+            let family = key(name.split(['-', ',']).next().unwrap_or(name));
+            if let Some(entries) = self.named.get(&family).or_else(|| self.named.get(&key(name))) {
+                return pick(entries, bold, italic);
+            }
+            let entries = match class_of(name) {
+                Class::Sans => &self.sans,
+                Class::Serif => &self.serif,
+                Class::Mono => &self.mono,
+            };
+            pick(entries, bold, italic)
+        }
+
+        /// The face that may stand in for `pdf_font_name` in a file that must
+        /// carry its fonts (PDF/A): a family of the caller's by name, or the
+        /// standard face of a name that has the metrics of a standard font
+        /// (Arial, Times New Roman, Courier New and their kin). A font of any
+        /// other name has no stand-in: its widths would not hold.
+        pub(crate) fn resolve_exact(&self, pdf_font_name: &str) -> Option<fontdb::ID> {
+            let name = match pdf_font_name.split_once('+') {
+                Some((tag, rest)) if tag.len() == 6 && tag.bytes().all(|b| b.is_ascii_uppercase()) => rest,
+                _ => pdf_font_name,
+            };
+            let lower = name.to_lowercase();
+            let family = key(name.split(['-', ',']).next().unwrap_or(name));
+            let named = self.named.get(&family).or_else(|| self.named.get(&key(name)));
+            let entries = match named {
+                Some(entries) => entries,
+                None => match family.as_str() {
+                    "arial" | "helvetica" | "arialmt" => &self.sans,
+                    "timesnewroman" | "times" | "timesnewromanps" | "timesnewromanpsmt" => &self.serif,
+                    "couriernew" | "courier" | "couriernewps" | "couriernewpsmt" => &self.mono,
+                    _ => return None,
+                },
+            };
+            let bold = lower.contains("bold");
+            let italic = lower.contains("italic") || lower.contains("oblique");
+            pick(entries, bold, italic)
+        }
+
+        /// The first fallback face the database holds that has a glyph for `c`.
+        pub(crate) fn fallback_with_glyph(&self, c: char) -> Option<fontdb::ID> {
+            self.fallbacks.iter().copied().find(|id| {
+                self.db
+                    .with_face_data(*id, |data, index| {
+                        ttf_parser::Face::parse(data, index)
+                            .map(|face| face.glyph_index(c).is_some())
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false)
+            })
+        }
+    }
+
+    /// The bundled faces, decoded: compiled in compressed, constant for the
+    /// process, so they are decoded once and every env's database copies them.
+    #[cfg(all(feature = "pdfa", feature = "rendering"))]
+    fn bundled_face(name: &str) -> Option<Arc<Vec<u8>>> {
+        static FACES: OnceLock<HashMap<&'static str, Arc<Vec<u8>>>> = OnceLock::new();
+        FACES
+            .get_or_init(|| {
+                crate::host::heap::process_owned(|| {
+                    [
+                        "Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique",
+                        "Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic",
+                        "Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique",
+                    ]
+                    .into_iter()
+                    .filter_map(|n| {
+                        crate::host::font_embed::standard_text_face(n).map(|f| (n, Arc::new(f)))
+                    })
+                    .collect()
+                })
+            })
+            .get(name)
+            .cloned()
+    }
+
+    /// The database of an env that holds the bundled faces and nothing else:
+    /// the same for every executor of the process, so it is built once.
+    fn shared_bundled_db() -> Arc<FontDb> {
+        static DB: OnceLock<Arc<FontDb>> = OnceLock::new();
+        DB.get_or_init(|| {
+            crate::host::heap::process_owned(|| {
+                Arc::new(FontDb::build(&FontEnv::new(StandardFaces::Bundled, Vec::new(), Vec::new())))
+            })
+        })
+        .clone()
+    }
+
+    impl FontEnv {
+        /// The face database of the env, built the first time it is asked for.
+        pub(crate) fn db(&self) -> Arc<FontDb> {
+            self.db
+                .get_or_init(|| {
+                    let bundled_only = matches!(self.standard, StandardFaces::Bundled)
+                        && self.families.is_empty()
+                        && self.fallbacks.is_empty();
+                    if bundled_only {
+                        shared_bundled_db()
+                    } else {
+                        Arc::new(FontDb::build(self))
+                    }
+                })
+                .clone()
+        }
+    }
+}

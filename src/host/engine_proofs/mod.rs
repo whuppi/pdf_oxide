@@ -42,6 +42,8 @@ mod incremental_wall;
 #[cfg(feature = "rendering")]
 mod ext_gstate_lines;
 mod filter_readers;
+#[cfg(all(feature = "rendering", feature = "pdfa"))]
+mod font_env;
 mod form_images;
 #[cfg(feature = "rendering")]
 mod extract_1bit;

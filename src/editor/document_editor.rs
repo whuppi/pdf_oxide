@@ -11273,13 +11273,18 @@ impl DocumentEditor {
                     // a missing font degrades to the /DA path with a warning
                     // (the pre-registry builds said "rebuild with the
                     // `cjk-form-fonts` feature" here). ──
-                    let bytes = match form_fallback::resolve_font_bytes(kind) {
+                    let sample: String = runs
+                        .iter()
+                        .filter(|r| r.fallback == Some(kind))
+                        .map(|r| r.text.as_str())
+                        .collect();
+                    let bytes = match form_fallback::resolve_font_bytes(kind, &sample) {
                         Some(b) => b,
                         None => {
                             self.flatten_warnings.push(format!(
                                 "field value contains {:?} characters the /DA font cannot \
-                                 render; register a fallback font (registerFallbackFont) or \
-                                 build with the `cjk-form-fonts` feature",
+                                 render, and no fallback in PdfConfig.fonts has a glyph for \
+                                 all of them",
                                 kind
                             ));
                             return Ok(None);

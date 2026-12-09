@@ -778,7 +778,7 @@ impl PdfAConverter {
     }
     // ── end pdf_manipulator patch ──
 
-    /// Embed a missing font by loading it from the system font database.
+    /// Embed a missing font from the executor's font env.
     ///
     /// Walks every page's /Resources/Font dict to find the font object whose /BaseFont
     /// matches `error.location`, then loads the matching face from fontdb and writes a
@@ -803,14 +803,14 @@ impl PdfAConverter {
             return Ok(());
         }
 
-        // Load font bytes from the system font database.
-        let font_bytes = match load_system_font_bytes(&font_name) {
+        // Load font bytes from the executor's font env.
+        let font_bytes = match load_env_font_bytes(&font_name) {
             Some(b) => b,
             None => {
                 result.add_error(ConversionError::new(
                     ErrorCode::FontNotEmbedded,
                     format!(
-                        "Font '{}' not found in system fonts; install the font to embed it",
+                        "Font '{}' has no face in the instance's fonts; add its family to PdfConfig.fonts to embed it",
                         font_name
                     ),
                 ));
@@ -868,7 +868,7 @@ impl PdfAConverter {
         result.add_action(
             ConversionAction::new(
                 ActionType::EmbeddedFont,
-                format!("Embedded system font '{}' as FontFile2 stream", font_name),
+                format!("Embedded font '{}' from the instance's fonts as FontFile2 stream", font_name),
             )
             .with_fixed_error(ErrorCode::FontNotEmbedded),
         );
@@ -1975,36 +1975,6 @@ fn collect_font_objects_by_name(
     Ok(found)
 }
 
-/// Map the 14 standard PDF Type1 PostScript names to open-source system font
-/// families. The URW Base 35 collection ships by default on most Linux
-/// distributions and is metrically equivalent to the Adobe originals.
-#[cfg(feature = "rendering")]
-fn std14_alias(ps_name: &str) -> Option<(&'static str, fontdb::Weight, fontdb::Style)> {
-    match ps_name {
-        // Helvetica family → Nimbus Sans / Liberation Sans
-        "Helvetica" => Some(("Nimbus Sans", fontdb::Weight::NORMAL, fontdb::Style::Normal)),
-        "Helvetica-Bold" => Some(("Nimbus Sans", fontdb::Weight::BOLD, fontdb::Style::Normal)),
-        "Helvetica-Oblique" => Some(("Nimbus Sans", fontdb::Weight::NORMAL, fontdb::Style::Italic)),
-        "Helvetica-BoldOblique" => {
-            Some(("Nimbus Sans", fontdb::Weight::BOLD, fontdb::Style::Italic))
-        },
-        // Times family → Nimbus Roman / C059
-        "Times-Roman" => Some(("Nimbus Roman", fontdb::Weight::NORMAL, fontdb::Style::Normal)),
-        "Times-Bold" => Some(("Nimbus Roman", fontdb::Weight::BOLD, fontdb::Style::Normal)),
-        "Times-Italic" => Some(("Nimbus Roman", fontdb::Weight::NORMAL, fontdb::Style::Italic)),
-        "Times-BoldItalic" => Some(("Nimbus Roman", fontdb::Weight::BOLD, fontdb::Style::Italic)),
-        // Courier family → Nimbus Mono PS / Liberation Mono
-        "Courier" => Some(("Nimbus Mono PS", fontdb::Weight::NORMAL, fontdb::Style::Normal)),
-        "Courier-Bold" => Some(("Nimbus Mono PS", fontdb::Weight::BOLD, fontdb::Style::Normal)),
-        "Courier-Oblique" => {
-            Some(("Nimbus Mono PS", fontdb::Weight::NORMAL, fontdb::Style::Italic))
-        },
-        "Courier-BoldOblique" => {
-            Some(("Nimbus Mono PS", fontdb::Weight::BOLD, fontdb::Style::Italic))
-        },
-        _ => None,
-    }
-}
 
 /// Parse the number of colorant channels from an ICC profile header (bytes 16–19).
 /// Falls back to 3 (sRGB) when the profile is too short or the color space is unknown.
@@ -2030,96 +2000,23 @@ fn icc_channel_count(icc: &[u8]) -> i32 {
     }
 }
 
+// ── pdf_manipulator patch: a font with no program is embedded from the executor's font env, never from the machine ──
+/// The face bytes of the font env that may stand in for `font_name` in a file
+/// that must carry its fonts: a family of `PdfConfig.fonts` by name, or the
+/// standard face of a name with the metrics of a standard font. `None` when
+/// the env has none, which leaves the font unembedded and the conversion
+/// refused.
 #[cfg(feature = "rendering")]
-static CONVERTER_FONTDB: std::sync::OnceLock<std::sync::Arc<fontdb::Database>> =
-    std::sync::OnceLock::new();
-
-#[cfg(feature = "rendering")]
-fn converter_fontdb() -> std::sync::Arc<fontdb::Database> {
-    CONVERTER_FONTDB
-        .get_or_init(|| {
-            // ── pdf_manipulator patch: the database holds the host's system fonts only ──
-            // The standard text fonts are embedded by `host::font_embed`, which
-            // carries its own faces, so wasm (no system fonts) needs none here.
-            #[cfg(not(target_arch = "wasm32"))]
-            let db = {
-                let mut db = fontdb::Database::new();
-                db.load_system_fonts();
-                db
-            };
-            #[cfg(target_arch = "wasm32")]
-            let db = fontdb::Database::new();
-            // ── end pdf_manipulator patch ──
-
-            std::sync::Arc::new(db)
-        })
-        .clone()
+fn load_env_font_bytes(font_name: &str) -> Option<Vec<u8>> {
+    let db = crate::host::font_env::current().db();
+    let id = db.resolve_exact(font_name)?;
+    let mut result: Option<Vec<u8>> = None;
+    db.with_face_data(id, |data, _index| {
+        result = Some(data.to_vec());
+    });
+    result
 }
-
-#[cfg(feature = "rendering")]
-fn load_system_font_bytes(font_name: &str) -> Option<Vec<u8>> {
-    let db = converter_fontdb();
-
-    // Strip subset tag prefix "ABCDEF+" if present.
-    let clean = {
-        let s = font_name.trim_start_matches(|c: char| c.is_ascii_uppercase());
-        s.strip_prefix('+').unwrap_or(font_name)
-    };
-
-    // Build candidate family names: try exact PS name first, then std14 alias,
-    // then the base family split on '-'.
-    let weight = if clean.contains("Bold") {
-        fontdb::Weight::BOLD
-    } else {
-        fontdb::Weight::NORMAL
-    };
-    let style = if clean.contains("Italic") || clean.contains("Oblique") {
-        fontdb::Style::Italic
-    } else {
-        fontdb::Style::Normal
-    };
-
-    // Collect candidate (family, weight, style) tuples in priority order.
-    let mut candidates: Vec<(&str, fontdb::Weight, fontdb::Style)> = Vec::new();
-    if let Some(alias) = std14_alias(clean) {
-        candidates.push(alias);
-        // Also try Liberation equivalents as fallback.
-        let lib_family = match alias.0 {
-            "Nimbus Sans" => Some("Liberation Sans"),
-            "Nimbus Roman" => Some("Liberation Serif"),
-            "Nimbus Mono PS" => Some("Liberation Mono"),
-            _ => None,
-        };
-        if let Some(lf) = lib_family {
-            candidates.push((lf, alias.1, alias.2));
-        }
-    }
-    // Also try the name as-is and the base family (split on '-').
-    candidates.push((clean, weight, style));
-    let base_family = clean.split('-').next().unwrap_or(clean);
-    if base_family != clean {
-        candidates.push((base_family, weight, style));
-    }
-
-    for (family, w, s) in candidates {
-        let query = fontdb::Query {
-            families: &[fontdb::Family::Name(family)],
-            weight: w,
-            style: s,
-            stretch: fontdb::Stretch::Normal,
-        };
-        if let Some(id) = db.query(&query) {
-            let mut result: Option<Vec<u8>> = None;
-            db.with_face_data(id, |data, _index| {
-                result = Some(data.to_vec());
-            });
-            if result.is_some() {
-                return result;
-            }
-        }
-    }
-    None
-}
+// ── end pdf_manipulator patch ──
 
 /// Build a new FontDescriptor dict pointing to `ff_id` as /FontFile2.
 ///
