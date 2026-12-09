@@ -884,6 +884,10 @@ pub(crate) fn page_structure(
         types: std::collections::HashMap::new(),
     };
     walk_structure_tree(document, header, ParseBudget::unbounded(), &mut walk)?;
+    // The lists grew by pushes, so each holds up to twice the room its items
+    // need; the page's structure is kept for the length of its extraction.
+    walk.content.shrink_to_fit();
+    walk.tables.shrink_to_fit();
     Ok(PageStructure {
         content: walk.content,
         tables: walk.tables,

@@ -21,7 +21,7 @@ pub const LOAD_FONTS_BYTES_PER_FONT: usize = 144;
 
 /// Bytes a whole text extraction of a page takes at its peak for each run,
 /// over what the process held before it.
-pub const EXTRACT_BYTES_PER_PIECE: usize = 720;
+pub const EXTRACT_BYTES_PER_PIECE: usize = 600;
 
 /// Bytes a whole text extraction takes at its peak for each font a page names,
 /// beyond the runs that show them: the font read for its first use, its CMap,
@@ -39,7 +39,7 @@ pub const fn page_extra(runs: usize, fonts: usize) -> usize {
 /// Bytes the structure-order assembly of a tagged page takes at its peak for
 /// each run, over the page's runs: the ranges of the marked-content ids, the
 /// page's walk of its structure, the actions and the ids it has emitted.
-pub const ASSEMBLY_BYTES_PER_PIECE: usize = 360;
+pub const ASSEMBLY_BYTES_PER_PIECE: usize = 250;
 
 /// Bytes each of the two span passes that look for a run drawn twice takes at
 /// its peak for each run, over the page's spans: the flat table of the places
