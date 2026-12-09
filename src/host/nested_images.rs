@@ -228,11 +228,6 @@ impl DocumentEditor {
             return Err(Error::InvalidPdf(format!("Page index {} out of range", page)));
         }
         let source_page = self.source_page_for(page, "editing an image")?;
-        if self.source.is_encrypted() {
-            return Err(Error::Unsupported(
-                "moving an image drawn by a form is not supported on an encrypted document".into(),
-            ));
-        }
         let walked = walk(&self.source, source_page)?;
         if !walked.placements.iter().any(|p| p.path == path && p.name == name) {
             return Err(Error::InvalidOperation(format!(
