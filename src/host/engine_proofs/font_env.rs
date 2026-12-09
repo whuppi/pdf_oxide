@@ -1,0 +1,112 @@
+//! An unembedded font is drawn with a face of the executor's font env, and
+//! with nothing else: the machine's fonts play no part, an env that holds no
+//! standard faces draws no standard font, and the fallbacks the caller listed
+//! supply a glyph the face lacks, in the order it listed them.
+//!
+//! No Dart battery can observe this: a battery that renders an unembedded
+//! font on a machine with fonts installed gets the same pixels whether the
+//! engine read those fonts or not, and only an env that holds no face shows
+//! that nothing else was consulted.
+
+#![cfg(feature = "rendering")]
+
+use super::band_proof::{Fixture, HELVETICA};
+use crate::document::PdfDocument;
+use crate::host::font_env::{self, FontEnv, FontSet, StandardFaces};
+use crate::host::engine_state::EngineState;
+use crate::rendering::{render_page, RenderOptions, TextRasterizer};
+use std::sync::Arc;
+
+/// Pixels of a 72 dpi render of `H` in an unembedded Helvetica that are not
+/// white.
+fn ink() -> usize {
+    let mut fixture = Fixture::new("font env", "0 0 0 rg BT /F1 120 Tf 20 40 Td (H) Tj ET\n");
+    fixture.resources = HELVETICA.to_string();
+    let doc = PdfDocument::from_bytes(fixture.pdf()).expect("fixture parses");
+    let rendered = render_page(&doc, 0, &RenderOptions::with_dpi(72)).expect("renders");
+    let page = image::load_from_memory(&rendered.data).expect("PNG decodes").to_rgba8();
+    page.pixels().filter(|p| p.0[..3].iter().any(|&c| c < 128)).count()
+}
+
+fn face(name: &str) -> Arc<[u8]> {
+    Arc::from(crate::host::font_embed::standard_text_face(name).expect("a bundled face"))
+}
+
+/// The bundled env draws the page with Liberation Sans; an env with no
+/// standard faces draws nothing, though the machine has fonts; an env whose
+/// custom sans is another face draws that one, and the render differs.
+#[test]
+fn an_unembedded_font_is_drawn_from_the_env_alone() {
+    let _lane = EngineState::new();
+    let bundled = ink();
+    assert!(bundled > 500, "the bundled sans drew {bundled} pixels");
+
+    font_env::install(FontEnv::new(StandardFaces::None, Vec::new(), Vec::new()));
+    assert!(
+        TextRasterizer::unembedded_face("Helvetica").is_none(),
+        "an env with no standard face still gave Helvetica a face"
+    );
+    // The renderer's last resort for a font with no face is a box a glyph.
+    assert_ne!(ink(), bundled, "an env with no standard face drew the face of the bundled one");
+
+    let mono = FontSet { regular: Some(face("Courier")), ..FontSet::default() };
+    font_env::install(FontEnv::new(
+        StandardFaces::Custom { sans: mono, serif: FontSet::default(), mono: FontSet::default() },
+        Vec::new(),
+        Vec::new(),
+    ));
+    let custom = ink();
+    assert!(custom > 500, "the custom sans drew {custom} pixels");
+    assert_ne!(custom, bundled, "the custom face drew the same page as the bundled one");
+}
+
+/// The bundled database holds the twelve Liberation faces and nothing the
+/// machine has; names resolve by family and style.
+#[test]
+fn the_bundled_database_holds_the_twelve_liberation_faces_and_resolves_names_by_class() {
+    let _lane = EngineState::new();
+    let env = font_env::current();
+    let db = env.db();
+    assert_eq!(db.faces().count(), 12, "the database holds more than the bundled faces");
+    assert!(
+        db.faces().all(|f| f.families.iter().any(|(name, _)| name.starts_with("Liberation"))),
+        "a face of the database is not a bundled one"
+    );
+    let family = |name: &str| {
+        let id = db.resolve(name).unwrap_or_else(|| panic!("{name} has no face"));
+        db.face(id).unwrap().families[0].0.clone()
+    };
+    assert_eq!(family("Helvetica"), "Liberation Sans");
+    assert_eq!(family("ABCDEF+Arial-BoldMT"), "Liberation Sans");
+    assert_eq!(family("TimesNewRomanPSMT"), "Liberation Serif");
+    assert_eq!(family("Courier-Oblique"), "Liberation Mono");
+    assert_eq!(family("Consolas"), "Liberation Mono");
+    let bold = db.resolve("Helvetica-Bold").unwrap();
+    assert!(db.face(bold).unwrap().weight.0 >= 600);
+}
+
+/// A family of the caller's answers its own name, in the style asked for;
+/// the fallbacks cover by cmap, in the order listed, and the exact lookup of
+/// the PDF/A converter knows no stand-in for a name with other metrics.
+#[test]
+fn a_family_of_the_caller_answers_by_name_and_the_fallbacks_by_coverage() {
+    let _lane = EngineState::new();
+    let sans = face("Helvetica");
+    let bold = face("Helvetica-Bold");
+    let env = FontEnv::new(
+        StandardFaces::Bundled,
+        vec![("Brand Sans".to_string(), FontSet { regular: Some(sans.clone()), bold: Some(bold.clone()), ..Default::default() })],
+        vec![face("Courier"), sans.clone()],
+    );
+    let db = env.db();
+    let weight = |id| db.face(id).unwrap().weight.0;
+    assert!(weight(db.resolve("BrandSans-Bold").expect("the family by name")) >= 600);
+    assert!(weight(db.resolve("Brand Sans").expect("the family by name")) < 600);
+    assert!(db.resolve_exact("Garamond").is_none(), "a name with other metrics got a stand-in");
+    assert!(db.resolve_exact("Arial").is_some());
+    assert!(db.resolve_exact("Brand Sans").is_some());
+
+    assert!(env.covering("Hello").is_some());
+    assert!(env.covering("東京").is_none(), "no Liberation face has Han glyphs");
+    assert_eq!(&*env.fallback_for('H').unwrap(), &*face("Courier"), "the first listed covers first");
+}

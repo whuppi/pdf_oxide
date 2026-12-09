@@ -49,6 +49,8 @@ mod ext_gstate_lines;
 #[cfg(feature = "rendering")]
 mod unembedded_faces;
 mod filter_readers;
+#[cfg(all(feature = "rendering", feature = "pdfa"))]
+mod font_env;
 mod form_images;
 #[cfg(feature = "rendering")]
 mod extract_1bit;

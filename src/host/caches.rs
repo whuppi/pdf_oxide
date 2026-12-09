@@ -24,8 +24,8 @@
 
 use crate::cache::MutexExt;
 use crate::fonts::cmap::{CMap, CMapKey};
-use crate::fonts::form_fallback::Fallback;
 use crate::fonts::global_cache::FifoFontCache;
+use crate::host::font_env::FontEnv;
 use crate::fonts::FontInfo;
 use crate::host::font_budget::{ByteCache, CMAP_CACHE_BYTES, GLOBAL_FONT_BYTES};
 use crate::host::heap;
@@ -38,15 +38,8 @@ use std::thread::ThreadId;
 pub struct EngineCaches {
     fonts: RefCell<FifoFontCache>,
     cmaps: RefCell<ByteCache<CMapKey, Arc<CMap>>>,
-    fallback: RefCell<[Option<Arc<[u8]>>; 2]>,
+    font_env: RefCell<Arc<FontEnv>>,
     owner: ThreadId,
-}
-
-fn slot(kind: Fallback) -> usize {
-    match kind {
-        Fallback::Cjk => 0,
-        Fallback::Emoji => 1,
-    }
 }
 
 impl EngineCaches {
@@ -56,7 +49,7 @@ impl EngineCaches {
         Self {
             fonts: RefCell::new(FifoFontCache::new(GLOBAL_FONT_BYTES)),
             cmaps: RefCell::new(ByteCache::lru(CMAP_CACHE_BYTES)),
-            fallback: RefCell::new([None, None]),
+            font_env: RefCell::new(Arc::new(FontEnv::bundled())),
             owner: std::thread::current().id(),
         }
     }
@@ -110,14 +103,14 @@ impl EngineCaches {
         self.cmaps.borrow().len()
     }
 
-    /// Stores the font for `kind`, replacing any earlier one.
-    pub fn register(&self, kind: Fallback, bytes: Vec<u8>) {
-        self.fallback.borrow_mut()[slot(kind)] = Some(Arc::from(bytes));
+    /// The fonts the executor draws and embeds with.
+    pub fn font_env(&self) -> Arc<FontEnv> {
+        self.font_env.borrow().clone()
     }
 
-    /// The registered font for `kind`, if any.
-    pub fn registered(&self, kind: Fallback) -> Option<Arc<[u8]>> {
-        self.fallback.borrow()[slot(kind)].clone()
+    /// Makes `env` the executor's fonts, replacing the earlier ones.
+    pub fn set_font_env(&self, env: Arc<FontEnv>) {
+        *self.font_env.borrow_mut() = env;
     }
 }
 

@@ -52,7 +52,7 @@ static OPS: &[&OpEntry] = &[
     &editor::REDACTION_COUNT,
     &editor::SAVE,
     // fonts
-    &fonts::REGISTER_FALLBACK_FONT,
+    &fonts::CONFIGURE_FONTS,
     // pdfa capability
     &pdfa::VALIDATE_PDF_A,
     &pdfa::VALIDATE_PDF_UA,

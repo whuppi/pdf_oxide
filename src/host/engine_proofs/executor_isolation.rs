@@ -4,11 +4,10 @@ use super::support::{pdf_from_objects, stream_object};
 use crate::document::PdfDocument;
 use crate::extractors::warnings::{push_global_warning, snapshot_global_warnings, Warning, WarningCategory};
 use crate::fonts::cmap::cmap_cache_size;
-use crate::fonts::form_fallback::Fallback;
 use crate::fonts::global_cache::global_font_cache_stats;
 use crate::host::engine_state::EngineState;
 use crate::host::native::executor::{reset_executor, ExecutorController, Mail};
-use crate::host::{caches, heap};
+use crate::host::heap;
 use std::sync::mpsc;
 use std::thread;
 
@@ -71,7 +70,11 @@ fn an_executor_owns_its_caches_and_a_reset_empties_them() {
         reset_executor(&mut state, &controller);
         let before = heap::live();
 
-        caches::with(|e| e.register(Fallback::Cjk, vec![7; 300]));
+        crate::host::font_env::install(crate::host::font_env::FontEnv::new(
+            crate::host::font_env::StandardFaces::None,
+            Vec::new(),
+            vec![std::sync::Arc::from(vec![7u8; 300])],
+        ));
         push_global_warning(Warning {
             category: WarningCategory::Font,
             page: None,
@@ -84,11 +87,11 @@ fn an_executor_owns_its_caches_and_a_reset_empties_them() {
         loaded_tx.send(()).unwrap();
         checked_rx.recv().unwrap();
 
-        assert!(caches::with(|e| e.registered(Fallback::Cjk)).is_some());
+        assert!(!crate::host::font_env::current().fallbacks().is_empty());
         assert!(global_font_cache_stats().0 > 0);
         reset_executor(&mut state, &controller);
 
-        assert!(caches::with(|e| e.registered(Fallback::Cjk)).is_none());
+        assert!(crate::host::font_env::current().fallbacks().is_empty());
         assert_eq!(global_font_cache_stats().0, 0, "the reset left fonts cached");
         assert_eq!(cmap_cache_size(), 0, "the reset left CMaps cached");
         assert!(snapshot_global_warnings().is_empty(), "the reset left a warning");
@@ -102,7 +105,7 @@ fn an_executor_owns_its_caches_and_a_reset_empties_them() {
     let executor_2 = thread::spawn(move || {
         loaded_rx.recv().unwrap();
         let _state = EngineState::new();
-        assert!(caches::with(|e| e.registered(Fallback::Cjk)).is_none());
+        assert!(crate::host::font_env::current().fallbacks().is_empty());
         assert_eq!(global_font_cache_stats().0, 0, "executor 2 sees executor 1's fonts");
         assert_eq!(cmap_cache_size(), 0, "executor 2 sees executor 1's CMaps");
         checked_tx.send(()).unwrap();
