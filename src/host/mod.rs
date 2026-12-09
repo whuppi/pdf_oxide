@@ -25,6 +25,7 @@ pub mod caches;
 pub mod heap;
 pub mod group_table;
 pub mod piece_budget;
+pub(crate) mod read_blocks;
 pub mod engine_state;
 /// Per-op dispatch units (entry + handler + linker anchor).
 pub mod ops;

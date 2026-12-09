@@ -547,6 +547,7 @@ fn run_job(state: &mut EngineState, controller: &ExecutorController, job: Job) -
         // An empty source stays in the list: dropping it would shift every
         // later source's index, and the op must see the empty input to
         // refuse it as a corrupt file.
+        let keep = crate::host::read_blocks::blocks_for(job.sources.len());
         for s in &job.sources {
             if s.buf != 0 && s.notify.is_some() {
                 let reader = unsafe {
@@ -555,6 +556,7 @@ fn run_job(state: &mut EngineState, controller: &ExecutorController, job: Job) -
                         s.notify.unwrap(),
                         s.length as u64,
                         token.clone(),
+                        keep,
                     )
                 };
                 sources.push(BoxedReader(Box::new(reader)));
