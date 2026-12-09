@@ -97,6 +97,7 @@ pub(crate) mod incremental;
 pub(crate) mod named_glyphs;
 pub(crate) mod ink_index;
 pub(crate) mod filter_in_place;
+pub(crate) mod mcid_resolver;
 pub(crate) mod sort_in_place;
 pub(crate) mod object_streams;
 #[cfg(feature = "signatures")]

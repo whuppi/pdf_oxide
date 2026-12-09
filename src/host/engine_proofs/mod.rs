@@ -91,6 +91,7 @@ mod mem_xfa;
 mod mem_xmp;
 mod source_failure;
 mod span_dedupe_same;
+mod assembly_state;
 mod filter_in_place;
 mod sort_in_place;
 mod sort_sites_same;

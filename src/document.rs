@@ -13201,14 +13201,10 @@ impl PdfDocument {
         // with bare integers, which resolve to the page's own stream. Match
         // such a reference to the run it names, but only where the bare id is
         // numbered once on each side — see `unambiguous_mcid_scopes`.
-        let drawn_once = crate::structure::unambiguous_mcid_scopes(mcid_map.keys());
-        let referenced_once = crate::structure::unambiguous_mcid_scopes(mcid_order.iter());
-        let bucket_for = |key: &(crate::structure::McidScope, u32)| {
-            if !referenced_once.contains_key(&key.1) {
-                return mcid_map.contains_key(key).then(|| key.clone());
-            }
-            crate::structure::resolve_mcid_key(&mcid_map, &drawn_once, key)
-        };
+        // ── pdf_manipulator patch: the tables of bare ids are built at the first reference that misses its own key ──
+        let resolver = crate::host::mcid_resolver::BucketResolver::new(&mcid_map, &mcid_order);
+        let bucket_for = |key: &(crate::structure::McidScope, u32)| resolver.resolve(key);
+        // ── end pdf_manipulator patch ──
         let actions = Self::actualtext_actions_for_page(
             at_index.as_deref(),
             &mcid_order,
