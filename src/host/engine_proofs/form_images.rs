@@ -8,7 +8,8 @@
 //! battery builds a form that another page also draws.
 
 use super::support::{open_editor_from_bytes, pdf_from_objects, stream_object};
-use crate::editor::DocumentEditor;
+use crate::document::PdfDocument;
+use crate::editor::{DocumentEditor, EncryptionAlgorithm, EncryptionConfig, SaveOptions};
 
 /// Two pages that draw the form `Fm1`. `Fm1` draws the image `Im1` and the
 /// form `Fm2`, which sits at (300, 400) and draws the image `Im2`.
@@ -145,6 +146,65 @@ fn two_edits_of_one_page_share_the_copies_of_their_forms() {
             (path(&["Fm1", "Fm2"]), "Im2".to_string(), [5.0, 6.0, 7.0, 8.0]),
         ]
     );
+}
+
+/// The two pages as an encrypted file under the empty user password.
+fn encrypted_two_pages_one_form(algorithm: EncryptionAlgorithm) -> Vec<u8> {
+    DocumentEditor::from_bytes(two_pages_one_form())
+        .unwrap()
+        .save_to_bytes_with_options(SaveOptions::with_encryption(
+            EncryptionConfig::new("", "owner").with_algorithm(algorithm),
+        ))
+        .unwrap()
+}
+
+/// The form copies are streams the editor stages, and the save encrypts a
+/// staged stream with the document's own key under its own object number: an
+/// image moved in a form of an encrypted file reads back moved, and the other
+/// page's form, which is the source's own bytes, still reads as it did. A
+/// Dart battery reads decoded content and renders it, but cannot tell a copy
+/// written as plain text under a file that says it is encrypted.
+#[test]
+fn an_image_moved_in_a_form_of_an_encrypted_file_reads_back_under_every_algorithm() {
+    for algorithm in [
+        EncryptionAlgorithm::Rc4_40,
+        EncryptionAlgorithm::Rc4_128,
+        EncryptionAlgorithm::Aes128,
+        EncryptionAlgorithm::Aes256,
+    ] {
+        for kept in [false, true] {
+            let source = encrypted_two_pages_one_form(algorithm);
+            assert!(PdfDocument::from_bytes(source.clone()).unwrap().is_encrypted(), "{algorithm:?}");
+            let mut editor = DocumentEditor::from_bytes(source).unwrap();
+            editor
+                .set_nested_image_bounds(0, &path(&["Fm1", "Fm2"]), "Im2", [50.0, 60.0, 10.0, 10.0])
+                .unwrap();
+            let options = if kept {
+                SaveOptions { keep_source_encryption: true, ..SaveOptions::full_rewrite() }
+            } else {
+                SaveOptions::with_encryption(EncryptionConfig::new("", "owner").with_algorithm(algorithm))
+            };
+            let saved = editor.save_to_bytes_with_options(options).unwrap();
+            assert!(PdfDocument::from_bytes(saved.clone()).unwrap().is_encrypted(), "{algorithm:?} kept {kept}");
+            let mut reopened = DocumentEditor::from_bytes(saved).unwrap();
+            assert_eq!(
+                seen(&mut reopened, 0),
+                vec![
+                    (path(&["Fm1"]), "Im1".to_string(), [10.0, 20.0, 100.0, 50.0]),
+                    (path(&["Fm1", "Fm2"]), "Im2".to_string(), [50.0, 60.0, 10.0, 10.0]),
+                ],
+                "{algorithm:?} kept {kept}"
+            );
+            assert_eq!(
+                seen(&mut reopened, 1),
+                vec![
+                    (path(&["Fm1"]), "Im1".to_string(), [10.0, 20.0, 100.0, 50.0]),
+                    (path(&["Fm1", "Fm2"]), "Im2".to_string(), [300.0, 400.0, 20.0, 20.0]),
+                ],
+                "{algorithm:?} kept {kept}"
+            );
+        }
+    }
 }
 
 /// A name that is not an image of that form, or a path that is not a form, is
