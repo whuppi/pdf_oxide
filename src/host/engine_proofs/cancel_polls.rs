@@ -155,7 +155,8 @@ fn search_cancelled_at_any_poll_caches_nothing() {
     read_at_every_poll(
         || open(&bytes),
         |doc, cancel| {
-        crate::host::dispatch::search_text(doc, "w4999", None, cancel).map(|r| r.hits.len())
+        crate::host::dispatch::search_text(doc, "w4999", Default::default(), None, cancel)
+            .map(|r| r.hits.len())
     },
         // the search index of three pages and the pre-pass
         40,
