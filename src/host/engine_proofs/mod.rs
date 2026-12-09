@@ -91,6 +91,7 @@ mod mem_xfa;
 mod mem_xmp;
 mod source_failure;
 mod span_dedupe_same;
+mod span_merge_same;
 mod own_process;
 mod page_operators;
 #[cfg(feature = "rendering")]
