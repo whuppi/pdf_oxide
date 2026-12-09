@@ -49,6 +49,8 @@ mod extract_jbig2_gray;
 #[cfg(feature = "rendering")]
 mod jbig2_rows;
 #[cfg(feature = "rendering")]
+mod jpeg_rows;
+#[cfg(feature = "rendering")]
 mod extract_jpeg_window;
 #[cfg(feature = "rendering")]
 mod extract_proof;
