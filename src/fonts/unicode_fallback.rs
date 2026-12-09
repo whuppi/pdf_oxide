@@ -27,11 +27,18 @@ pub const UNICODE_FALLBACK_CJK_NAME: &str = "Pdfox-UnicodeFallback-CJK";
 /// The raw TTF bytes of the general Unicode fallback the office writer hands
 /// to `register_embedded_font` / `embed_font`: the first fallback of the
 /// font env, else the bundled Liberation Sans (Latin, Greek and Cyrillic).
-/// `None` when the env has no fallback and the build carries no standard
-/// face; the round-trip then degrades to the `?`-glyph behaviour rather than
+/// `None` when the env has no fallback that may be embedded and the build
+/// carries no standard face; the round-trip then degrades to the `?`-glyph behaviour rather than
 /// panicking.
 pub fn load_unicode_fallback_bytes() -> Option<Vec<u8>> {
-    if let Some(face) = crate::host::font_env::current().fallbacks().first() {
+    // A face whose licence forbids embedding a subset of it is no candidate:
+    // the office writer embeds subsets.
+    let env = crate::host::font_env::current();
+    if let Some(face) = env
+        .fallbacks()
+        .iter()
+        .find(|face| crate::host::font_env::embedding_refusal(face, true).is_none())
+    {
         return Some(face.to_vec());
     }
     #[cfg(all(feature = "pdfa", feature = "rendering"))]
@@ -47,7 +54,12 @@ pub fn load_unicode_fallback_bytes() -> Option<Vec<u8>> {
 /// glyphs render as the missing-glyph box.
 pub fn load_cjk_fallback_bytes() -> Option<Vec<u8>> {
     crate::host::font_env::current()
-        .covering("一あ")
+        .fallbacks()
+        .iter()
+        .find(|face| {
+            crate::host::font_env::covers(face, "一あ")
+                && crate::host::font_env::embedding_refusal(face, true).is_none()
+        })
         .map(|face| face.to_vec())
 }
 

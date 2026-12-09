@@ -144,3 +144,53 @@ fn two_live_executors_draw_with_their_own_env() {
     assert_eq!(plain, baseline, "the executor that installed nothing drew another executor's face");
     assert_ne!(custom, baseline, "the executor that installed a custom sans drew the bundled one");
 }
+
+/// `face` with the `fsType` licence flags of its OS/2 table set to `flags`.
+fn with_fs_type(face: &[u8], flags: u16) -> Vec<u8> {
+    let mut out = face.to_vec();
+    let tables = u16::from_be_bytes([out[4], out[5]]) as usize;
+    for i in 0..tables {
+        let record = 12 + 16 * i;
+        if &out[record..record + 4] == b"OS/2" {
+            let offset = u32::from_be_bytes(out[record + 8..record + 12].try_into().unwrap()) as usize;
+            out[offset + 8..offset + 10].copy_from_slice(&flags.to_be_bytes());
+            return out;
+        }
+    }
+    panic!("the face has no OS/2 table");
+}
+
+/// A face may be embedded unless its OS/2 `fsType` says otherwise: restricted
+/// licence forbids any embedding, the no-subsetting bit forbids only a
+/// subset. The faces the build carries have no restriction.
+#[test]
+fn a_face_is_embeddable_unless_its_licence_flags_say_otherwise() {
+    let sans = face("Helvetica");
+    assert_eq!(font_env::embedding_refusal(&sans, false), None);
+    assert_eq!(font_env::embedding_refusal(&sans, true), None);
+
+    let restricted = with_fs_type(&sans, 0x0002);
+    assert!(font_env::embedding_refusal(&restricted, false).is_some(), "restricted, whole");
+    assert!(font_env::embedding_refusal(&restricted, true).is_some(), "restricted, subset");
+
+    let no_subset = with_fs_type(&sans, 0x0100);
+    assert_eq!(font_env::embedding_refusal(&no_subset, false), None, "whole is allowed");
+    assert!(font_env::embedding_refusal(&no_subset, true).is_some(), "a subset is not");
+
+    let print_only = with_fs_type(&sans, 0x0004);
+    assert_eq!(font_env::embedding_refusal(&print_only, true), None, "preview and print embeds");
+
+    #[cfg(feature = "cjk-form-fonts")]
+    for kind in [crate::fonts::form_fallback::Fallback::Cjk, crate::fonts::form_fallback::Fallback::Emoji] {
+        let bundled = crate::fonts::form_fallback::font_bytes(kind);
+        assert_eq!(font_env::embedding_refusal(bundled, true), None, "{kind:?} is embeddable");
+    }
+}
+
+/// The family name an error gives for a font the caller supplied.
+#[test]
+fn a_face_names_its_family() {
+    assert_eq!(font_env::family_name(&face("Helvetica")), "Liberation Sans");
+    assert_eq!(font_env::family_name(&face("Courier-Bold")), "Liberation Mono");
+    assert_eq!(font_env::family_name(b"not a font"), "");
+}

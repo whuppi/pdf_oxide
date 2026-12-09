@@ -268,6 +268,8 @@ pub enum ErrorKind {
     FontMissing = 10,
     /// A PDF/A conversion refused: problems it cannot fix remain.
     PdfARefused = 11,
+    /// A font the caller supplied may not be embedded: its licence forbids it.
+    FontNotEmbeddable = 12,
 }
 
 /// Map a library error to the wire kind. Unlisted variants (including the
@@ -292,6 +294,7 @@ pub fn kind_of(e: &crate::Error) -> ErrorKind {
         Error::InvalidOperation(_) => ErrorKind::InvalidArgument,
         Error::FontMissing { .. } => ErrorKind::FontMissing,
         Error::PdfARefused(_) => ErrorKind::PdfARefused,
+        Error::FontNotEmbeddable { .. } => ErrorKind::FontNotEmbeddable,
         // An image size limit reaches the caller as an engine failure, as the
         // `Image` error it replaced did: it is no I/O failure of the file.
         Error::Image(_) | Error::ResourceLimit(_) => ErrorKind::Engine,
@@ -348,6 +351,11 @@ impl ResponseWriter {
                 w.put_bool("bold", *bold);
                 w.put_bool("italic", *italic);
                 w.put_str("sampleText", sample_text);
+            },
+            Error::FontNotEmbeddable { op, font_name, reason } => {
+                w.put_str("op", op);
+                w.put_str("fontName", font_name);
+                w.put_str("reason", reason);
             },
             Error::PdfARefused(issues) => {
                 let issues: Vec<&str> = issues.iter().map(String::as_str).collect();

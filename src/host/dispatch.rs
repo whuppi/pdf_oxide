@@ -1643,14 +1643,24 @@ pub fn edit_convert_to_pdf_a(
     // its family; any other problem is listed.
     editor.undoable(|editor| {
         let result = converter.convert_with_editor(editor)?;
-        if let Some(font) = result.errors.iter().find_map(|e| e.font_name.as_deref()) {
-            let lower = font.to_lowercase();
-            return Err(Error::FontMissing {
-                op: "convertToPdfA".to_string(),
-                font_name: font.to_string(),
-                bold: lower.contains("bold"),
-                italic: lower.contains("italic") || lower.contains("oblique"),
-                sample_text: String::new(),
+        if let Some((font, fault)) = result.errors.iter().find_map(|e| e.font.as_ref()) {
+            use crate::compliance::FontFault;
+            return Err(match fault {
+                FontFault::Missing => {
+                    let lower = font.to_lowercase();
+                    Error::FontMissing {
+                        op: "convertToPdfA".to_string(),
+                        font_name: font.clone(),
+                        bold: lower.contains("bold"),
+                        italic: lower.contains("italic") || lower.contains("oblique"),
+                        sample_text: String::new(),
+                    }
+                },
+                FontFault::NotEmbeddable(reason) => Error::FontNotEmbeddable {
+                    op: "convertToPdfA".to_string(),
+                    font_name: font.clone(),
+                    reason: reason.to_string(),
+                },
             });
         }
         if !result.errors.is_empty() {
