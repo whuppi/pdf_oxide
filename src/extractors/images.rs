@@ -1260,7 +1260,7 @@ fn extract_image(
     let data = if is_jbig2 {
         // ── pdf_manipulator patch: one JBIG2 decode, kept one bit a pixel and expanded to gray here ──
         let decoded = ImageData::Raw {
-            pixels: bilevel_to_gray(&decode_jbig2_bits(xobject, dict, doc, width, height, false)?, width, height)?,
+            pixels: bilevel_to_gray(&decode_jbig2_packed(xobject, dict, doc, width, height, false)?, width, height)?,
             format: PixelFormat::Grayscale,
         };
         // ── end pdf_manipulator patch ──
@@ -1978,11 +1978,9 @@ fn expand_indexed_to_rgb_with_transform(
     bpc: u8,
     transform: Option<&crate::color::Transform>,
 ) -> Result<Vec<u8>> {
-    /// Hard cap on the decoded output buffer size (256 MiB). Legitimate
-    /// Indexed images in real PDFs are several orders of magnitude below
-    /// this — the cap only fires on pathological / adversarial inputs
-    /// where `width * height` is billions of pixels.
-    const MAX_INDEXED_OUTPUT_BYTES: usize = 256 * 1024 * 1024;
+    // ── pdf_manipulator patch: the cap is the engine's one limit for a decoded image ──
+    const MAX_INDEXED_OUTPUT_BYTES: usize = crate::host::images::DECODED_IMAGE_LIMIT;
+    // ── end pdf_manipulator patch ──
 
     let w = width as usize;
     let h = height as usize;
@@ -2655,31 +2653,42 @@ pub(crate) fn decode_jbig2_stencil(
     doc: Option<&crate::document::PdfDocument>,
     width: u32,
     height: u32,
-) -> Result<Vec<u8>> {
+) -> Result<crate::host::images::bilevel::Bilevel> {
     // ── pdf_manipulator patch: the decoder pushes pixels, which are kept one bit each ──
-    decode_jbig2_bits(stream, dict, doc, width, height, false)
+    decode_jbig2_rows(stream, dict, doc, width, height, false)
     // ── end pdf_manipulator patch ──
 }
 
-// ── pdf_manipulator patch: the decoder pushes pixels, which are kept one bit each ──
-/// Decode a JBIG2 image into packed 1-bit rows, `((width + 7) / 8) * height`
-/// bytes, MSB first, a black pixel as sample 0 and a white one as sample 1.
-///
-/// The decoder pushes its pixels, so the raster cannot be produced a row at a
-/// time on demand; kept at one bit a pixel it is an eighth of the 8-bit gray
-/// raster the whole-image extraction expands it to. A row the decoder did not reach stays
-/// 0xFF, white.
+// ── pdf_manipulator patch: the decoder returns the page bitmap, which the rows are read from in place ──
+/// Decode a JBIG2 image into its page bitmap, one bit a pixel, read row by
+/// row as packed bytes, MSB first, a black pixel as sample 0 and a white one as
+/// sample 1. The decoder composes the page before any row could leave it, so
+/// the bitmap is held whole; it is the only copy. A row the page does not reach
+/// is white.
 #[cfg(feature = "rendering")]
-pub(crate) fn decode_jbig2_bits(
+pub(crate) fn decode_jbig2_rows(
     xobject: &crate::object::Object,
     dict: &std::collections::HashMap<String, crate::object::Object>,
     doc: Option<&crate::document::PdfDocument>,
     width: u32,
     height: u32,
     apply_decode: bool,
-) -> Result<Vec<u8>> {
+) -> Result<crate::host::images::bilevel::Bilevel> {
+    // The raster the image declares is held to the engine's limit before the
+    // stream is read: a header that declares four billion rows is a limit, as
+    // it was when the declared raster was allocated up front.
+    (width as usize)
+        .div_ceil(8)
+        .checked_mul(height as usize)
+        .filter(|bytes| *bytes <= crate::host::images::DECODED_IMAGE_LIMIT)
+        .ok_or_else(|| {
+            crate::host::images::limit(format!(
+                "a JBIG2 image of {width} x {height} pixels is past the {} byte limit for a decoded image",
+                crate::host::images::DECODED_IMAGE_LIMIT
+            ))
+        })?;
     let jbig2_bytes: Vec<u8> = xobject.decode_stream_data()?;
-    let globals: Option<Vec<u8>> = (|| -> Option<Vec<u8>> {
+    let globals_bytes: Option<Vec<u8>> = (|| -> Option<Vec<u8>> {
         let dp = dict.get("DecodeParms")?.as_dict()?;
         let globals_ref = dp.get("JBIG2Globals")?.as_reference()?;
         let d = doc.as_ref()?;
@@ -2687,81 +2696,66 @@ pub(crate) fn decode_jbig2_bits(
         globals_obj.decode_stream_data().ok()
     })();
 
-    let image = hayro_jbig2::Image::new_embedded(&jbig2_bytes, globals.as_deref())
-        .map_err(|e| Error::Image(format!("JBIG2 decode error: {e}")))?;
-
-    let row_bytes = (width as usize).div_ceil(8);
-    let total = row_bytes
-        .checked_mul(height as usize)
-        .ok_or_else(|| crate::host::images::limit("JBIG2 raster size overflows"))?;
-    let mut packed = Vec::new();
-    packed
-        .try_reserve_exact(total)
-        .map_err(|_| crate::host::images::limit(format!("Unable to allocate {total} JBIG2 bytes")))?;
-    packed.resize(total, 0xFF);
-
-    struct BitCollector<'a> {
-        packed: &'a mut [u8],
-        width: usize,
-        row_bytes: usize,
-        row: usize,
-        column: usize,
-    }
-
-    impl BitCollector<'_> {
-        fn put(&mut self, black: bool, count: usize) {
-            for _ in 0..count {
-                if black && self.column < self.width && (self.row + 1) * self.row_bytes <= self.packed.len() {
-                    self.packed[self.row * self.row_bytes + self.column / 8] &=
-                        !(0x80 >> (self.column % 8));
-                }
-                self.column += 1;
-            }
-        }
-    }
-
-    impl hayro_jbig2::Decoder for BitCollector<'_> {
-        fn push_pixel(&mut self, black: bool) {
-            self.put(black, 1);
-        }
-
-        // chunk_count is the number of 8-pixel groups, not individual pixels.
-        fn push_pixel_chunk(&mut self, black: bool, chunk_count: u32) {
-            self.put(black, chunk_count as usize * 8);
-        }
-
-        fn next_line(&mut self) {
-            self.row += 1;
-            self.column = 0;
-        }
-    }
-
-    let mut collector = BitCollector {
-        packed: &mut packed,
-        width: width as usize,
-        row_bytes,
-        row: 0,
-        column: 0,
+    // The decoder holds the page bitmap and a few working bitmaps within the
+    // engine's limit for a decoded image; a page that needs more is a limit,
+    // not a fault in the image's data.
+    let settings = hayro_jbig2::DecodeSettings {
+        memory_limit: Some(crate::host::images::DECODED_IMAGE_LIMIT),
+        ..hayro_jbig2::DecodeSettings::default()
     };
-    image
-        .decode(&mut collector)
-        .map_err(|e| Error::Image(format!("JBIG2 pixel decode error: {e}")))?;
+    let fail = |what: &str, e: hayro_jbig2::DecodeError| {
+        if e == hayro_jbig2::DecodeError::MemoryLimitExceeded {
+            crate::host::images::limit(format!("a JBIG2 page needs more than {} bytes", settings.memory_limit.unwrap_or(0)))
+        } else {
+            Error::Image(format!("{what}: {e}"))
+        }
+    };
+    let globals = globals_bytes
+        .map(|bytes| hayro_jbig2::Globals::new(&bytes, &settings))
+        .transpose()
+        .map_err(|e| fail("JBIG2 decode error", e))?;
+    let page = hayro_jbig2::Page::new_embedded(&jbig2_bytes, globals.as_ref(), &settings)
+        .map_err(|e| fail("JBIG2 decode error", e))?;
+    let page = page.decode().map_err(|e| fail("JBIG2 pixel decode error", e))?;
 
     // A /Decode that reverses the polarity is part of an image (Table 90,
     // and Table 145 for a soft mask): scanners write `[1 0]` to normalise
     // what their encoder emitted. A stencil applies its own /Decode.
-    if apply_decode && decode_array_inverts_1bpc(dict.get("Decode")) {
-        for b in &mut packed {
-            *b = !*b;
-        }
-    }
-    Ok(packed)
+    let invert = apply_decode && decode_array_inverts_1bpc(dict.get("Decode"));
+    Ok(crate::host::images::bilevel::Bilevel::Jbig2 { page, width, invert })
 }
 // ── end pdf_manipulator patch ──
 
 // ── pdf_manipulator patch: one JBIG2 decode, kept one bit a pixel and expanded to gray here ──
+/// [`decode_jbig2_rows`]' rows as one buffer, `((width + 7) / 8) * height`
+/// bytes: the form the whole-image extraction stores.
+#[cfg(feature = "rendering")]
+pub(crate) fn decode_jbig2_packed(
+    xobject: &crate::object::Object,
+    dict: &std::collections::HashMap<String, crate::object::Object>,
+    doc: Option<&crate::document::PdfDocument>,
+    width: u32,
+    height: u32,
+    apply_decode: bool,
+) -> Result<Vec<u8>> {
+    let row_bytes = (width as usize).div_ceil(8);
+    let total = row_bytes
+        .checked_mul(height as usize)
+        .ok_or_else(|| crate::host::images::limit("JBIG2 raster size overflows"))?;
+    let rows = decode_jbig2_rows(xobject, dict, doc, width, height, apply_decode)?;
+    let mut packed = Vec::new();
+    packed
+        .try_reserve_exact(total)
+        .map_err(|_| crate::host::images::limit(format!("Unable to allocate {total} JBIG2 bytes")))?;
+    let mut scratch = Vec::new();
+    for y in 0..height as usize {
+        packed.extend_from_slice(rows.row(y, row_bytes, &mut scratch));
+    }
+    Ok(packed)
+}
+
 #[cfg(not(feature = "rendering"))]
-pub(crate) fn decode_jbig2_bits(
+pub(crate) fn decode_jbig2_packed(
     _xobject: &crate::object::Object,
     _dict: &std::collections::HashMap<String, crate::object::Object>,
     _doc: Option<&crate::document::PdfDocument>,
@@ -2774,7 +2768,7 @@ pub(crate) fn decode_jbig2_bits(
     ))
 }
 
-/// [`decode_jbig2_bits`]' packed rows as one gray byte a pixel, a black pixel
+/// [`decode_jbig2_packed`]' packed rows as one gray byte a pixel, a black pixel
 /// 0 and a white one 255, the form the whole-image extraction stores.
 fn bilevel_to_gray(packed: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
     let (w, row_bytes) = (width as usize, (width as usize).div_ceil(8));
