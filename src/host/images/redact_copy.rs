@@ -12,9 +12,9 @@
 //! the covered bits are overwritten once, and the rows are re-encoded with
 //! the PNG predictor at the source's bit depth. A codec image (DCT, JPX,
 //! JBIG2, CCITT) decodes to the raster the row cursor produces and
-//! re-encodes in the terms that raster reports — d-122's rulings, each
-//! codec's whole raster inside its declared exception, and DCT re-encoded
-//! as JPEG at the source's quality.
+//! re-encodes in the terms that raster reports — each codec's
+//! whole raster inside its declared exception, and DCT re-encoded as JPEG at
+//! the source's quality.
 
 use std::collections::HashMap;
 use std::io::Write;
