@@ -14,16 +14,22 @@ use crate::structure::{resolve_mcid_key, unambiguous_mcid_scopes, McidScope};
 use std::cell::OnceCell;
 use std::collections::HashMap;
 
-pub(crate) struct BucketResolver<'a, V> {
+pub(crate) struct BucketResolver<'a, V, R> {
     map: &'a HashMap<(McidScope, u32), V>,
-    referenced: &'a [(McidScope, u32)],
+    referenced: R,
     drawn_once: OnceCell<HashMap<u32, McidScope>>,
     referenced_once: OnceCell<HashMap<u32, McidScope>>,
 }
 
-impl<'a, V> BucketResolver<'a, V> {
-    /// A resolver over the buckets in `map`, for the references in `referenced`.
-    pub(crate) fn new(map: &'a HashMap<(McidScope, u32), V>, referenced: &'a [(McidScope, u32)]) -> Self {
+impl<'a, V, I, R> BucketResolver<'a, V, R>
+where
+    I: Iterator<Item = (McidScope, u32)>,
+    R: Fn() -> I,
+{
+    /// A resolver over the buckets in `map`, for the references `referenced`
+    /// walks: the references are not held, and are walked at most once, at the
+    /// first reference that misses its own key.
+    pub(crate) fn new(map: &'a HashMap<(McidScope, u32), V>, referenced: R) -> Self {
         Self { map, referenced, drawn_once: OnceCell::new(), referenced_once: OnceCell::new() }
     }
 
@@ -32,8 +38,10 @@ impl<'a, V> BucketResolver<'a, V> {
         if self.map.contains_key(key) {
             return Some(key.clone());
         }
-        let referenced_once =
-            self.referenced_once.get_or_init(|| unambiguous_mcid_scopes(self.referenced.iter()));
+        let referenced_once = self.referenced_once.get_or_init(|| {
+            let keys: Vec<(McidScope, u32)> = (self.referenced)().collect();
+            unambiguous_mcid_scopes(keys.iter())
+        });
         if !referenced_once.contains_key(&key.1) {
             return None;
         }

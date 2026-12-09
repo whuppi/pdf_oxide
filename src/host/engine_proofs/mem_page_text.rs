@@ -201,7 +201,7 @@ fn tagged_assembly_holds_no_bucket_or_text_copy_per_marked_content_id() {
             let tree = doc.struct_tree_trustworthy().expect("the page is tagged");
             // The elements the walk reads are in the object cache, which has a
             // budget of its own, before the assembly is measured.
-            drop(crate::structure::traversal::page_structure(&doc, &tree, 0).unwrap());
+            drop(crate::structure::traversal::page_structure(&doc, &tree, 0, 0).unwrap());
             let (text, growth) = heap::growth(|| {
                 doc.extract_text_structure_order_cached_with_spans(0, &tree, spans, true).unwrap()
             });
@@ -227,9 +227,9 @@ fn a_structure_walk_holds_no_string_per_reference() {
         const C: usize = 16 * 1024;
         let doc = PdfDocument::from_bytes(tagged_page(N)).unwrap();
         let tree = doc.struct_tree_trustworthy().expect("the page is tagged");
-        drop(crate::structure::traversal::page_structure(&doc, &tree, 0).unwrap());
+        drop(crate::structure::traversal::page_structure(&doc, &tree, 0, 0).unwrap());
         let (structure, growth) =
-            heap::growth(|| crate::structure::traversal::page_structure(&doc, &tree, 0).unwrap());
+            heap::growth(|| crate::structure::traversal::page_structure(&doc, &tree, 0, 0).unwrap());
         assert_eq!(structure.content.len(), N);
         println!("{N} references: the walk grew by {growth} bytes");
         assert!(growth <= N * K + C, "grew by {growth} bytes, over {N}*{K}+{C}");

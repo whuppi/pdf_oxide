@@ -873,13 +873,16 @@ pub(crate) fn page_structure(
     document: &crate::document::PdfDocument,
     header: &StructHeader,
     page: u32,
+    expected_items: usize,
 ) -> Result<PageStructure, Error> {
     let mut walk = PageWalk {
         target: page,
         counter: 0,
         frames: Vec::new(),
         capture: None,
-        content: Vec::new(),
+        // The items the caller expects are reserved at once: a list that grows by pushes
+        // doubles, and held up to twice the room of its items when the walk ended.
+        content: Vec::with_capacity(expected_items),
         tables: Vec::new(),
         types: std::collections::HashMap::new(),
     };
