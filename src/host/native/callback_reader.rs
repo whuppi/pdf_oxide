@@ -34,7 +34,7 @@
 //! again.
 
 use crate::host::native::cancel::CancelFlags;
-use crate::host::read_blocks::Blocks;
+use crate::host::read_blocks::{Blocks, Plan};
 use crate::host::native::shared_buffer::{self as sb, read_channel as rc};
 use std::io::{self, Read, Seek, SeekFrom};
 
@@ -54,8 +54,8 @@ unsafe impl Send for CallbackReader {}
 unsafe impl Sync for CallbackReader {}
 
 impl CallbackReader {
-    /// `keep` is how many blocks of the source the reader holds
-    /// ([`blocks_for`](crate::host::read_blocks::blocks_for) of the job's sources).
+    /// `plan` is how many blocks of the source the reader holds
+    /// ([`Plan::native`] of the job's sources).
     ///
     /// # Safety
     ///
@@ -63,14 +63,14 @@ impl CallbackReader {
     ///   with sync initialized via `sb::init_sync`.
     /// - `notify_fn` must be safe to call from any thread.
     /// - The buffer must outlive this reader.
-    pub unsafe fn new(
+    pub(crate) unsafe fn new(
         buf: *mut u8,
         notify_fn: unsafe extern "C" fn(),
         length: u64,
         token: CancelFlags,
-        keep: usize,
+        plan: Plan,
     ) -> Self {
-        Self { buf, notify_fn, token, position: 0, length, blocks: Blocks::new(keep) }
+        Self { buf, notify_fn, token, position: 0, length, blocks: Blocks::new(plan) }
     }
 }
 
@@ -200,7 +200,7 @@ mod tests {
         unsafe { sb::init_sync(buf.as_mut_ptr(), rc::OFFSET_SYNC_PTR); }
 
         let mut reader = unsafe {
-            CallbackReader::new(buf.as_mut_ptr(), noop_notify, 1000, CancelFlags::unconnected(), 1)
+            CallbackReader::new(buf.as_mut_ptr(), noop_notify, 1000, CancelFlags::unconnected(), Plan::native(1))
         };
 
         assert_eq!(reader.seek(SeekFrom::Start(500)).unwrap(), 500);
@@ -217,7 +217,7 @@ mod tests {
         unsafe { sb::init_sync(buf.as_mut_ptr(), rc::OFFSET_SYNC_PTR); }
 
         let mut reader = unsafe {
-            CallbackReader::new(buf.as_mut_ptr(), noop_notify, 0, CancelFlags::unconnected(), 1)
+            CallbackReader::new(buf.as_mut_ptr(), noop_notify, 0, CancelFlags::unconnected(), Plan::native(1))
         };
         let mut out = [0u8; 16];
         assert_eq!(reader.read(&mut out).unwrap(), 0);
@@ -233,7 +233,7 @@ mod tests {
         let job = Arc::new(AtomicBool::new(true));
         let token = CancelFlags::new(Arc::new(AtomicBool::new(false)), job);
         let mut reader = unsafe {
-            CallbackReader::new(buf.as_mut_ptr(), noop_notify, 1000, token, 1)
+            CallbackReader::new(buf.as_mut_ptr(), noop_notify, 1000, token, Plan::native(1))
         };
         let mut out = [0u8; 16];
         let err = reader.read(&mut out).unwrap_err();
@@ -251,7 +251,7 @@ mod tests {
         sb::set_cancelled(buf.as_mut_ptr(), rc::OFFSET_CANCEL);
 
         let mut reader = unsafe {
-            CallbackReader::new(buf.as_mut_ptr(), noop_notify, 1000, CancelFlags::unconnected(), 1)
+            CallbackReader::new(buf.as_mut_ptr(), noop_notify, 1000, CancelFlags::unconnected(), Plan::native(1))
         };
         let mut out = [0u8; 16];
         let err = reader.read(&mut out).unwrap_err();

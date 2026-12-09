@@ -20,7 +20,7 @@
 //!   OPFS:     host_read_at calls SyncAccessHandle.read (data on disk)
 
 use std::io::{self, Read, Seek, SeekFrom};
-use crate::host::read_blocks::Blocks;
+use crate::host::read_blocks::{Blocks, Plan};
 use wasm_bindgen::prelude::*;
 
 // Imported from the JS global scope (self.host_read_at in executor_worker.js).
@@ -49,11 +49,11 @@ pub struct JsCallbackReader {
 }
 
 impl JsCallbackReader {
-    /// Create a reader for the source at `source_index`, holding `keep`
-    /// blocks of it ([`blocks_for`](crate::host::read_blocks::blocks_for) of
-    /// the job's sources).
-    pub fn new(source_index: u32, length: u64, keep: usize) -> Self {
-        Self { source_index, length, position: 0, blocks: Blocks::new(keep) }
+    /// Create a reader for the source at `source_index`, holding the blocks
+    /// of `plan`: the job's share of the read window budget ([`Plan::web`] of
+    /// its sources).
+    pub(crate) fn new(source_index: u32, length: u64, plan: Plan) -> Self {
+        Self { source_index, length, position: 0, blocks: Blocks::new(plan) }
     }
 }
 
