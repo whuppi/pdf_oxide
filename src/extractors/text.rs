@@ -4309,20 +4309,27 @@ impl<'doc> TextExtractor<'doc> {
 
     /// Simple Y-then-X sorting for single-column layouts.
     fn simple_sort_spans(&mut self) {
-        self.spans.sort_by(|a, b| {
-            // Round Y coordinates for stable comparison
-            let a_y_rounded = a.bbox.y.round() as i32;
-            let b_y_rounded = b.bbox.y.round() as i32;
-
-            match b_y_rounded.cmp(&a_y_rounded) {
-                std::cmp::Ordering::Equal => {
-                    // Same line: sort by X ascending (left to right)
-                    crate::utils::safe_float_cmp(a.bbox.x, b.bbox.x)
-                },
-                other => other,
-            }
-        });
+        // ── pdf_manipulator patch: the stable sort is of places, not a second copy of the spans ──
+        crate::host::sort_in_place::sort_by(&mut self.spans, Self::reading_order);
+        // ── end pdf_manipulator patch ──
     }
+
+    // ── pdf_manipulator patch: the order the single-column sort gives is named, so a proof sorts by it ──
+    /// Top to bottom by rounded Y, then left to right by X.
+    pub(crate) fn reading_order(a: &TextSpan, b: &TextSpan) -> std::cmp::Ordering {
+        // Round Y coordinates for stable comparison
+        let a_y_rounded = a.bbox.y.round() as i32;
+        let b_y_rounded = b.bbox.y.round() as i32;
+
+        match b_y_rounded.cmp(&a_y_rounded) {
+            std::cmp::Ordering::Equal => {
+                // Same line: sort by X ascending (left to right)
+                crate::utils::safe_float_cmp(a.bbox.x, b.bbox.x)
+            },
+            other => other,
+        }
+    }
+    // ── end pdf_manipulator patch ──
 
     /// Detect columns by analyzing X-coordinate distribution.
     ///

@@ -176,7 +176,7 @@ fn joining_adjacent_spans_gives_the_spans_it_always_gave() {
 fn the_read_pass_holds_no_second_list_of_the_spans() {
     alone(module_path!(), "the_read_pass_holds_no_second_list_of_the_spans", || {
         const RUNS: usize = 20_000;
-        const BYTES_A_RUN: usize = 580;
+        const BYTES_A_RUN: usize = 480;
         const C: usize = 256 * 1024;
         let doc = PdfDocument::from_bytes(super::mem_page_text::tagged_page(RUNS)).unwrap();
         let cancel = crate::cancel::CancelCheck::none();
