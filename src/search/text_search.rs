@@ -250,7 +250,27 @@ impl TextSearcher {
         };
 
         if options.whole_word {
-            pattern_str = format!(r"\b{}\b", pattern_str);
+            // ── pdf_manipulator patch: a literal that starts or ends on a symbol has no word edge there ──
+            // `\b` needs a letter, digit or underscore on one side of the edge:
+            // wrapped around `C++` or `$100` it would never match. A literal
+            // asks for the boundary only on the side where it has a word
+            // character; a regular expression keeps both.
+            let is_word = |c: char| c.is_alphanumeric() || c == '_';
+            let (lead, trail) = if options.literal {
+                (
+                    pattern.chars().next().is_some_and(is_word),
+                    pattern.chars().next_back().is_some_and(is_word),
+                )
+            } else {
+                (true, true)
+            };
+            pattern_str = format!(
+                "{}{}{}",
+                if lead { r"\b" } else { "" },
+                pattern_str,
+                if trail { r"\b" } else { "" }
+            );
+            // ── end pdf_manipulator patch ──
         }
 
         RegexBuilder::new(&pattern_str)
@@ -383,6 +403,21 @@ mod tests {
         assert!(regex.is_match("the cat sat"));
         assert!(!regex.is_match("category"));
         assert!(!regex.is_match("concatenate"));
+    }
+
+    #[test]
+    fn a_literal_whole_word_asks_for_an_edge_only_where_it_has_a_word_character() {
+        let opts = SearchOptions::new().with_literal(true).with_whole_word(true);
+        let plus = TextSearcher::build_regex("C++", &opts).unwrap();
+        assert!(plus.is_match("we use C++ daily"));
+        assert!(!plus.is_match("we use xC++ daily"));
+        let price = TextSearcher::build_regex("$100", &opts).unwrap();
+        assert!(price.is_match("cost $100 total"));
+        assert!(!price.is_match("cost $1000 total"));
+        let word = TextSearcher::build_regex("3.5", &opts).unwrap();
+        assert!(word.is_match("v 3.5 out"));
+        assert!(!word.is_match("v 3x5 out"));
+        assert!(!word.is_match("v 13.5 out"));
     }
 
     #[test]

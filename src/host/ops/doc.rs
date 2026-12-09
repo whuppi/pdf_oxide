@@ -78,7 +78,12 @@ op_unit!(SEARCH, "search", pdf_op_search_anchor, |ctx| {
             },
             None => None,
         };
-        let result = dispatch::search_text(doc, query, page, ctx.cancel)?;
+        let mode = dispatch::SearchMode {
+            regex: req.get_bool("regex").unwrap_or(false),
+            case_sensitive: !req.get_bool("caseInsensitive").unwrap_or(false),
+            whole_word: req.get_bool("wholeWord").unwrap_or(false),
+        };
+        let result = dispatch::search_text(doc, query, mode, page, ctx.cancel)?;
         let mut w = ResponseWriter::ok();
         w.put_map_list("hits", result.hits.len(), |i, item| {
             let h = &result.hits[i];

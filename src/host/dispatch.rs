@@ -373,16 +373,33 @@ pub fn extract_text_framed<W: std::io::Write>(
     }
 }
 
+/// How a search reads its query: as plain text or as a regular expression,
+/// with the case and whole-word options.
+#[derive(Clone, Copy, Debug)]
+pub struct SearchMode {
+    pub regex: bool,
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+}
+
+impl Default for SearchMode {
+    /// Plain text, case-sensitive, anywhere in a word.
+    fn default() -> Self {
+        Self { regex: false, case_sensitive: true, whole_word: false }
+    }
+}
+
 /// Search for text across the document, optionally filtered to one page.
 pub fn search_text(
     doc: &mut PdfDocument,
     query: &str,
+    mode: SearchMode,
     page: Option<usize>,
     cancel: &crate::cancel::CancelCheck,
 ) -> Result<SearchResult> {
     #[cfg(not(feature = "extract"))]
     {
-        let _ = (doc, query, page, cancel);
+        let _ = (doc, query, mode, page, cancel);
         return Err(Error::Unsupported("extract support not enabled in this build".into()));
     }
     #[cfg(feature = "extract")]
@@ -392,14 +409,19 @@ pub fn search_text(
         if query.is_empty() {
             return Ok(SearchResult { hits: Vec::new() });
         }
-        // The query is a regular expression; one that does not parse is the
-        // caller's mistake, not the document's.
-        if let Err(why) = regex::Regex::new(query) {
-            return Err(Error::InvalidOperation(format!(
-                "search query {query:?} is not a valid regular expression: {why}"
-            )));
+        // A regular expression that does not parse is the caller's mistake,
+        // not the document's.
+        if mode.regex {
+            if let Err(why) = regex::Regex::new(query) {
+                return Err(Error::InvalidOperation(format!(
+                    "search query {query:?} is not a valid regular expression: {why}"
+                )));
+            }
         }
-        let opts = SearchOptions::default();
+        let opts = SearchOptions::new()
+            .with_literal(!mode.regex)
+            .with_case_insensitive(!mode.case_sensitive)
+            .with_whole_word(mode.whole_word);
         let all_hits = TextSearcher::search_cancellable(doc, query, &opts, cancel)?;
         let hits: Vec<SearchHit> = all_hits
             .into_iter()
@@ -3134,7 +3156,13 @@ mod extract_trim_probe_tests {
             Ok(doc) => doc,
             Err(e) => panic!("minimal doc must parse: {e}"),
         };
-        let err = match search_text(&mut doc, "x", None, &crate::cancel::CancelCheck::none()) {
+        let err = match search_text(
+            &mut doc,
+            "x",
+            SearchMode::default(),
+            None,
+            &crate::cancel::CancelCheck::none(),
+        ) {
             Ok(_) => panic!("expected not-enabled error"),
             Err(e) => e,
         };

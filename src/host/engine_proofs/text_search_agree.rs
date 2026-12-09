@@ -9,7 +9,7 @@
 use super::support::{pdf_from_objects, stream_object};
 use crate::cancel::CancelCheck;
 use crate::document::PdfDocument;
-use crate::host::dispatch::{extract_text, search_text};
+use crate::host::dispatch::{extract_text, search_text, SearchMode};
 
 fn open(bytes: Vec<u8>) -> PdfDocument {
     PdfDocument::from_bytes(bytes).expect("the fixture parses")
@@ -19,8 +19,16 @@ fn text_of(doc: &mut PdfDocument) -> String {
     extract_text(doc, None, "plainText", &CancelCheck::none()).expect("text").text
 }
 
+fn hits_in(doc: &mut PdfDocument, query: &str, mode: SearchMode) -> usize {
+    search_text(doc, query, mode, None, &CancelCheck::none()).expect("search").hits.len()
+}
+
 fn hits(doc: &mut PdfDocument, query: &str) -> usize {
-    search_text(doc, query, None, &CancelCheck::none()).expect("search").hits.len()
+    hits_in(doc, query, SearchMode::default())
+}
+
+fn regex_mode() -> SearchMode {
+    SearchMode { regex: true, ..SearchMode::default() }
 }
 
 fn words(text: &str) -> Vec<&str> {
@@ -48,25 +56,61 @@ fn page_with(content: &str, widgets: &[&str]) -> Vec<u8> {
     pdf_from_objects(&objects)
 }
 
-/// The query is a regular expression: `One.` matches `One` and any character
-/// after it, `One\.` only a full stop, and a pattern that does not parse is
-/// refused with the pattern named, as the caller's mistake and not the
-/// document's.
+/// In regex mode the query is a regular expression: `One.` matches `One` and
+/// any character after it, `One\.` only a full stop, and a pattern that does
+/// not parse is refused with the pattern named, as the caller's mistake and
+/// not the document's.
 #[test]
-fn search_query_is_a_regular_expression() {
+fn search_in_regex_mode_reads_the_query_as_a_regular_expression() {
     let bytes = page_with(
         "BT /F1 12 Tf 20 250 Td (Chapter One) Tj 0 -20 Td (Opening page of Chapter One.) Tj ET\n",
         &[],
     );
     let mut doc = open(bytes);
-    assert_eq!(hits(&mut doc, "One."), 2);
-    assert_eq!(hits(&mut doc, r"One\."), 1);
-    assert_eq!(hits(&mut doc, r"\d+"), 0);
-    let refused = search_text(&mut doc, "(One", None, &CancelCheck::none())
+    assert_eq!(hits_in(&mut doc, "One.", regex_mode()), 2);
+    assert_eq!(hits_in(&mut doc, r"One\.", regex_mode()), 1);
+    assert_eq!(hits_in(&mut doc, r"\d+", regex_mode()), 0);
+    let refused = search_text(&mut doc, "(One", regex_mode(), None, &CancelCheck::none())
         .err()
         .expect("an unclosed group is refused");
     assert!(matches!(refused, crate::error::Error::InvalidOperation(_)), "{refused:?}");
     assert!(refused.to_string().contains("(One"), "the pattern is named: {refused}");
+}
+
+/// By default the query is the text it names: `.`, `(`, `$` and `+` match
+/// themselves, and a query that would not parse as a regular expression is a
+/// plain search like any other.
+#[test]
+fn search_reads_the_query_as_plain_text_by_default() {
+    let bytes = page_with(
+        "BT /F1 12 Tf 20 250 Td (Release 3.5 and 3x5) Tj 0 -20 Td (The U.S. uses C++ for $100 (maybe)) Tj ET\n",
+        &[],
+    );
+    let mut doc = open(bytes);
+    assert_eq!(hits(&mut doc, "3.5"), 1);
+    assert_eq!(hits(&mut doc, "U.S."), 1);
+    assert_eq!(hits(&mut doc, "C++"), 1);
+    assert_eq!(hits(&mut doc, "$100"), 1);
+    assert_eq!(hits(&mut doc, "(maybe)"), 1);
+    assert_eq!(hits(&mut doc, "("), 1);
+}
+
+/// Case is matched unless the caller says otherwise, and a whole-word search
+/// leaves out a word that only contains the query.
+#[test]
+fn search_case_and_whole_word_options() {
+    let bytes = page_with(
+        "BT /F1 12 Tf 20 250 Td (Cat category concat CAT cat.) Tj 0 -20 Td (We use C++ and C++x) Tj ET\n",
+        &[],
+    );
+    let mut doc = open(bytes);
+    let insensitive = SearchMode { case_sensitive: false, ..SearchMode::default() };
+    let whole = SearchMode { whole_word: true, ..SearchMode::default() };
+    assert_eq!(hits(&mut doc, "cat"), 3, "category, concat, cat.");
+    assert_eq!(hits_in(&mut doc, "cat", insensitive), 5);
+    assert_eq!(hits_in(&mut doc, "cat", whole), 1, "only the lower-case word");
+    assert_eq!(hits_in(&mut doc, "C++", whole), 2, "a symbol edge asks for no word edge");
+    assert_eq!(hits_in(&mut doc, "We", whole), 1);
 }
 
 /// A text field's value is on the page, so a search finds it where
