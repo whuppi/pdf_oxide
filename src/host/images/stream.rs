@@ -26,12 +26,13 @@
 //! request that lies behind the cursor starts the decode again from the first
 //! row (a flipped image meets every band from the bottom).
 
+use super::bilevel::Bilevel;
 use super::resample::RowResampler;
 use crate::decoders::{CcittParams, ccitt::FaxRowEngine};
 use crate::decoders::ccitt::BitFeed;
 use crate::error::{Error, Result};
 use crate::extractors::images::{
-    decode_jbig2_bits, row_geometry, ImageData, PdfImage,
+    decode_jbig2_rows, row_geometry, ImageData, PdfImage,
 };
 use crate::object::{Object, ObjectRef};
 use image::DynamicImage;
@@ -72,7 +73,7 @@ enum Kind {
     Raster(DynamicImage),
     /// A bilevel bitmap, packed MSB first, rows padded to a byte. `one` is the
     /// gray value (0 or 255) a set bit stands for; a clear bit is the other.
-    Bits { packed: Vec<u8>, row_bytes: usize, one: u8 },
+    Bits { packed: Bilevel, row_bytes: usize, one: u8, scratch: Vec<u8> },
     /// A fax image's rows, decoded a row at a time from the stream: two
     /// transition lines and one row are all the decode holds.
     Fax(Fax),
@@ -622,8 +623,7 @@ impl ImageRows {
 
         if is_filter(&filters, &["JBIG2Decode"]) {
             let geometry = row_geometry(Some(doc), dict, Some(color_spaces))?;
-            let packed =
-                decode_jbig2_bits(xobject, dict, Some(doc), geometry.width, geometry.height, true)?;
+            let packed = decode_jbig2_rows(xobject, dict, Some(doc), geometry.width, geometry.height, true)?;
             return Ok(Self {
                 width: geometry.width,
                 height: geometry.height,
@@ -633,6 +633,7 @@ impl ImageRows {
                     packed,
                     row_bytes: (geometry.width as usize).div_ceil(8),
                     one: 255,
+                    scratch: Vec::new(),
                 },
             });
         }
@@ -814,20 +815,22 @@ impl ImageRows {
             // whole. A mask the codec could not decode has no sample to
             // test: it reads as the base image visible, the same result an
             // absent /Mask gives.
-            let packed =
-                crate::extractors::images::decode_jbig2_stencil(xobject, dict, Some(doc), mw, mh);
+            let packed = crate::extractors::images::decode_jbig2_stencil(xobject, dict, Some(doc), mw, mh);
             let mut packed = match packed {
                 Ok(packed) => packed,
                 Err(e) if strict => return Err(e),
-                Err(_) => Vec::new(),
+                Err(_) => Bilevel::Bytes(Vec::new()),
             };
-            if packed.len() < row_bytes * mh as usize {
-                packed.resize(row_bytes * mh as usize, white_pad);
+            if let Bilevel::Bytes(bytes) = &mut packed {
+                if bytes.len() < row_bytes * mh as usize {
+                    bytes.resize(row_bytes * mh as usize, white_pad);
+                }
             }
             Kind::Bits {
                 packed,
                 row_bytes,
                 one: if decode_reverses { 255 } else { 0 },
+                scratch: Vec::new(),
             }
         } else if is_filter(&filters, &["CCITTFaxDecode"]) {
             // The stencil's codestream is decoded a row at a time off the
@@ -890,7 +893,7 @@ impl ImageRows {
                 s.pixels.capacity() + s.body.inline().map_or(0, |bytes| bytes.len())
             },
             Kind::Raster(img) => img.as_bytes().len(),
-            Kind::Bits { packed, .. } => packed.len(),
+            Kind::Bits { packed, .. } => packed.retained(),
             Kind::Fax(fax) => fax.retained(),
             Kind::Stencil(stencil) => stencil.retained(),
         }
@@ -972,8 +975,8 @@ impl ImageRows {
         let (width, output) = (self.width, self.output);
         match &mut self.kind {
             Kind::Raster(img) => dynamic_row(img, y, output, out),
-            Kind::Bits { packed, row_bytes, one } => {
-                let row = &packed[y as usize * *row_bytes..(y as usize + 1) * *row_bytes];
+            Kind::Bits { packed, row_bytes, one, scratch } => {
+                let row = packed.row(y as usize, *row_bytes, scratch);
                 bilevel_row(row, width, *one, output, out);
             },
             Kind::Fax(fax) => {
@@ -1030,8 +1033,8 @@ impl ImageRows {
             return Err(Error::Image("image has no more rows".to_string()));
         }
         match &mut self.kind {
-            Kind::Bits { packed, row_bytes, .. } => {
-                out.copy_from_slice(&packed[y as usize * *row_bytes..(y as usize + 1) * *row_bytes]);
+            Kind::Bits { packed, row_bytes, scratch, .. } => {
+                out.copy_from_slice(packed.row(y as usize, *row_bytes, scratch));
             },
             Kind::Fax(fax) => fax.read_samples(out)?,
             Kind::Stencil(stencil) => {
@@ -1398,7 +1401,7 @@ enum SampleKind {
     /// The packed rows a JBIG2 decode keeps whole (the ruled exception:
     /// d-122 composes the page bitmap before any row could leave it). Bits
     /// are the samples, MSB first, padded to a byte.
-    Packed { packed: Vec<u8>, at: u32 },
+    Packed { packed: Bilevel, at: u32, scratch: Vec<u8> },
     /// A stencil or an explicit mask's sample bits a row at a time, off the
     /// stencil row cursor (its raw, CCITT and JBIG2 kinds alike); one row
     /// `width.div_ceil(8)` bytes.
@@ -1435,18 +1438,11 @@ impl SampleRows {
         let filters_now = filters.as_slice();
         if is_filter(filters_now, &["JBIG2Decode"]) {
             let geometry = row_geometry(Some(doc), dict, Some(color_spaces))?;
-            let packed = crate::extractors::images::decode_jbig2_bits(
-                xobject,
-                dict,
-                Some(doc),
-                geometry.width,
-                geometry.height,
-                true,
-            )?;
+            let packed = decode_jbig2_rows(xobject, dict, Some(doc), geometry.width, geometry.height, true)?;
             return height_row(
                 geometry.height,
                 (geometry.width as usize).div_ceil(8),
-                SampleKind::Packed { packed, at: 0 },
+                SampleKind::Packed { packed, at: 0, scratch: Vec::new() },
             );
         }
         if is_filter(filters_now, &["CCITTFaxDecode"]) {
@@ -1512,13 +1508,11 @@ impl SampleRows {
                 row[filled..].fill(0);
                 out.copy_from_slice(row);
             },
-            SampleKind::Packed { packed, at } => {
-                let start = *at as usize * self.row_bytes;
-                let end = start + self.row_bytes;
-                if end > packed.len() {
+            SampleKind::Packed { packed, at, scratch } => {
+                if *at as usize >= packed.rows(self.row_bytes) {
                     return Err(Error::Image("packed rows end early".to_string()));
                 }
-                out.copy_from_slice(&packed[start..end]);
+                out.copy_from_slice(packed.row(*at as usize, self.row_bytes, scratch));
                 *at += 1;
             },
             SampleKind::Stencil { rows } => rows.read_samples(out)?,

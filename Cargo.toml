@@ -310,7 +310,9 @@ tiny-skia = { path = "../tiny_skia", optional = true }
 # ── pdf_manipulator patch: the render path resamples image rows itself (host/images/resample.rs) ──
 # fast_image_resize needed a whole decoded image to resize; it is not used.
 # ── end pdf_manipulator patch ──
-hayro-jbig2 = { version = "0.3", optional = true, default-features = false }    # Pure-Rust JBIG2 decoder (Apache-2.0 OR MIT)
+# ── pdf_manipulator patch: pinned exactly, the release is new and its API returns the page bitmap ──
+hayro-jbig2 = { version = "=0.5.0", optional = true, default-features = false }    # Pure-Rust JBIG2 decoder (Apache-2.0 OR MIT)
+# ── end pdf_manipulator patch ──
 hayro-jpeg2000 = { version = "0.4", optional = true, default-features = false } # Pure-Rust JPEG 2000 decoder, no_std + WASM-safe (Apache-2.0 OR MIT)
 fontdb = { version = "0.24", optional = true }
 harfrust = { version = "0.13", optional = true }

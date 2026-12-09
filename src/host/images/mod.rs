@@ -22,6 +22,14 @@ pub(crate) fn limit(message: impl Into<String>) -> crate::error::Error {
     crate::error::Error::ResourceLimit(message.into())
 }
 
+/// The most bytes one decoded image may take, 256 MiB: a raster of 268
+/// megapixels at one byte a pixel, which no photograph or scan of a page
+/// reaches. A file that asks for more is refused with [`limit`], never decoded
+/// into memory. The Indexed image decode and the JBIG2 page bitmap both take it.
+pub(crate) const DECODED_IMAGE_LIMIT: usize = 256 * 1024 * 1024;
+
+#[cfg(feature = "rendering")]
+pub mod bilevel;
 #[cfg(feature = "rendering")]
 pub mod classify;
 #[cfg(feature = "rendering")]
