@@ -30,6 +30,22 @@ fn spans(seed: u64, len: usize, rows: u64, places: u64) -> Vec<TextSpan> {
         .collect()
 }
 
+/// `len` spans whose y and x come from a pool of the values a page can hold:
+/// ordinary ones, a signed zero, a value too large for a row band, an infinity
+/// and a NaN. The comparisons of the engine have branches for these.
+fn spans_with_odd_values(seed: u64, len: usize) -> Vec<TextSpan> {
+    const POOL: [f32; 11] =
+        [100.0, 100.4, 99.6, 0.0, -0.0, 1.0e30, -1.0e30, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 250.0];
+    let mut state = seed;
+    (0..len)
+        .map(|i| {
+            let y = POOL[(xorshift(&mut state) % 11) as usize];
+            let x = POOL[(xorshift(&mut state) % 11) as usize];
+            TextSpan { text: format!("o{i}"), bbox: Rect::new(x, y, 20.0, 10.0), sequence: i, ..TextSpan::default() }
+        })
+        .collect()
+}
+
 /// What tells two spans apart, to the bit.
 fn key(s: &TextSpan) -> (String, usize, u32, u32, u32) {
     (s.text.clone(), s.sequence, s.bbox.x.to_bits(), s.bbox.y.to_bits(), s.bbox.width.to_bits())
@@ -83,6 +99,18 @@ fn the_sorts_give_the_order_of_the_stable_sort() {
             sort_in_place::sort_by_places(&mut by_places, compare);
             assert_eq!(by_size.iter().map(key).collect::<Vec<_>>(), want, "{name}: {len} spans, by size");
             assert_eq!(by_places.iter().map(key).collect::<Vec<_>>(), want, "{name}: {len} spans, by places");
+        }
+    }
+    // Pages with values the comparisons have branches for, in lists of the sizes
+    // that take the sort of places and the sizes that do not.
+    for (name, compare) in comparisons() {
+        for (seed, len) in [(41, 7), (42, 300), (43, 1_000), (44, 6_000)] {
+            let original = spans_with_odd_values(seed, len);
+            let mut want = original.clone();
+            want.sort_by(compare);
+            let mut got = original.clone();
+            sort_in_place::sort_by_places(&mut got, compare);
+            assert_eq!(got.iter().map(key).collect::<Vec<_>>(), want.iter().map(key).collect::<Vec<_>>(), "{name}: {len} odd spans");
         }
     }
     // Sorted and reversed lists, whose runs the standard sort treats on their own.

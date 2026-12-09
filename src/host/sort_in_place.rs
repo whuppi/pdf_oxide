@@ -62,11 +62,12 @@ pub(crate) fn sort_by_places<T>(items: &mut [T], mut compare: impl FnMut(&T, &T)
         items.sort_by(compare);
         return;
     }
-    // `order[p]` is the place of the item that belongs at place `p`. The place
-    // breaks every tie, so the order is the stable order whatever the sort that
-    // finds it.
+    // `order[p]` is the place of the item that belongs at place `p`. The places
+    // start in the order of the items and are sorted by the standard stable
+    // sort, so a tie keeps its order as it does in `slice::sort_by`, and the
+    // comparison the sort sees is the caller's, unchanged.
     let mut order: Vec<u32> = (0..len as u32).collect();
-    order.sort_by(|&a, &b| compare(&items[a as usize], &items[b as usize]).then_with(|| a.cmp(&b)));
+    order.sort_by(|&a, &b| compare(&items[a as usize], &items[b as usize]));
     permute(items, |p| order[p] as usize);
 }
 
