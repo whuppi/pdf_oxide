@@ -18,6 +18,7 @@ use std::io::{self, BufReader, Read, Write};
 use crate::cancel::CancelCheck;
 use crate::encryption::stream::from_io;
 use crate::error::{Error, Result};
+use std::num::Wrapping;
 use crate::object::StreamBody;
 
 /// Annex K.3 Huffman tables, the baseline writer's: index 0 luminance, 1 chrominance.
@@ -306,8 +307,14 @@ impl Jpeg {
     /// Reads the marker segments of the stream, refusing every frame and table
     /// the copy does not carry. Scan data is passed over, never kept.
     pub(crate) fn read(body: &StreamBody) -> Result<Self> {
+        Self::read_with(&|| body.raw_reader())
+    }
+
+    /// [`Jpeg::read`] over any reader of the stream's JPEG bytes, which `open`
+    /// makes afresh each time it is called.
+    pub(crate) fn read_with<'a>(open: &dyn Fn() -> Result<Box<dyn Read + 'a>>) -> Result<Self> {
         let mut walk = Walk {
-            input: BufReader::new(body.raw_reader()?),
+            input: BufReader::new(open()?),
             pos: 0,
             pending: None,
         };
@@ -1156,9 +1163,13 @@ struct Rows<'a> {
 
 impl<'a> Rows<'a> {
     fn open(body: &'a StreamBody, jpeg: &'a Jpeg) -> Result<Self> {
+        Self::open_with(&|| body.raw_reader(), jpeg)
+    }
+
+    fn open_with(open: &dyn Fn() -> Result<Box<dyn Read + 'a>>, jpeg: &'a Jpeg) -> Result<Self> {
         let mut decoders = Vec::with_capacity(jpeg.scans.len());
         for scan in &jpeg.scans {
-            let mut raw = body.raw_reader()?;
+            let mut raw = open()?;
             io::copy(&mut raw.by_ref().take(scan.offset), &mut io::sink()).map_err(from_io)?;
             decoders.push(ScanDecoder {
                 scan,
@@ -1187,4 +1198,419 @@ impl<'a> Rows<'a> {
         }
         Ok(())
     }
+}
+
+// ── the samples of the frame, read from its coefficient rows ──
+
+/// The zigzag order of a block's 64 coefficients: `ZIGZAG[k]` is the natural
+/// (row * 8 + column) place of the `k`-th coded coefficient.
+const ZIGZAG: [usize; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
+    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
+
+/// The samples of a decoded frame: `channels` bytes a pixel, rows `width`
+/// pixels wide, no padding.
+pub(crate) struct Samples {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) channels: usize,
+}
+
+/// The size of the inverse DCT, 1, 2, 4 or 8 samples a block side, for a
+/// target of `want` samples each way: the first that reaches one of the target's
+/// sides, as `jpeg-decoder` chooses, so a reduced image has the same size
+/// either decoder gives it.
+fn idct_size(width: u32, height: u32, want: Option<(u32, u32)>) -> usize {
+    let Some((want_w, want_h)) = want else { return 8 };
+    let scaled = |len: u32, size: u32| (len * size - 1) / 8 + 1;
+    [1u32, 2, 4]
+        .into_iter()
+        .find(|&size| scaled(width, size) >= want_w || scaled(height, size) >= want_h)
+        .unwrap_or(8) as usize
+}
+
+/// The N-point inverse DCT as a matrix: `m[x * n + u]` is the weight of
+/// frequency `u` in sample `x`.
+fn idct_matrix(n: usize) -> Vec<f32> {
+    let mut m = vec![0f32; n * n];
+    for x in 0..n {
+        for u in 0..n {
+            let alpha = if u == 0 { (1.0 / n as f32).sqrt() } else { (2.0 / n as f32).sqrt() };
+            m[x * n + u] = alpha
+                * ((2 * x + 1) as f32 * u as f32 * std::f32::consts::PI / (2 * n) as f32).cos();
+        }
+    }
+    m
+}
+
+impl Jpeg {
+    /// The quantisation tables, in the order the coefficients are coded.
+    fn quantisers(&self) -> Result<[[f32; 64]; 4]> {
+        let mut tables = [[1f32; 64]; 4];
+        for segment in &self.quant {
+            let mut at = 0;
+            while at < segment.len() {
+                let (precision, id) = (segment[at] >> 4, usize::from(segment[at] & 15));
+                at += 1;
+                let width = if precision == 0 { 1 } else { 2 };
+                if id > 3 || at + 64 * width > segment.len() {
+                    return Err(corrupt("a quantisation table is cut short"));
+                }
+                for k in 0..64 {
+                    let value = if width == 1 {
+                        u32::from(segment[at + k])
+                    } else {
+                        u32::from(u16::from_be_bytes([segment[at + 2 * k], segment[at + 2 * k + 1]]))
+                    };
+                    tables[id][k] = value as f32;
+                }
+                at += 64 * width;
+            }
+        }
+        Ok(tables)
+    }
+
+    /// Whether [`Jpeg::samples`] decodes this frame: one or three components.
+    /// A CMYK frame is not decoded here.
+    pub(crate) fn has_pixels(&self) -> bool {
+        matches!(self.frame.components.len(), 1 | 3)
+    }
+
+    /// The frame as gray or RGB samples, at the size of the first inverse DCT
+    /// that reaches a side of `want` (the full size without a target). One MCU
+    /// row of coefficients is held at a time, whatever the number of scans, and
+    /// the samples are the only raster. A chroma plane is widened to the pixels
+    /// it covers the way `jpeg-decoder` does, and converted to RGB by its
+    /// fixed-point formula, so the samples are the ones it gives.
+    pub(crate) fn samples<'a>(
+        &'a self,
+        open: &dyn Fn() -> Result<Box<dyn Read + 'a>>,
+        want: Option<(u32, u32)>,
+    ) -> Result<Samples> {
+        let f = &self.frame;
+        let quant = self.quantisers()?;
+        let n = idct_size(f.width, f.height, want);
+        let scale = n as f32 / 8.0;
+        let out_w = ((f.width as usize * n - 1) / 8 + 1) as u32;
+        let out_h = ((f.height as usize * n - 1) / 8 + 1) as u32;
+        let channels = f.components.len();
+        let total = (out_w as usize)
+            .checked_mul(out_h as usize)
+            .and_then(|pixels| pixels.checked_mul(channels))
+            .ok_or_else(|| crate::host::images::limit("a JPEG raster size overflows"))?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(total)
+            .map_err(|_| crate::host::images::limit(format!("Unable to allocate {total} JPEG bytes")))?;
+        bytes.resize(total, 0);
+
+        let matrix = idct_matrix(n);
+        let mut natural = [0usize; 64];
+        for (k, &place) in ZIGZAG.iter().enumerate() {
+            natural[place] = k;
+        }
+        let mut rows = Rows::open_with(open, self)?;
+        let mut planes = f.planes();
+        let widths: Vec<usize> = f.components.iter().map(|c| f.stride(*c) as usize * n).collect();
+        let lines: Vec<usize> = f.components.iter().map(|c| c.v as usize * n).collect();
+        // Three MCU rows of each component's samples, the row being decoded
+        // and the two a widened line of the row before it reaches into: a
+        // chroma line is blended with the one above or below it, across an MCU
+        // row's edge. Row `k` is in slot `k % 3`.
+        let mut slots: Vec<[Vec<u8>; 3]> = (0..channels)
+            .map(|c| {
+                let size = widths[c] * lines[c];
+                [vec![0u8; size], vec![0u8; size], vec![0u8; size]]
+            })
+            .collect();
+        let sizes: Vec<(usize, usize)> = f
+            .components
+            .iter()
+            .map(|c| {
+                (
+                    (out_w as usize * c.h as usize).div_ceil(f.hmax as usize),
+                    (out_h as usize * c.v as usize).div_ceil(f.vmax as usize),
+                )
+            })
+            .collect();
+        let widen = f
+            .components
+            .iter()
+            .map(|c| Widen::of(c.h as usize, c.v as usize, f.hmax as usize, f.vmax as usize, out_w, out_h))
+            .collect::<Result<Vec<_>>>()?;
+        // The quantisers in the natural order of a block, whole numbers: the
+        // reduced inverse DCTs take them so.
+        let integer_quant: Vec<[u16; 64]> = quant
+            .iter()
+            .map(|table| {
+                let mut natural_table = [0u16; 64];
+                for (k, &place) in ZIGZAG.iter().enumerate() {
+                    natural_table[place] = table[k] as u16;
+                }
+                natural_table
+            })
+            .collect();
+        let adobe_rgb = channels == 3 && self.transform() == Some(0);
+        let mut line = vec![vec![0u8; sizes.iter().map(|s| s.0).max().unwrap_or(0) * f.hmax as usize]; channels];
+        let mut tmp = vec![0f32; n * n];
+        let mut coef = vec![0f32; n * n];
+        let mut emit = |k: usize, slots: &[[Vec<u8>; 3]]| {
+            let first = k * f.vmax as usize * n;
+            let last = (first + f.vmax as usize * n).min(out_h as usize);
+            for y in first..last {
+                for c in 0..channels {
+                    let plane = |l: usize| &slots[c][l / lines[c] % 3][l % lines[c] * widths[c]..][..widths[c]];
+                    widen[c].line(&plane, sizes[c], y, &mut line[c]);
+                }
+                let out = &mut bytes[y * out_w as usize * channels..][..out_w as usize * channels];
+                for x in 0..out_w as usize {
+                    if channels == 1 {
+                        out[x] = line[0][x];
+                    } else if adobe_rgb {
+                        out[x * 3..x * 3 + 3].copy_from_slice(&[line[0][x], line[1][x], line[2][x]]);
+                    } else {
+                        let (r, g, b) = ycbcr_to_rgb(line[0][x], line[1][x], line[2][x]);
+                        out[x * 3..x * 3 + 3].copy_from_slice(&[r, g, b]);
+                    }
+                }
+            }
+        };
+        for row in 0..f.mcus_y {
+            crate::cancel::poll()?;
+            rows.next_row(row, &mut planes)?;
+            for (c, comp) in f.components.iter().enumerate() {
+                let stride = f.stride(*comp) as usize;
+                let width = widths[c];
+                let q = &quant[comp.tq];
+                for vv in 0..comp.v as usize {
+                    for bx in 0..stride {
+                        let block = &planes[c][(vv * stride + bx) * 64..][..64];
+                        if n < 8 {
+                            let mut natural_block = [0i16; 64];
+                            for (k, &place) in ZIGZAG.iter().enumerate() {
+                                natural_block[place] = block[k];
+                            }
+                            let out = &mut slots[c][row as usize % 3][vv * n * width + bx * n..];
+                            match n {
+                                4 => idct_4x4(&natural_block, &integer_quant[comp.tq], width, out),
+                                2 => idct_2x2(&natural_block, &integer_quant[comp.tq], width, out),
+                                _ => idct_1x1(&natural_block, &integer_quant[comp.tq], out),
+                            }
+                            continue;
+                        }
+                        for v in 0..n {
+                            for u in 0..n {
+                                let k = natural[v * 8 + u];
+                                coef[v * n + u] = f32::from(block[k]) * q[k] * scale;
+                            }
+                        }
+                        // Columns, then rows: the separable inverse DCT.
+                        for v in 0..n {
+                            for x in 0..n {
+                                tmp[v * n + x] = (0..n).map(|u| coef[v * n + u] * matrix[x * n + u]).sum();
+                            }
+                        }
+                        for y in 0..n {
+                            let line = &mut slots[c][row as usize % 3][(vv * n + y) * width + bx * n..][..n];
+                            for (x, sample) in line.iter_mut().enumerate() {
+                                let value: f32 = (0..n).map(|v| tmp[v * n + x] * matrix[y * n + v]).sum();
+                                *sample = (value + 128.0).round().clamp(0.0, 255.0) as u8;
+                            }
+                        }
+                    }
+                }
+            }
+            // The row before this one has its neighbour below now.
+            if row >= 1 {
+                emit(row as usize - 1, &slots);
+            }
+        }
+        emit(f.mcus_y as usize - 1, &slots);
+        Ok(Samples { bytes, width: out_w, height: out_h, channels })
+    }
+}
+
+/// How a component's plane is widened to the pixels of the image, chosen by
+/// its sampling against the largest one as `jpeg-decoder` chooses.
+#[derive(Clone, Copy)]
+enum Widen {
+    /// The plane has a sample for every pixel.
+    Same,
+    /// Half the samples across: each pixel is blended from the two nearest
+    /// samples, three parts to one.
+    H2,
+    /// Half the lines: each line is blended from the two nearest, three parts
+    /// to one.
+    V2,
+    /// Half the samples across and down, both blends.
+    H2V2,
+    /// Any other whole ratio: each sample is repeated.
+    Repeat { h: usize, v: usize },
+}
+
+impl Widen {
+    fn of(h: usize, v: usize, hmax: usize, vmax: usize, out_w: u32, out_h: u32) -> Result<Self> {
+        let h1 = h == hmax || out_w == 1;
+        let v1 = v == vmax || out_h == 1;
+        let (h2, v2) = (h * 2 == hmax, v * 2 == vmax);
+        Ok(if h1 && v1 {
+            Self::Same
+        } else if h2 && v1 {
+            Self::H2
+        } else if h1 && v2 {
+            Self::V2
+        } else if h2 && v2 {
+            Self::H2V2
+        } else if hmax % h != 0 || vmax % v != 0 {
+            return Err(Error::Image("a JPEG whose chroma is not a whole ratio of its luma".to_string()));
+        } else {
+            Self::Repeat { h: hmax / h, v: vmax / v }
+        })
+    }
+
+    /// Output line `y` of the plane, whose line `l` is `plane(l)`, `size` its
+    /// (samples across, lines down).
+    fn line<'s>(self, plane: &dyn Fn(usize) -> &'s [u8], size: (usize, usize), y: usize, out: &mut [u8]) {
+        let (w, h) = size;
+        match self {
+            Self::Same => out[..w].copy_from_slice(&plane(y)[..w]),
+            Self::H2 => {
+                let input = plane(y);
+                if w == 1 {
+                    out[0] = input[0];
+                    out[1] = input[0];
+                    return;
+                }
+                out[0] = input[0];
+                out[1] = ((u32::from(input[0]) * 3 + u32::from(input[1]) + 2) >> 2) as u8;
+                for i in 1..w - 1 {
+                    let sample = 3 * u32::from(input[i]) + 2;
+                    out[i * 2] = ((sample + u32::from(input[i - 1])) >> 2) as u8;
+                    out[i * 2 + 1] = ((sample + u32::from(input[i + 1])) >> 2) as u8;
+                }
+                out[(w - 1) * 2] = ((u32::from(input[w - 1]) * 3 + u32::from(input[w - 2]) + 2) >> 2) as u8;
+                out[(w - 1) * 2 + 1] = input[w - 1];
+            },
+            Self::V2 | Self::H2V2 => {
+                let near = y as f32 / 2.0;
+                // A whole `near` takes the line above, a half one the line below.
+                let far = (near + near.fract() * 3.0 - 0.25).min((h - 1) as f32);
+                let (near, far) = (plane(near as usize), plane(far as usize));
+                if matches!(self, Self::V2) {
+                    for i in 0..w {
+                        out[i] = ((3 * u32::from(near[i]) + u32::from(far[i]) + 2) >> 2) as u8;
+                    }
+                    return;
+                }
+                if w == 1 {
+                    let value = ((3 * u32::from(near[0]) + u32::from(far[0]) + 2) >> 2) as u8;
+                    out[0] = value;
+                    out[1] = value;
+                    return;
+                }
+                let mut t1 = 3 * u32::from(near[0]) + u32::from(far[0]);
+                out[0] = ((t1 + 2) >> 2) as u8;
+                for i in 1..w {
+                    let t0 = t1;
+                    t1 = 3 * u32::from(near[i]) + u32::from(far[i]);
+                    out[i * 2 - 1] = ((3 * t0 + t1 + 8) >> 4) as u8;
+                    out[i * 2] = ((3 * t1 + t0 + 8) >> 4) as u8;
+                }
+                out[w * 2 - 1] = ((t1 + 2) >> 2) as u8;
+            },
+            Self::Repeat { h, v } => {
+                let input = plane(y / v);
+                for (i, value) in input[..w].iter().enumerate() {
+                    out[i * h..(i + 1) * h].fill(*value);
+                }
+            },
+        }
+    }
+}
+
+const FIXED_POINT_OFFSET: i32 = 20;
+const HALF: i32 = (1 << FIXED_POINT_OFFSET) / 2;
+
+/// `jpeg-decoder`'s conversion of one YCbCr pixel to RGB, in fixed point.
+fn ycbcr_to_rgb(y: u8, cb: u8, cr: u8) -> (u8, u8, u8) {
+    let f2f = |x: f32| (x * ((1 << FIXED_POINT_OFFSET) as f32) + 0.5) as i32;
+    let clamp = |v: i32| (v >> FIXED_POINT_OFFSET).clamp(0, 255) as u8;
+    let y = i32::from(y) * (1 << FIXED_POINT_OFFSET) + HALF;
+    let (cb, cr) = (i32::from(cb) - 128, i32::from(cr) - 128);
+    (clamp(y + f2f(1.402) * cr), clamp(y - f2f(0.344_14) * cb - f2f(0.714_14) * cr), clamp(y + f2f(1.772) * cb))
+}
+
+// The inverse DCTs at 4, 2 and 1 samples a block side, after `jpeg-decoder`
+// 0.3.2 (`idct.rs`, MIT OR Apache-2.0), which reduce a JPEG by the same
+// rounding, so a reduced decode is the one that decoder gives. The 4 and 2 are
+// Rakesh Dugad and Narendra Ahuja, "A Fast Scheme for Image Size Change in the
+// Compressed Domain" (2001). Coefficients and table are in the natural order of
+// a block; the output rows are `linestride` apart.
+
+fn clamp_sample(x: Wrapping<i32>) -> u8 {
+    x.0.clamp(0, 255) as u8
+}
+
+fn fixed(x: f32) -> Wrapping<i32> {
+    Wrapping((x * 4096.0 + 0.5) as i32)
+}
+
+fn idct_4x4(coefficients: &[i16; 64], quant: &[u16; 64], linestride: usize, output: &mut [u8]) {
+    const CONST_BITS: usize = 12;
+    const PASS1_BITS: usize = 2;
+    const FINAL_BITS: usize = CONST_BITS + PASS1_BITS + 3;
+    let at = |i: usize| Wrapping(i32::from(coefficients[i]) * i32::from(quant[i]));
+    let mut temp = [Wrapping(0i32); 16];
+    for i in 0..4 {
+        let (s0, s1, s2, s3) = (at(i), at(i + 8), at(i + 16), at(i + 24));
+        let x0 = (s0 + s2) << PASS1_BITS;
+        let x2 = (s0 - s2) << PASS1_BITS;
+        let p1 = (s1 + s3) * fixed(0.541_196_1);
+        let t0 = (p1 + s3 * fixed(-1.847_759_065) + Wrapping(512)) >> (CONST_BITS - PASS1_BITS);
+        let t2 = (p1 + s1 * fixed(0.765_366_865) + Wrapping(512)) >> (CONST_BITS - PASS1_BITS);
+        temp[i] = x0 + t2;
+        temp[i + 12] = x0 - t2;
+        temp[i + 4] = x2 + t0;
+        temp[i + 8] = x2 - t0;
+    }
+    for i in 0..4 {
+        let (s0, s1, s2, s3) = (temp[i * 4], temp[i * 4 + 1], temp[i * 4 + 2], temp[i * 4 + 3]);
+        let x0 = (s0 + s2) << CONST_BITS;
+        let x2 = (s0 - s2) << CONST_BITS;
+        let p1 = (s1 + s3) * fixed(0.541_196_1);
+        let t0 = p1 + s3 * fixed(-1.847_759_065);
+        let t2 = p1 + s1 * fixed(0.765_366_865);
+        // The constants scale by 1 << 12, the first pass by 1 << 2, and the two
+        // passes by sqrt(8) each: 1 << 17 comes off, rounded, and the 128 that
+        // moves -128..127 to 0..255 goes in before the shift.
+        let x0 = x0 + Wrapping(1 << (FINAL_BITS - 1)) + Wrapping(128 << FINAL_BITS);
+        let x2 = x2 + Wrapping(1 << (FINAL_BITS - 1)) + Wrapping(128 << FINAL_BITS);
+        let row = &mut output[i * linestride..][..4];
+        row[0] = clamp_sample((x0 + t2) >> FINAL_BITS);
+        row[3] = clamp_sample((x0 - t2) >> FINAL_BITS);
+        row[1] = clamp_sample((x2 + t0) >> FINAL_BITS);
+        row[2] = clamp_sample((x2 - t0) >> FINAL_BITS);
+    }
+}
+
+fn idct_2x2(coefficients: &[i16; 64], quant: &[u16; 64], linestride: usize, output: &mut [u8]) {
+    const SCALE_BITS: usize = 3;
+    let at = |i: usize| Wrapping(i32::from(coefficients[i]) * i32::from(quant[i]));
+    let (s00, s10, s01, s11) = (at(0), at(8), at(1), at(9));
+    let (x0, x2) = (s00 + s10, s00 - s10);
+    let (x1, x3) = (s01 + s11, s01 - s11);
+    let x0 = x0 + Wrapping(1 << (SCALE_BITS - 1)) + Wrapping(128 << SCALE_BITS);
+    let x2 = x2 + Wrapping(1 << (SCALE_BITS - 1)) + Wrapping(128 << SCALE_BITS);
+    output[0] = clamp_sample((x0 + x1) >> SCALE_BITS);
+    output[1] = clamp_sample((x0 - x1) >> SCALE_BITS);
+    output[linestride] = clamp_sample((x2 + x3) >> SCALE_BITS);
+    output[linestride + 1] = clamp_sample((x2 - x3) >> SCALE_BITS);
+}
+
+fn idct_1x1(coefficients: &[i16; 64], quant: &[u16; 64], output: &mut [u8]) {
+    let dc = (Wrapping(i32::from(coefficients[0]) * i32::from(quant[0])) + Wrapping(128 * 8)) / Wrapping(8);
+    output[0] = clamp_sample(dc);
 }

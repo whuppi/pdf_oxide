@@ -2848,23 +2848,37 @@ fn decode_dct_stream(
         let header = std::io::BufReader::with_capacity(64 * 1024, crate::decoders::stream::decoded_reader(xobject)?);
         matches!(scan_app14_color_transform_stream(header), None | Some(0) | Some(2))
     };
-    let (w, h) = match painted {
-        Some((want_w, want_h)) if format != PixelFormat::CMYK => decoder
-            .scale(clamp(want_w), clamp(want_h))
-            .map_err(|e| Error::Decode(format!("Failed to scale JPEG: {e}")))?,
-        _ => (info.width, info.height),
-    };
-    let mut pixels = decoder.decode().map_err(|e| Error::Decode(format!("Failed to decode JPEG: {e}")))?;
     let channels = match format {
         PixelFormat::Grayscale => 1,
         PixelFormat::RGB => 3,
         PixelFormat::CMYK => 4,
     };
-    let expected = usize::from(w) * usize::from(h) * channels;
-    if pixels.len() < expected {
-        return Err(Error::Decode(format!("JPEG decoded {} bytes, expected {}", pixels.len(), expected)));
-    }
-    pixels.truncate(expected);
+    // A gray or RGB JPEG is read by MCU rows, one raster and no more.
+    // The decoder below keeps every coefficient of a progressive file and a
+    // plane per component beside the raster it returns.
+    let by_rows = if format == PixelFormat::CMYK {
+        None
+    } else {
+        decode_dct_rows(xobject, painted.map(|(want_w, want_h)| (u32::from(clamp(want_w)), u32::from(clamp(want_h)))))?
+    };
+    let (mut pixels, w, h) = match by_rows {
+        Some((pixels, w, h)) => (pixels, w, h),
+        None => {
+            let (w, h) = match painted {
+                Some((want_w, want_h)) if format != PixelFormat::CMYK => decoder
+                    .scale(clamp(want_w), clamp(want_h))
+                    .map_err(|e| Error::Decode(format!("Failed to scale JPEG: {e}")))?,
+                _ => (info.width, info.height),
+            };
+            let mut pixels = decoder.decode().map_err(|e| Error::Decode(format!("Failed to decode JPEG: {e}")))?;
+            let expected = usize::from(w) * usize::from(h) * channels;
+            if pixels.len() < expected {
+                return Err(Error::Decode(format!("JPEG decoded {} bytes, expected {}", pixels.len(), expected)));
+            }
+            pixels.truncate(expected);
+            (pixels, u32::from(w), u32::from(h))
+        },
+    };
     if inverted {
         // jpeg-decoder returns the Adobe `255 - x` of the samples; the ink is the samples.
         for b in &mut pixels {
@@ -2882,7 +2896,38 @@ fn decode_dct_stream(
             *b = ((lo + f32::from(*b) / 255.0 * (hi - lo)) * 255.0).round().clamp(0.0, 255.0) as u8;
         }
     }
-    Ok((pixels, format, u32::from(w), u32::from(h), ranges.is_some()))
+    Ok((pixels, format, w, h, ranges.is_some()))
+}
+
+/// A gray or RGB JPEG's samples read by MCU rows at the inverse DCT size that
+/// reaches `want`, or `None` for a frame the row reader does not take (the
+/// caller decodes it whole). An I/O error, which is a cancel or a failed
+/// source, is the caller's error.
+#[cfg(feature = "rendering")]
+fn decode_dct_rows(
+    xobject: &crate::object::Object,
+    want: Option<(u32, u32)>,
+) -> Result<Option<(Vec<u8>, u32, u32)>> {
+    use crate::host::images::dct::Jpeg;
+    let open = || crate::decoders::stream::decoded_reader(xobject);
+    let jpeg = match Jpeg::read_with(&open) {
+        Ok(jpeg) if jpeg.has_pixels() => jpeg,
+        Err(e @ Error::Io(_)) => return Err(e),
+        _ => return Ok(None),
+    };
+    match jpeg.samples(&open, want) {
+        Ok(samples) => Ok(Some((samples.bytes, samples.width, samples.height))),
+        Err(e @ Error::Io(_)) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+#[cfg(not(feature = "rendering"))]
+fn decode_dct_rows(
+    _xobject: &crate::object::Object,
+    _want: Option<(u32, u32)>,
+) -> Result<Option<(Vec<u8>, u32, u32)>> {
+    Ok(None)
 }
 
 /// [`scan_app14_color_transform`] over a stream: the marker segments up to the
