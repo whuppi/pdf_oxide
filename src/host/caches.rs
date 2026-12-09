@@ -39,6 +39,9 @@ pub struct EngineCaches {
     fonts: RefCell<FifoFontCache>,
     cmaps: RefCell<ByteCache<CMapKey, Arc<CMap>>>,
     font_env: RefCell<Arc<FontEnv>>,
+    /// The fonts the page being rendered named and the face drew each: the
+    /// family of the face, or `None` when no face drew it.
+    font_report: RefCell<std::collections::BTreeMap<String, Option<String>>>,
     owner: ThreadId,
 }
 
@@ -50,6 +53,7 @@ impl EngineCaches {
             fonts: RefCell::new(FifoFontCache::new(GLOBAL_FONT_BYTES)),
             cmaps: RefCell::new(ByteCache::lru(CMAP_CACHE_BYTES)),
             font_env: RefCell::new(Arc::new(FontEnv::bundled())),
+            font_report: RefCell::new(std::collections::BTreeMap::new()),
             owner: std::thread::current().id(),
         }
     }
@@ -106,6 +110,26 @@ impl EngineCaches {
     /// The fonts the executor draws and embeds with.
     pub fn font_env(&self) -> Arc<FontEnv> {
         self.font_env.borrow().clone()
+    }
+
+    /// Notes that text in the font `requested` was drawn with a face of the
+    /// family `drawn_with`, or with none (`None`: boxes stand for its
+    /// glyphs). A face noted once for a name stays; a missing face never
+    /// overwrites a face a later run found.
+    pub fn note_font(&self, requested: &str, drawn_with: Option<&str>) {
+        let mut report = self.font_report.borrow_mut();
+        match report.get_mut(requested) {
+            Some(Some(_)) => {},
+            Some(slot) => *slot = drawn_with.map(str::to_string),
+            None => {
+                report.insert(requested.to_string(), drawn_with.map(str::to_string));
+            },
+        }
+    }
+
+    /// Takes the report of the fonts noted since the last take, in name order.
+    pub fn take_font_report(&self) -> Vec<(String, Option<String>)> {
+        std::mem::take(&mut *self.font_report.borrow_mut()).into_iter().collect()
     }
 
     /// Makes `env` the executor's fonts, replacing the earlier ones.

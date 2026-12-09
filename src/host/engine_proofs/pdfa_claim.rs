@@ -32,14 +32,15 @@ fn document(fonts: &[&str]) -> Vec<u8> {
     document_showing(fonts, "Hello")
 }
 
-/// A conversion that cannot embed a font stages neither the identification
-/// nor the output intent, so the file is not taken for PDF/A. No Dart battery
+/// A conversion that cannot embed a font is refused and stages neither the
+/// identification nor the output intent, so the file is not taken for PDF/A. No Dart battery
 /// can observe this: no Dart read reports the XMP packet or the output intent.
 #[test]
 fn a_conversion_that_cannot_embed_a_font_stages_no_identification() {
     let file = document(&["<< /Type /Font /Subtype /Type1 /BaseFont /Symbol >>"]);
     let mut editor = open_editor_from_bytes(&file, "pdfa_claim_symbol");
-    edit_convert_to_pdf_a(&mut editor, 2, &CancelCheck::none()).unwrap();
+    let refused = edit_convert_to_pdf_a(&mut editor, 2, &CancelCheck::none()).unwrap_err();
+    assert!(matches!(refused, crate::Error::PdfARefused(_)), "the conversion is refused: {refused:?}");
     match editor.get_modified(1) {
         None => {},
         Some(Object::Dictionary(catalog)) => {
@@ -155,7 +156,8 @@ fn a_font_drawn_with_a_code_it_does_not_name_is_refused() {
         "\\001",
     );
     let mut editor = open_editor_from_bytes(&file, "pdfa_claim_unnamed");
-    edit_convert_to_pdf_a(&mut editor, 2, &CancelCheck::none()).unwrap();
+    let refused = edit_convert_to_pdf_a(&mut editor, 2, &CancelCheck::none()).unwrap_err();
+    assert!(matches!(refused, crate::Error::PdfARefused(_)), "the conversion is refused: {refused:?}");
     assert!(editor.get_modified(5).is_none(), "the font object is not staged");
     match editor.get_modified(1) {
         None => {},

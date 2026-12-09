@@ -232,6 +232,11 @@ pub struct ConversionError {
     pub error_code: ErrorCode,
     /// Description of why it couldn't be fixed.
     pub reason: String,
+    // ── pdf_manipulator patch: the font a refusal names, so the host can say which family to add ──
+    /// The font the instance's fonts have no face for, when that is the
+    /// reason.
+    pub font_name: Option<String>,
+    // ── end pdf_manipulator patch ──
 }
 
 impl ConversionError {
@@ -240,7 +245,14 @@ impl ConversionError {
         Self {
             error_code,
             reason: reason.into(),
+            font_name: None,
         }
+    }
+
+    /// Names the font no face of the instance's fonts supplies.
+    fn with_font(mut self, name: &str) -> Self {
+        self.font_name = Some(name.to_string());
+        self
     }
 }
 
@@ -813,7 +825,7 @@ impl PdfAConverter {
                         "Font '{}' has no face in the instance's fonts; add its family to PdfConfig.fonts to embed it",
                         font_name
                     ),
-                ));
+                ).with_font(&font_name));
                 return Ok(());
             },
         };
@@ -911,7 +923,7 @@ impl PdfAConverter {
     ) -> Result<()> {
         use crate::fonts::FontInfo;
         use crate::host::font_embed::{
-            codes_from, drawn_codes, retrofit, standard_text_face, Codes, Retrofit,
+            codes_from, drawn_codes, retrofit, Codes, Retrofit,
         };
         use std::collections::HashMap;
 
@@ -934,14 +946,20 @@ impl PdfAConverter {
         let subtype_of = |dict: &HashMap<String, Object>| -> String {
             dict.get("Subtype").and_then(|o| o.as_name()).unwrap_or("").to_string()
         };
-        let Some(face) = standard_text_face(&name) else {
+        // The face is the instance's: a family of its own, or a standard face
+        // of its `PdfConfig.fonts`. An instance with none for the name
+        // refuses, and the host names the font.
+        let Some(face) = load_env_font_bytes(&name) else {
             if objects.iter().all(|(_, dict)| subtype_of(dict) == "TrueType") {
                 return self.embed_font(editor, error, result);
             }
-            result.add_error(ConversionError::new(
-                ErrorCode::FontNotEmbedded,
-                format!("Font '{name}' has no embeddable substitute"),
-            ));
+            result.add_error(
+                ConversionError::new(
+                    ErrorCode::FontNotEmbedded,
+                    format!("Font '{name}' has no face in the instance's fonts; add its family to PdfConfig.fonts to embed it"),
+                )
+                .with_font(&name),
+            );
             return Ok(());
         };
         if drawn.is_none() {

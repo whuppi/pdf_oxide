@@ -953,9 +953,12 @@ impl TextRasterizer {
     fn load_font_data(&self, pdf_font_name: &str) -> Option<(fontdb::ID, Arc<Vec<u8>>, u32)> {
         let Some(id) = self.fontdb.resolve(pdf_font_name) else {
             log::debug!("No face of the font env draws '{}'", pdf_font_name);
+            crate::host::caches::with(|e| e.note_font(pdf_font_name, None));
             return None;
         };
         let (data, index) = cached_font_bytes(id, &self.fontdb)?;
+        let family = self.fontdb.face(id).and_then(|f| f.families.first().map(|(n, _)| n.as_str()));
+        crate::host::caches::with(|e| e.note_font(pdf_font_name, family));
         Some((id, data, index))
     }
     // ── end pdf_manipulator patch ──
@@ -1340,6 +1343,12 @@ impl TextRasterizer {
                 if let Some((cjk_id, cjk_arc, cjk_index)) =
                     fallback_with_glyph(&self.fontdb, char_at_pos)
                 {
+                    let family = self
+                        .fontdb
+                        .face(cjk_id)
+                        .and_then(|f| f.families.first().map(|(n, _)| n.as_str()));
+                    let named = font_info.map(|i| i.base_font.as_str()).unwrap_or(pdf_font_name);
+                    crate::host::caches::with(|e| e.note_font(named, family));
                     if let Some(cjk_cached) =
                         cached_face(self.fontdb.serial, cjk_id, cjk_arc, cjk_index)
                     {

@@ -1638,7 +1638,28 @@ pub fn edit_convert_to_pdf_a(
     let converter = crate::compliance::PdfAConverter::new(pdf_level).with_cancel(cancel.clone());
     // The edits are staged and the save writes them. All or nothing: a cancel
     // or an error at any point of the conversion puts the editor back as it was.
-    editor.undoable(|editor| converter.convert_with_editor(editor).map(|_| ()))
+    // A problem the conversion cannot fix refuses it, and the editor stays as
+    // it was: a font without a face names that font, so the caller can add
+    // its family; any other problem is listed.
+    editor.undoable(|editor| {
+        let result = converter.convert_with_editor(editor)?;
+        if let Some(font) = result.errors.iter().find_map(|e| e.font_name.as_deref()) {
+            let lower = font.to_lowercase();
+            return Err(Error::FontMissing {
+                op: "convertToPdfA".to_string(),
+                font_name: font.to_string(),
+                bold: lower.contains("bold"),
+                italic: lower.contains("italic") || lower.contains("oblique"),
+                sample_text: String::new(),
+            });
+        }
+        if !result.errors.is_empty() {
+            return Err(Error::PdfARefused(
+                result.errors.iter().map(|e| e.reason.clone()).collect(),
+            ));
+        }
+        Ok(())
+    })
     }
 }
 
