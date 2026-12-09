@@ -752,3 +752,98 @@ fn a_page_of_fonts_extracts_within_the_declared_bytes_a_font() {
         assert!(at_2n as f64 <= 2.1 * at_n as f64, "{at_2n} is over 2.1 times {at_n}");
     });
 }
+
+/// Every field of a span with where it sits in the record, how many bytes it
+/// takes there, and how many of `spans` hold a value other than the default's.
+/// The pattern names every field, so a field added to the record is a compile
+/// error here until the profile lists it.
+macro_rules! profile {
+    ($spans:expr, $($field:ident),+ $(,)?) => {{
+        let default = TextSpan::default();
+        let _every_field = |s: &TextSpan| {
+            let TextSpan { $($field: _),+ } = s;
+        };
+        vec![$((
+            stringify!($field),
+            std::mem::offset_of!(TextSpan, $field),
+            std::mem::size_of_val(&default.$field),
+            $spans.iter().filter(|s| format!("{:?}", s.$field) != format!("{:?}", default.$field)).count(),
+        )),+]
+    }};
+}
+
+/// What a span of a page of 20,000 runs costs, field by field, and how the
+/// peak of `extract_spans` divides between its two passes. The numbers are
+/// printed for whoever decides the shape of the record; what is asserted is
+/// that the fields and their padding are the record, that the buffers the
+/// spans own are the ones `span_bytes` counts, and that the finished spans
+/// hold at most 256 bytes a run. No Dart battery can observe this: it reads
+/// the allocator counter of the engine.
+#[test]
+fn a_span_costs_what_its_fields_and_its_buffers_hold() {
+    alone(module_path!(), "a_span_costs_what_its_fields_and_its_buffers_hold", || {
+        let bytes = tagged_page(RUNS);
+        let doc = PdfDocument::from_bytes(bytes).unwrap();
+        let cancel = CancelCheck::none();
+        let start = heap::live();
+        let (raw, read_peak) = heap::growth(|| {
+            doc.extract_spans_impl(
+                0,
+                crate::extractors::TextExtractionConfig::default(),
+                std::collections::HashSet::new(),
+                std::collections::HashSet::new(),
+                &cancel,
+            )
+            .unwrap()
+        });
+        let raw_held = heap::live().saturating_sub(start);
+        let raw_bytes = span_bytes(&raw);
+        let (spans, post_peak) = heap::growth(|| doc.postprocess_spans(0, raw, &cancel).unwrap());
+        let held = span_bytes(&spans);
+        let per = |n: usize| n as f64 / RUNS as f64;
+
+        let mut fields = profile!(
+            spans, text, bbox, font_name, font_size, font_weight, is_italic, is_monospace, color, mcid,
+            mcid_scope, sequence, split_boundary_before, offset_semantic, char_spacing, word_spacing,
+            horizontal_scaling, primary_detected, artifact_type, char_widths, char_x_offsets,
+            heading_level, rotation_degrees, wmode, text_rise, rtl_draw_logical, mirrored,
+            page_rotation_applied, provenance,
+        );
+        fields.sort_by_key(|f| f.1);
+        let record = std::mem::size_of::<TextSpan>();
+        let mut padding = 0;
+        let mut end = 0;
+        println!("span record: {record} bytes");
+        for (name, offset, size, differing) in &fields {
+            padding += offset - end;
+            end = offset + size;
+            println!("  {offset:>3} {size:>3} {name:<22} differs from the default in {differing} of {RUNS} spans");
+        }
+        padding += record - end;
+        println!("  padding {padding}");
+        let sizes: usize = fields.iter().map(|f| f.2).sum();
+        assert_eq!(sizes + padding, record, "the fields and the padding are the record");
+
+        let text: usize = spans.iter().map(|s| s.text.capacity()).sum();
+        let widths: usize = spans.iter().map(|s| 4 * s.char_widths.capacity()).sum();
+        let offsets: usize = spans.iter().map(|s| 4 * s.char_x_offsets.capacity()).sum();
+        println!(
+            "buffers a run: text {:.1}, char_widths {:.1}, char_x_offsets {:.1}; record {record}",
+            per(text),
+            per(widths),
+            per(offsets)
+        );
+        assert_eq!(held, RUNS * record + text + widths + offsets);
+        println!(
+            "a run: the read pass peaks at {:.1} and leaves {:.1} held, {:.1} of it the spans; \
+             postprocess peaks at {:.1} more, {:.1} over the start in all, and the finished spans hold {:.1}",
+            per(read_peak),
+            per(raw_held),
+            per(raw_bytes),
+            per(post_peak),
+            per(raw_held + post_peak),
+            per(held)
+        );
+        assert!(held <= RUNS * 256, "the finished spans hold {} bytes a run", per(held));
+    });
+}

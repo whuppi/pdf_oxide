@@ -13972,7 +13972,9 @@ impl PdfDocument {
         }
     }
 
-    fn postprocess_spans(
+    // ── pdf_manipulator patch: the span profile measures this pass on its own ──
+    pub(crate) fn postprocess_spans(
+    // ── end pdf_manipulator patch ──
         &self,
         page_index: usize,
         raw_spans: Vec<crate::layout::TextSpan>,
@@ -18266,7 +18268,9 @@ impl PdfDocument {
         )
     }
 
-    fn extract_spans_impl(
+    // ── pdf_manipulator patch: the span profile measures this pass on its own ──
+    pub(crate) fn extract_spans_impl(
+    // ── end pdf_manipulator patch ──
         &self,
         page_index: usize,
         config: crate::extractors::TextExtractionConfig,
