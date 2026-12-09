@@ -227,7 +227,9 @@ impl ReadingOrderStrategy for StructureTreeStrategy {
         }
 
         // Sort spans by their structure tree order
-        with_mcid.sort_by_key(|(_, order)| *order);
+        // ── pdf_manipulator patch: the stable sort is of places, not a second copy of the list ──
+        crate::host::sort_in_place::sort_by_key(&mut with_mcid, |(_, order)| *order);
+        // ── end pdf_manipulator patch ──
 
         // Build result: tagged spans first (in structure order), then untagged
         let mut result = Vec::new();

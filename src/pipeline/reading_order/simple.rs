@@ -23,7 +23,9 @@ impl ReadingOrderStrategy for SimpleStrategy {
         let mut spans_with_index: Vec<_> = spans.into_iter().enumerate().collect();
 
         // Sort by Y descending (top first), then X ascending (left first)
-        spans_with_index.sort_by(|(_, a), (_, b)| {
+        // ── pdf_manipulator patch: the stable sort is of places, not a second copy of the list ──
+        crate::host::sort_in_place::sort_by(&mut spans_with_index, |(_, a), (_, b)| {
+        // ── end pdf_manipulator patch ──
             let y_cmp = crate::utils::safe_float_cmp(b.bbox.y, a.bbox.y);
             if y_cmp != std::cmp::Ordering::Equal {
                 return y_cmp;

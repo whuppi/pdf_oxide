@@ -62,7 +62,9 @@ pub(crate) fn group_spans_into_lines(spans: Vec<TextSpan>) -> Vec<Line> {
 
     let mut sorted = spans;
     // Sort by descending y (top-of-page first), then by x within a line.
-    sorted.sort_by(|a, b| {
+    // ── pdf_manipulator patch: the stable sort is of places, not a second copy of the list ──
+    crate::host::sort_in_place::sort_by(&mut sorted, |a, b| {
+    // ── end pdf_manipulator patch ──
         crate::utils::safe_float_cmp(b.bbox.y, a.bbox.y)
             .then_with(|| crate::utils::safe_float_cmp(a.bbox.x, b.bbox.x))
     });

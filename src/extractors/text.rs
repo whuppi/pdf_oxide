@@ -4434,7 +4434,9 @@ impl<'doc> TextExtractor<'doc> {
 
         // Sort within each column (top-to-bottom, then left-to-right)
         for col_spans in &mut column_spans {
-            col_spans.sort_by(|a, b| {
+            // ── pdf_manipulator patch: the stable sort is of places, not a second copy of the list ──
+            crate::host::sort_in_place::sort_by(&mut *col_spans, |a, b| {
+            // ── end pdf_manipulator patch ──
                 let a_y_rounded = a.bbox.y.round() as i32;
                 let b_y_rounded = b.bbox.y.round() as i32;
 

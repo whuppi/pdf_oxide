@@ -297,7 +297,9 @@ impl MarkdownConverter {
             .collect();
 
         // Sort blocks by Y position (top to bottom), then X position (left to right)
-        blocks.sort_by(|a, b| {
+        // ── pdf_manipulator patch: the stable sort is of places, not a second copy of the list ──
+        crate::host::sort_in_place::sort_by(&mut blocks, |a, b| {
+        // ── end pdf_manipulator patch ──
             let y_cmp = crate::utils::safe_float_cmp(a.bbox.y, b.bbox.y);
             if y_cmp != std::cmp::Ordering::Equal {
                 return y_cmp;
@@ -644,7 +646,9 @@ impl MarkdownConverter {
         // PDF content streams often have characters in arbitrary order (especially in multi-column layouts)
         // We MUST sort by (Y, X) to get proper left-to-right, top-to-bottom reading order
         let mut sorted_chars = chars.to_vec();
-        sorted_chars.sort_by(|a, b| {
+        // ── pdf_manipulator patch: the stable sort is of places, not a second copy of the list ──
+        crate::host::sort_in_place::sort_by(&mut sorted_chars, |a, b| {
+        // ── end pdf_manipulator patch ──
             // Primary sort: Y coordinate (PDF coords: larger Y = higher on page)
             // For top-to-bottom reading, we want LARGER Y first
             let y_cmp = crate::utils::safe_float_cmp(b.bbox.y, a.bbox.y);

@@ -1,5 +1,6 @@
-//! The sort of a page's spans by reading order puts them in the order
-//! `slice::sort_by` puts them in, and takes no room for a second copy of them.
+//! The sorts and the reorders of a page's spans put them in the order
+//! `slice::sort_by`, and a gather by order, put them in, and take no room for a
+//! second copy of them.
 
 use super::own_process::alone;
 use crate::extractors::TextExtractor;
@@ -7,6 +8,7 @@ use crate::geometry::Rect;
 use crate::host::heap;
 use crate::host::sort_in_place;
 use crate::layout::TextSpan;
+use std::cmp::Ordering;
 
 fn xorshift(state: &mut u64) -> u64 {
     *state ^= *state << 13;
@@ -28,32 +30,60 @@ fn spans(seed: u64, len: usize, rows: u64, places: u64) -> Vec<TextSpan> {
         .collect()
 }
 
+/// What tells two spans apart, to the bit.
+fn key(s: &TextSpan) -> (String, usize, u32, u32, u32) {
+    (s.text.clone(), s.sequence, s.bbox.x.to_bits(), s.bbox.y.to_bits(), s.bbox.width.to_bits())
+}
+
+/// The comparisons the sorts of the engine use on spans: the single-column
+/// order, the row-aware order of the reading-order paths, and the keyed order of
+/// the ordered spans.
+fn comparisons() -> Vec<(&'static str, fn(&TextSpan, &TextSpan) -> Ordering)> {
+    vec![
+        ("reading order", TextExtractor::reading_order),
+        ("row aware", |a, b| crate::utils::row_aware_span_cmp(a.bbox.y, a.bbox.x, b.bbox.y, b.bbox.x)),
+        ("y then x, then sequence", |a, b| {
+            crate::utils::safe_float_cmp(b.bbox.y, a.bbox.y)
+                .then(crate::utils::safe_float_cmp(a.bbox.x, b.bbox.x))
+                .then(a.sequence.cmp(&b.sequence))
+        }),
+        ("x only", |a, b| crate::utils::safe_float_cmp(a.bbox.x, b.bbox.x)),
+    ]
+}
+
 /// Spans of every size and every degree of tie come out in the order
 /// `slice::sort_by` gives them with the same comparison, the ties in the order
-/// they came in. No Dart battery can observe this: it sees the text of a page
-/// in the order the spans are joined, not which sort put them there.
+/// they came in, whether the slice is small enough for the standard sort or is
+/// sorted by its places (which this forces at every size). No Dart battery can
+/// observe this: it sees the text of a page in the order the spans are joined,
+/// not which sort put them there.
 #[test]
-fn the_sort_gives_the_order_of_the_stable_sort() {
-    for (seed, len, rows, places) in [
-        (1, 0, 5, 5),
-        (2, 1, 5, 5),
-        (3, 2, 1, 1),
-        (4, 3, 2, 2),
-        (5, 100, 4, 4),
-        (6, 1_000, 3, 500),
-        (7, 1_000, 300, 2),
-        (8, 5_000, 40, 40),
-        (9, 5_000, 1, 1),
-        (10, 20_000, 700, 60),
-    ] {
-        let original = spans(seed, len, rows, places);
-        let mut want = original.clone();
-        want.sort_by(TextExtractor::reading_order);
-        let mut got = original.clone();
-        sort_in_place::sort_by(&mut got, TextExtractor::reading_order);
-        let want: Vec<(usize, &str)> = want.iter().map(|s| (s.sequence, s.text.as_str())).collect();
-        let got: Vec<(usize, &str)> = got.iter().map(|s| (s.sequence, s.text.as_str())).collect();
-        assert_eq!(got, want, "{len} spans on {rows} rows and {places} places");
+fn the_sorts_give_the_order_of_the_stable_sort() {
+    for (name, compare) in comparisons() {
+        for (seed, len, rows, places) in [
+            (1, 0, 5, 5),
+            (2, 1, 5, 5),
+            (3, 2, 1, 1),
+            (4, 3, 2, 2),
+            (5, 100, 4, 4),
+            (6, 1_000, 3, 500),
+            (7, 1_000, 300, 2),
+            (8, 5_000, 40, 40),
+            (9, 5_000, 1, 1),
+            (10, 20_000, 700, 60),
+        ] {
+            let original = spans(seed, len, rows, places);
+            let mut want = original.clone();
+            want.sort_by(compare);
+            let want: Vec<_> = want.iter().map(key).collect();
+
+            let mut by_size = original.clone();
+            sort_in_place::sort_by(&mut by_size, compare);
+            let mut by_places = original.clone();
+            sort_in_place::sort_by_places(&mut by_places, compare);
+            assert_eq!(by_size.iter().map(key).collect::<Vec<_>>(), want, "{name}: {len} spans, by size");
+            assert_eq!(by_places.iter().map(key).collect::<Vec<_>>(), want, "{name}: {len} spans, by places");
+        }
     }
     // Sorted and reversed lists, whose runs the standard sort treats on their own.
     let mut ascending = spans(11, 3_000, 3_000, 1);
@@ -64,11 +94,22 @@ fn the_sort_gives_the_order_of_the_stable_sort() {
         let mut want = list.clone();
         want.sort_by(TextExtractor::reading_order);
         let mut got = list;
-        sort_in_place::sort_by(&mut got, TextExtractor::reading_order);
-        assert_eq!(
-            got.iter().map(|s| s.sequence).collect::<Vec<_>>(),
-            want.iter().map(|s| s.sequence).collect::<Vec<_>>()
-        );
+        sort_in_place::sort_by_places(&mut got, TextExtractor::reading_order);
+        assert_eq!(got.iter().map(key).collect::<Vec<_>>(), want.iter().map(key).collect::<Vec<_>>());
+    }
+}
+
+/// The keyed sort is `slice::sort_by_key`, ties kept in the order they came in.
+#[test]
+fn the_keyed_sort_is_the_stable_keyed_sort() {
+    for (seed, len, rows, places) in [(21, 0, 3, 3), (22, 50, 2, 2), (23, 3_000, 5, 3), (24, 6_000, 1, 1)] {
+        let original = spans(seed, len, rows, places);
+        let rank = |s: &TextSpan| (s.bbox.x.round() as i32, (s.sequence % 3) as u8);
+        let mut want = original.clone();
+        want.sort_by_key(rank);
+        let mut got = original.clone();
+        sort_in_place::sort_by_key(&mut got, rank);
+        assert_eq!(got.iter().map(key).collect::<Vec<_>>(), want.iter().map(key).collect::<Vec<_>>(), "{len}");
     }
 }
 
@@ -133,7 +174,6 @@ fn spans_that_tie_keep_the_order_they_came_in() {
             })
             .collect()
     };
-    let key = |s: &TextSpan| (s.text.clone(), s.sequence, s.bbox.x.to_bits(), s.bbox.y.to_bits(), s.bbox.width.to_bits());
     for (name, original) in [
         ("the same box, 4,000 texts", identical_boxes(4_000, 21)),
         ("Y that rounds alike", rounded_alike(4_000, 22)),
@@ -143,7 +183,7 @@ fn spans_that_tie_keep_the_order_they_came_in() {
         let mut want = original.clone();
         want.sort_by(TextExtractor::reading_order);
         let mut got = original.clone();
-        sort_in_place::sort_by(&mut got, TextExtractor::reading_order);
+        sort_in_place::sort_by_places(&mut got, TextExtractor::reading_order);
         let (want, got): (Vec<_>, Vec<_>) = (want.iter().map(key).collect(), got.iter().map(key).collect());
         assert_eq!(got, want, "{name}");
         if name == "the same box, 4,000 texts" {
@@ -154,25 +194,68 @@ fn spans_that_tie_keep_the_order_they_came_in() {
     }
 }
 
-/// On a page of 20,000 spans the sort takes at most 16 bytes a span and
-/// 256 KiB at its peak; `slice::sort_by` on the same spans takes more than
-/// that, so the bound is one only the new sort keeps. No Dart battery can
-/// observe this: the order is the same, and only the allocator counter of the
-/// engine sees the buffer the standard sort asks for.
+/// Reordering by an order is the gather it replaces, for every shape of order:
+/// the identity, a reversal, one cycle of every place, a rotation, pairs, and
+/// shuffles.
 #[test]
-fn the_sort_takes_no_room_for_a_second_copy_of_the_spans() {
-    alone(module_path!(), "the_sort_takes_no_room_for_a_second_copy_of_the_spans", || {
+fn applying_an_order_is_the_gather_it_replaces() {
+    let mut orders: Vec<(String, Vec<usize>)> = Vec::new();
+    for len in [0usize, 1, 2, 3, 64, 65, 1_000, 5_000] {
+        orders.push((format!("identity {len}"), (0..len).collect()));
+        orders.push((format!("reversal {len}"), (0..len).rev().collect()));
+        orders.push((format!("one cycle {len}"), (0..len).map(|p| (p + 1) % len.max(1)).collect()));
+        orders.push((format!("pairs {len}"), (0..len).map(|p| if len % 2 == 1 && p == len - 1 { p } else { p ^ 1 }).collect()));
+        for seed in 1..=3u64 {
+            let mut state = seed * 7 + len as u64;
+            let mut shuffle: Vec<usize> = (0..len).collect();
+            for i in (1..len).rev() {
+                shuffle.swap(i, (xorshift(&mut state) % (i as u64 + 1)) as usize);
+            }
+            orders.push((format!("shuffle {len} #{seed}"), shuffle));
+        }
+    }
+    for (name, order) in orders {
+        let items: Vec<TextSpan> = spans(31, order.len(), 7, 7);
+        let want: Vec<_> = order.iter().map(|&i| key(&items[i])).collect();
+        let mut got = items;
+        sort_in_place::apply_order(&mut got, &order);
+        assert_eq!(got.iter().map(key).collect::<Vec<_>>(), want, "{name}");
+    }
+}
+
+/// On a page of 20,000 spans the sort and the reorder take at most 16 bytes a
+/// span and 256 KiB at their peak; `slice::sort_by` and a gather on the same
+/// spans take more than that, so the bound is one only the new ones keep. No
+/// Dart battery can observe this: the order is the same, and only the allocator
+/// counter of the engine sees the buffer the standard sort asks for and the
+/// list a gather builds.
+#[test]
+fn the_sort_and_the_reorder_take_no_room_for_a_second_copy_of_the_spans() {
+    alone(module_path!(), "the_sort_and_the_reorder_take_no_room_for_a_second_copy_of_the_spans", || {
         const RUNS: usize = 20_000;
         const BYTES_A_SPAN: usize = 16;
         const C: usize = 256 * 1024;
         let bound = RUNS * BYTES_A_SPAN + C;
         let original = spans(12, RUNS, 700, 60);
+
         let mut new = original.clone();
         let mut old = original.clone();
         let ((), new_peak) = heap::growth(|| sort_in_place::sort_by(&mut new, TextExtractor::reading_order));
         let ((), old_peak) = heap::growth(|| old.sort_by(TextExtractor::reading_order));
-        println!("{RUNS} spans: {new_peak} bytes (slice::sort_by took {old_peak}), bound {bound}");
-        assert!(new_peak <= bound, "{new_peak} bytes, over {bound}");
+        println!("{RUNS} spans: sort {new_peak} bytes (slice::sort_by took {old_peak}), bound {bound}");
+        assert!(new_peak <= bound, "the sort took {new_peak} bytes, over {bound}");
         assert!(old_peak > bound, "slice::sort_by took {old_peak}, not over {bound}");
+
+        let order: Vec<usize> = (0..RUNS).rev().collect();
+        let mut moved = original.clone();
+        let mut gathered = original.clone();
+        let ((), move_peak) = heap::growth(|| sort_in_place::apply_order(&mut moved, &order));
+        let ((), gather_peak) = heap::growth(|| {
+            let list: Vec<TextSpan> = order.iter().map(|&i| gathered[i].clone()).collect();
+            gathered = list;
+        });
+        println!("{RUNS} spans: reorder {move_peak} bytes (a gather took {gather_peak}), bound {bound}");
+        assert!(move_peak <= bound, "the reorder took {move_peak} bytes, over {bound}");
+        assert!(gather_peak > bound, "a gather took {gather_peak}, not over {bound}");
     });
 }

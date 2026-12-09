@@ -105,7 +105,9 @@ impl ReadingOrderStrategy for ArticleThreadStrategy {
                 captured.push((order, span));
             }
         }
-        captured.sort_by_key(|(order, _)| *order);
+        // ── pdf_manipulator patch: the stable sort is of places, not a second copy of the list ──
+        crate::host::sort_in_place::sort_by_key(&mut captured, |(order, _)| *order);
+        // ── end pdf_manipulator patch ──
 
         let mut result: Vec<OrderedTextSpan> = captured
             .into_iter()

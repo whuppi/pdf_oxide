@@ -25,7 +25,7 @@ fn xorshift(state: &mut u64) -> u64 {
 /// two digits and a digit after a gap, a bold capital before a regular word,
 /// and two pieces too far apart to join. Returns the page and how many pieces
 /// of text it draws.
-fn page(seed: u64, lines: usize) -> (Vec<u8>, usize) {
+pub(super) fn page(seed: u64, lines: usize) -> (Vec<u8>, usize) {
     let mut state = seed;
     let mut content = String::new();
     let mut pieces = 0;
@@ -84,7 +84,7 @@ fn page(seed: u64, lines: usize) -> (Vec<u8>, usize) {
 /// bit patterns, a string or a list by its length and then its items. A field
 /// the pass never touches (an enum a page of this kind does not set) is
 /// encoded as whether it is set.
-fn digest(spans: &[TextSpan]) -> u64 {
+pub(super) fn digest(spans: &[TextSpan]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     let mut feed = |bytes: &[u8]| {
         for b in bytes {
