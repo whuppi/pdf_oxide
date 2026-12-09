@@ -105,6 +105,8 @@ pub fn render_pages_streamed<W: Write>(
             encoded: Rc::new(RefCell::new(Vec::new())),
             png: None,
         };
+        // The report is the page's own: what an earlier page noted is dropped.
+        crate::host::caches::with(|e| e.take_font_report());
         render_page_rows(doc, page, &options, &mut sink, cancel)?;
         sink.finish()
     })?;
@@ -139,7 +141,19 @@ impl<W: Write> PageSink<'_, '_, W> {
             png.finish().map_err(png_error)?;
             self.drain().map_err(Error::Io)?;
         }
-        self.framer.end().map_err(Error::Io)
+        // The end frame names the fonts the page asked for that no embedded
+        // program drew: with the family of the face that drew each, or an
+        // empty string when none did and boxes stand for the glyphs.
+        let report = crate::host::caches::with(|e| e.take_font_report());
+        let names: Vec<&str> = report.iter().map(|(n, _)| n.as_str()).collect();
+        let drawn: Vec<&str> =
+            report.iter().map(|(_, d)| d.as_deref().unwrap_or("")).collect();
+        self.framer
+            .end_with(|frame| {
+                frame.put_string_list("fontNames", &names);
+                frame.put_string_list("fontDrawnWith", &drawn);
+            })
+            .map_err(Error::Io)
     }
 }
 

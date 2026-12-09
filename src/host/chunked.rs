@@ -82,11 +82,18 @@ impl<'a, W: Write> Framer<'a, W> {
 
     /// Writes what is buffered and the end frame.
     pub(crate) fn end(&mut self) -> io::Result<()> {
+        self.end_with(|_| {})
+    }
+
+    /// Writes what is buffered and the end frame, with the fields `describe`
+    /// puts on it: what the item knew only after its last byte.
+    pub(crate) fn end_with(&mut self, describe: impl FnOnce(&mut ResponseWriter)) -> io::Result<()> {
         if !self.buf.is_empty() {
             self.send_data()?;
         }
         let mut frame = ResponseWriter::ok();
         frame.put_str("kind", "end");
+        describe(&mut frame);
         self.send(frame)
     }
 

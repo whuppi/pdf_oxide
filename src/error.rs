@@ -125,6 +125,28 @@ pub enum Error {
     #[error("Invalid operation: {0}")]
     InvalidOperation(String),
 
+    // ── pdf_manipulator patch: an operation that must draw text names the font no face of the instance's fonts supplies ──
+    /// No face of the instance's fonts draws text an operation must draw.
+    #[error("No font draws '{font_name}' for {op}: add a family or a fallback to PdfConfig.fonts")]
+    FontMissing {
+        /// The operation that needed the font.
+        op: String,
+        /// The font the text names.
+        font_name: String,
+        /// Whether the text asks for a bold face.
+        bold: bool,
+        /// Whether the text asks for an italic face.
+        italic: bool,
+        /// Text the face has to draw, as far as it is known: the glyphs the
+        /// instance's fonts lack.
+        sample_text: String,
+    },
+
+    /// A PDF/A conversion left problems it cannot fix, so it wrote nothing.
+    #[error("PDF/A conversion refused: {}", .0.join("; "))]
+    PdfARefused(Vec<String>),
+    // ── end pdf_manipulator patch ──
+
     /// Layout analysis error
     #[error("Layout analysis error: {0}")]
     LayoutAnalysis(String),
