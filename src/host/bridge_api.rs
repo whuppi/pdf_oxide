@@ -346,6 +346,7 @@ mod wasm_entry {
 
         let mut sources = Vec::new();
         let num_sources = source_lengths.len() / 8;
+        let keep = crate::host::read_blocks::blocks_for(num_sources);
         for i in 0..num_sources {
             let offset = i * 8;
             let len = f64::from_le_bytes([
@@ -356,7 +357,7 @@ mod wasm_entry {
             ]);
             // An empty source stays in the list, as on native: dropping it
             // would shift every later source's index.
-            sources.push(BoxedReader(Box::new(JsCallbackReader::new(i as u32, len as u64))));
+            sources.push(BoxedReader(Box::new(JsCallbackReader::new(i as u32, len as u64, keep))));
         }
 
         let mut sinks = Vec::new();

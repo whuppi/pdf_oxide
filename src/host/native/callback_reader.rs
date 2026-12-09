@@ -8,7 +8,9 @@
 //! The lane thread sleeps (zero CPU) while waiting for bytes.
 //!
 //! O(1)-memory guarantee: at most one shared-buffer chunk (64KB) is
-//! in flight at any time. The source file is never buffered in memory.
+//! in flight at any time, and the reader keeps at most a few such blocks of
+//! the source (`read_blocks`), a budget shared by the readers of a job. The
+//! source file is never buffered in memory.
 //!
 //! Lifecycle:
 //!   1. Lane thread locks the mutex
@@ -32,6 +34,7 @@
 //! again.
 
 use crate::host::native::cancel::CancelFlags;
+use crate::host::read_blocks::Blocks;
 use crate::host::native::shared_buffer::{self as sb, read_channel as rc};
 use std::io::{self, Read, Seek, SeekFrom};
 
@@ -42,15 +45,18 @@ pub struct CallbackReader {
     token: CancelFlags,
     position: u64,
     length: u64,
-    /// The source range the shared buffer's data region holds from the last
-    /// response: `(offset, length)`. A read inside it is a copy, not a trip.
-    window: (u64, usize),
+    /// The last blocks the host answered, so a read that returns to one is a
+    /// copy, not a trip.
+    blocks: Blocks,
 }
 
 unsafe impl Send for CallbackReader {}
 unsafe impl Sync for CallbackReader {}
 
 impl CallbackReader {
+    /// `keep` is how many blocks of the source the reader holds
+    /// ([`blocks_for`](crate::host::read_blocks::blocks_for) of the job's sources).
+    ///
     /// # Safety
     ///
     /// - `buf` must point to a read-channel buffer (`rc::TOTAL_SIZE` bytes)
@@ -62,13 +68,71 @@ impl CallbackReader {
         notify_fn: unsafe extern "C" fn(),
         length: u64,
         token: CancelFlags,
+        keep: usize,
     ) -> Self {
-        Self { buf, notify_fn, token, position: 0, length, window: (0, 0) }
+        Self { buf, notify_fn, token, position: 0, length, blocks: Blocks::new(keep) }
+    }
+}
+
+fn is_cancelled(buf: *mut u8, token: &CancelFlags) -> bool {
+    token.is_cancelled() || sb::is_cancelled(buf, rc::OFFSET_CANCEL)
+}
+
+/// One trip to the host: asks for `count` bytes of the source at `offset`,
+/// waits for the answer and copies what came into `into`.
+fn trip(
+    buf: *mut u8,
+    notify_fn: unsafe extern "C" fn(),
+    token: &CancelFlags,
+    offset: u64,
+    count: usize,
+    into: &mut [u8],
+) -> io::Result<usize> {
+    let pair = unsafe { sb::get_sync(buf, rc::OFFSET_SYNC_PTR) };
+    let guard = pair.mutex.lock().unwrap();
+
+    // Dart answers by echoing this number; an answer to any earlier
+    // request on the channel (a cancelled one, answered late) is not ours.
+    let request = sb::next_request(buf, rc::OFFSET_REQUEST_SEQ);
+    unsafe {
+        sb::write_i64(buf, rc::OFFSET_REQUEST_OFFSET, offset as i64);
+        sb::write_i64(buf, rc::OFFSET_REQUEST_COUNT, count as i64);
     }
 
-    fn is_cancelled(&self) -> bool {
-        self.token.is_cancelled() || sb::is_cancelled(self.buf, rc::OFFSET_CANCEL)
+    // Re-check after the request is written: FLAG_CANCELLED is
+    // sticky, so both an executor terminate and a buffer-flag cancel are
+    // caught here — before notify_fn could ring a dead callback.
+    if is_cancelled(buf, token) {
+        return Err(crate::host::native::cancel::cancelled());
     }
+
+    unsafe { (notify_fn)(); }
+
+    let flags = sb::wait_for_response(
+        pair,
+        guard,
+        buf,
+        rc::OFFSET_RESPONSE,
+        rc::OFFSET_CANCEL,
+        request,
+        token,
+    )?;
+
+    if flags & sb::FLAG_READY != 0 {
+        let got = unsafe { sb::read_i64(buf, rc::OFFSET_RESPONSE_LENGTH) as usize };
+        let n = got.min(into.len());
+        unsafe {
+            let src = sb::data_ptr(buf, rc::OFFSET_DATA);
+            std::ptr::copy_nonoverlapping(src, into.as_mut_ptr(), n);
+        }
+        return Ok(n);
+    }
+
+    if flags & sb::FLAG_ERROR != 0 {
+        return Err(crate::host::bridge_api::fail_source("host read failed"));
+    }
+
+    Err(crate::host::native::cancel::cancelled())
 }
 
 impl Read for CallbackReader {
@@ -76,7 +140,7 @@ impl Read for CallbackReader {
         if self.position >= self.length {
             return Ok(0);
         }
-        if self.is_cancelled() {
+        if is_cancelled(self.buf, &self.token) {
             return Err(crate::host::native::cancel::cancelled());
         }
 
@@ -91,74 +155,16 @@ impl Read for CallbackReader {
             return Ok(0);
         }
 
-        // The data region keeps the last response until the next request
-        // overwrites it, so a read that lands inside it needs no trip.
-        let (window_start, window_len) = self.window;
-        if self.position >= window_start && self.position < window_start + window_len as u64 {
-            let at = (self.position - window_start) as usize;
-            let n = out.len().min(window_len - at);
-            unsafe {
-                let src = sb::data_ptr(self.buf, rc::OFFSET_DATA).add(at);
-                std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), n);
-            }
-            self.position += n as u64;
-            return Ok(n);
-        }
-        self.window = (0, 0);
-
-        // Always ask for a whole chunk: the engine reads through a small
-        // buffer, and every trip costs a wake-up of the host, whatever its size.
-        let remaining = self.length - self.position;
-        let to_read = (remaining as usize).min(rc::DATA_CAPACITY);
-
-        let pair = unsafe { sb::get_sync(self.buf, rc::OFFSET_SYNC_PTR) };
-        let guard = pair.mutex.lock().unwrap();
-
-        // Dart answers by echoing this number; an answer to any earlier
-        // request on the channel (a cancelled one, answered late) is not ours.
-        let request = sb::next_request(self.buf, rc::OFFSET_REQUEST_SEQ);
-        unsafe {
-            sb::write_i64(self.buf, rc::OFFSET_REQUEST_OFFSET, self.position as i64);
-            sb::write_i64(self.buf, rc::OFFSET_REQUEST_COUNT, to_read as i64);
-        }
-
-        // Re-check after the request is written: FLAG_CANCELLED is
-        // sticky, so both an executor terminate and a buffer-flag cancel are
-        // caught here — before notify_fn could ring a dead callback.
-        if self.is_cancelled() {
-            return Err(crate::host::native::cancel::cancelled());
-        }
-
-        unsafe { (self.notify_fn)(); }
-
-        let flags = sb::wait_for_response(
-            pair,
-            guard,
-            self.buf,
-            rc::OFFSET_RESPONSE,
-            rc::OFFSET_CANCEL,
-            request,
-            &self.token,
-        )?;
-
-        if flags & sb::FLAG_READY != 0 {
-            let got = unsafe { sb::read_i64(self.buf, rc::OFFSET_RESPONSE_LENGTH) as usize };
-            self.window = (self.position, got);
-            let n = got.min(out.len());
-            unsafe {
-                let src = sb::data_ptr(self.buf, rc::OFFSET_DATA);
-                std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), n);
-            }
-            self.position += n as u64;
-            return Ok(n);
-        }
-
-        if flags & sb::FLAG_ERROR != 0 {
-            self.window = (0, 0);
-            return Err(crate::host::bridge_api::fail_source("host read failed"));
-        }
-
-        Err(crate::host::native::cancel::cancelled())
+        // A block the host answered before is served as it is; a miss asks
+        // for a whole aligned block, since the engine reads through a small
+        // buffer and every trip costs a wake-up of the host, whatever its size.
+        let (buf, notify_fn) = (self.buf, self.notify_fn);
+        let token = &self.token;
+        let n = self.blocks.read(self.position, out, self.length, |offset, count, into| {
+            trip(buf, notify_fn, token, offset, count, into)
+        })?;
+        self.position += n as u64;
+        Ok(n)
     }
 }
 
@@ -194,7 +200,7 @@ mod tests {
         unsafe { sb::init_sync(buf.as_mut_ptr(), rc::OFFSET_SYNC_PTR); }
 
         let mut reader = unsafe {
-            CallbackReader::new(buf.as_mut_ptr(), noop_notify, 1000, CancelFlags::unconnected())
+            CallbackReader::new(buf.as_mut_ptr(), noop_notify, 1000, CancelFlags::unconnected(), 1)
         };
 
         assert_eq!(reader.seek(SeekFrom::Start(500)).unwrap(), 500);
@@ -211,7 +217,7 @@ mod tests {
         unsafe { sb::init_sync(buf.as_mut_ptr(), rc::OFFSET_SYNC_PTR); }
 
         let mut reader = unsafe {
-            CallbackReader::new(buf.as_mut_ptr(), noop_notify, 0, CancelFlags::unconnected())
+            CallbackReader::new(buf.as_mut_ptr(), noop_notify, 0, CancelFlags::unconnected(), 1)
         };
         let mut out = [0u8; 16];
         assert_eq!(reader.read(&mut out).unwrap(), 0);
@@ -227,7 +233,7 @@ mod tests {
         let job = Arc::new(AtomicBool::new(true));
         let token = CancelFlags::new(Arc::new(AtomicBool::new(false)), job);
         let mut reader = unsafe {
-            CallbackReader::new(buf.as_mut_ptr(), noop_notify, 1000, token)
+            CallbackReader::new(buf.as_mut_ptr(), noop_notify, 1000, token, 1)
         };
         let mut out = [0u8; 16];
         let err = reader.read(&mut out).unwrap_err();
@@ -245,7 +251,7 @@ mod tests {
         sb::set_cancelled(buf.as_mut_ptr(), rc::OFFSET_CANCEL);
 
         let mut reader = unsafe {
-            CallbackReader::new(buf.as_mut_ptr(), noop_notify, 1000, CancelFlags::unconnected())
+            CallbackReader::new(buf.as_mut_ptr(), noop_notify, 1000, CancelFlags::unconnected(), 1)
         };
         let mut out = [0u8; 16];
         let err = reader.read(&mut out).unwrap_err();

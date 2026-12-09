@@ -125,7 +125,7 @@ mod bridge {
         TRIPS.store(0, Ordering::SeqCst);
         FAIL_TRIP.store(fail_trip, Ordering::SeqCst);
         let reader = unsafe {
-            CallbackReader::new(channel.as_mut_ptr(), answer_read, source.len() as u64, CancelFlags::unconnected())
+            CallbackReader::new(channel.as_mut_ptr(), answer_read, source.len() as u64, CancelFlags::unconnected(), crate::host::read_blocks::blocks_for(1))
         };
         let mut request = vec![4u8];
         request.extend_from_slice(b"open");
