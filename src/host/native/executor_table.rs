@@ -453,10 +453,12 @@ pub extern "C" fn executor_live_count() -> u32 {
 
 use crate::host::native::shared_buffer as sb;
 
-/// Required size of a read-channel buffer, in bytes.
+/// The payload bytes of the read channel of a source of `length` bytes in a
+/// job of `sources` sources. The host allocates `OFFSET_DATA` plus this many
+/// bytes and writes the number into the channel's capacity word.
 #[no_mangle]
-pub extern "C" fn channel_read_buffer_size() -> i32 {
-    sb::read_channel::TOTAL_SIZE as i32
+pub extern "C" fn channel_read_window(length: i64, sources: i32) -> i32 {
+    crate::host::constants::source_window(length.max(0) as u64, sources.max(0) as usize) as i32
 }
 
 /// Required size of a write-channel buffer, in bytes.
@@ -467,7 +469,8 @@ pub extern "C" fn channel_write_buffer_size() -> i32 {
 
 /// Initialize the sync pair inside a read-channel buffer.
 /// # Safety
-/// `buf` must point to `channel_read_buffer_size()` writable bytes.
+/// `buf` must point to the channel's `OFFSET_DATA` header bytes plus
+/// `channel_read_window()` writable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn channel_init_read(buf: *mut u8) {
     sb::init_sync(buf, sb::read_channel::OFFSET_SYNC_PTR);

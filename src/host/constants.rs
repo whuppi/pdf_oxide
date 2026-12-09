@@ -8,7 +8,8 @@
 //! Both sizes match the shared-buffer data capacities so one buffered
 //! flush fills exactly one cross-boundary trip.
 
-/// BufReader capacity (64KB) — one shared-buffer read trip.
+/// The least read window (64KB): the data capacity of a read channel whose
+/// source is small or whose job has many sources.
 pub const READ_BUF_CAPACITY: usize = 64 * 1024;
 
 /// The bytes the readers of one web job may hold in read windows together:
@@ -37,6 +38,24 @@ pub const fn read_window_in(budget: usize, sources: usize) -> usize {
 /// each takes the least window, `READ_BUF_CAPACITY`.
 pub const fn read_window(sources: usize) -> usize {
     read_window_in(READ_WINDOW_BUDGET, sources)
+}
+
+/// The window of one source's reads: the source's length rounded up to a power
+/// of two, at least [`READ_BUF_CAPACITY`] and at most its share of the budget
+/// among `sources` sources ([`read_window`]). A small source is read in one
+/// small window, a large one in up to [`READ_WINDOW_MAX`]. The host sizes the
+/// read channel from it and the engine reads in the same blocks, so the two
+/// sides never disagree on how many bytes a trip carries.
+pub const fn source_window(length: u64, sources: usize) -> usize {
+    let share = read_window(sources);
+    let wanted = if length > READ_WINDOW_MAX as u64 {
+        READ_WINDOW_MAX
+    } else if length <= READ_BUF_CAPACITY as u64 {
+        READ_BUF_CAPACITY
+    } else {
+        (length as usize).next_power_of_two()
+    };
+    if wanted < share { wanted } else { share }
 }
 
 /// BufWriter capacity (256KB) — one shared-buffer write trip.
@@ -75,5 +94,28 @@ mod tests {
         assert_eq!(read_window(1), READ_WINDOW_MAX);
         assert_eq!(read_window(4), READ_WINDOW_MAX);
         assert_eq!(read_window(64), READ_BUF_CAPACITY);
+    }
+
+    /// The window of a source by its length and the sources of its job. The
+    /// Dart side mirrors this table (`test/runtime/web/read_window_test.dart`):
+    /// a host that sizes its channel differently from the engine's blocks
+    /// shortens every trip.
+    #[test]
+    fn a_source_is_read_in_a_window_its_length_and_the_budget_allow() {
+        let table: [(u64, usize, usize); 10] = [
+            (0, 1, 65_536),
+            (40_000, 1, 65_536),
+            (65_536, 1, 65_536),
+            (65_537, 1, 131_072),
+            (300_000, 2, 524_288),
+            (612_000, 1, 1_048_576),
+            (150_000_000, 1, 1_048_576),
+            (150_000_000, 4, 1_048_576),
+            (150_000_000, 15, 279_620),
+            (150_000_000, 100, 65_536),
+        ];
+        for (length, sources, window) in table {
+            assert_eq!(source_window(length, sources), window, "{length} bytes, {sources} sources");
+        }
     }
 }
