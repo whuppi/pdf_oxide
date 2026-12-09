@@ -227,7 +227,9 @@ impl ReadingOrderStrategy for GeometricStrategy {
             let all: Vec<usize> = (0..spans.len()).collect();
             let row_baseline = crate::utils::snap_baselines_to_rows(&spans, &all);
             let mut indexed: Vec<(usize, TextSpan)> = spans.into_iter().enumerate().collect();
-            indexed.sort_by(|(ia, a), (ib, b)| {
+            // ── pdf_manipulator patch: the stable sort is of places, not a second copy of the list ──
+            crate::host::sort_in_place::sort_by(&mut indexed, |(ia, a), (ib, b)| {
+            // ── end pdf_manipulator patch ──
                 crate::utils::row_band_then_x_axis(
                     a.rotation_degrees,
                     row_baseline[*ia],

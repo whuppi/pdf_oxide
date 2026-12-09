@@ -676,11 +676,11 @@ pub(crate) mod utils {
                 .then_with(|| safe_float_cmp(ys[b], ys[a]))
         });
 
-        let mut slots: Vec<Option<T>> = items.into_iter().map(Some).collect();
-        order
-            .into_iter()
-            .map(|i| slots[i].take().expect("each index appears once"))
-            .collect()
+        // ── pdf_manipulator patch: the items move into the order, they are not collected into a second list ──
+        let mut items = items;
+        crate::host::sort_in_place::apply_order(&mut items, &order);
+        items
+        // ── end pdf_manipulator patch ──
     }
 
     /// Safely compare two floating point numbers, handling NaN cases.

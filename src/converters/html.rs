@@ -152,7 +152,9 @@ impl HtmlConverter {
             .collect();
 
         // Sort by Y position (top to bottom), then X position (left to right)
-        span_blocks.sort_by(|a, b| {
+        // ── pdf_manipulator patch: the stable sort is of places, not a second copy of the list ──
+        crate::host::sort_in_place::sort_by(&mut span_blocks, |a, b| {
+        // ── end pdf_manipulator patch ──
             let y_cmp = crate::utils::safe_float_cmp(a.bbox.y, b.bbox.y);
             if y_cmp != std::cmp::Ordering::Equal {
                 return y_cmp;

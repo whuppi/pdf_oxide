@@ -3512,9 +3512,9 @@ impl PdfDocument {
             )
             .then_with(|| crate::utils::safe_float_cmp(spans[b].bbox.y, spans[a].bbox.y))
         });
-        let reordered: Vec<crate::layout::TextSpan> =
-            order.into_iter().map(|i| spans[i].clone()).collect();
-        spans.clone_from_slice(&reordered);
+        // ── pdf_manipulator patch: the spans move into the order, they are not cloned into a second list ──
+        crate::host::sort_in_place::apply_order(spans, &order);
+        // ── end pdf_manipulator patch ──
     }
 
     pub(crate) fn reorder_rowspan_labels(spans: &mut Vec<crate::layout::TextSpan>) {
@@ -3814,9 +3814,9 @@ impl PdfDocument {
             crate::utils::row_band_then_x(ya, spans[a].bbox.x, yb, spans[b].bbox.x)
                 .then_with(|| crate::utils::safe_float_cmp(spans[b].bbox.y, spans[a].bbox.y))
         });
-        let reordered: Vec<crate::layout::TextSpan> =
-            order.into_iter().map(|i| spans[i].clone()).collect();
-        *spans = reordered;
+        // ── pdf_manipulator patch: the spans move into the order, they are not cloned into a second list ──
+        crate::host::sort_in_place::apply_order(spans, &order);
+        // ── end pdf_manipulator patch ──
     }
 
     /// Recursively decrypt every `Object::String` inside `obj` using the
@@ -7651,7 +7651,9 @@ impl PdfDocument {
                 // the tables starts at exactly two column positions
                 // (`two_column_starts_outside_tables` — the same corrective the
                 // classifier gate above applies).
-                spans.sort_by(|a, b| {
+                // ── pdf_manipulator patch: the stable sort is of places, not a second copy of the list ──
+                crate::host::sort_in_place::sort_by(&mut spans, |a, b| {
+                // ── end pdf_manipulator patch ──
                     let cmp =
                         crate::utils::row_aware_span_cmp(a.bbox.y, a.bbox.x, b.bbox.y, b.bbox.x);
                     if cmp != std::cmp::Ordering::Equal {
@@ -9328,7 +9330,9 @@ impl PdfDocument {
                     // contiguous and in reading order. The stacked-lines gate keeps
                     // a lone overlapping glyph (drop cap, `©`, super-script) on the
                     // normal X-sort path below.
-                    spans[i..j].sort_by(|a, b| {
+                    // ── pdf_manipulator patch: the stable sort is of places, not a second copy of the list ──
+                    crate::host::sort_in_place::sort_by(&mut spans[i..j], |a, b| {
+                    // ── end pdf_manipulator patch ──
                         crate::utils::safe_float_cmp(b.bbox.y, a.bbox.y)
                             .then(crate::utils::safe_float_cmp(a.bbox.x, b.bbox.x))
                             .then(a.sequence.cmp(&b.sequence))
@@ -9337,7 +9341,9 @@ impl PdfDocument {
                     continue;
                 }
 
-                spans[i..j].sort_by(|a, b| {
+                // ── pdf_manipulator patch: the stable sort is of places, not a second copy of the list ──
+                crate::host::sort_in_place::sort_by(&mut spans[i..j], |a, b| {
+                // ── end pdf_manipulator patch ──
                     let cmp = crate::utils::safe_float_cmp(a.bbox.x, b.bbox.x);
                     if cmp != std::cmp::Ordering::Equal {
                         return cmp;
@@ -12687,7 +12693,9 @@ impl PdfDocument {
             .filter(|c| c.is_ascii_alphabetic())
             .count();
         if rtl_letters > latin_letters.max(1) * 2 {
-            spans.sort_by(|a, b| safe_float_cmp(b.span.bbox.y, a.span.bbox.y));
+            // ── pdf_manipulator patch: the stable sort is of places, not a second copy of the list ──
+            crate::host::sort_in_place::sort_by(&mut *spans, |a, b| safe_float_cmp(b.span.bbox.y, a.span.bbox.y));
+            // ── end pdf_manipulator patch ──
         }
 
         let n = spans.len();
@@ -12718,7 +12726,9 @@ impl PdfDocument {
                 .any(|s| s.span.text.chars().any(|c| c.is_ascii_alphabetic()));
             if has_rtl && !has_latin {
                 // Logical RTL order is rightmost glyph first.
-                line.sort_by(|a, b| safe_float_cmp(b.span.bbox.x, a.span.bbox.x));
+                // ── pdf_manipulator patch: the stable sort is of places, not a second copy of the list ──
+                crate::host::sort_in_place::sort_by(&mut *line, |a, b| safe_float_cmp(b.span.bbox.x, a.span.bbox.x));
+                // ── end pdf_manipulator patch ──
                 // Snap every span on this line to a single baseline. RTL
                 // producers jitter glyphs a few points off the baseline (hamza
                 // seats, marks), and the converters break a line whenever the
@@ -13834,7 +13844,9 @@ impl PdfDocument {
             let (sin, cos) = (-deg).to_radians().sin_cos();
             // Upright frame: rotate each origin by -deg, then read top→bottom,
             // left→right exactly as horizontal text.
-            group.sort_by(|a, b| {
+            // ── pdf_manipulator patch: the stable sort is of places, not a second copy of the list ──
+            crate::host::sort_in_place::sort_by(&mut group, |a, b| {
+            // ── end pdf_manipulator patch ──
                 let ax = a.bbox.x * cos - a.bbox.y * sin;
                 let ay = a.bbox.x * sin + a.bbox.y * cos;
                 let bx = b.bbox.x * cos - b.bbox.y * sin;
@@ -14343,6 +14355,13 @@ impl PdfDocument {
         crate::cancel::poll()?;
         // ── end pdf_manipulator patch ──
 
+        // ── pdf_manipulator patch: the spans hold the room of their text, not the room its growth left ──
+        for span in &mut spans {
+            span.text.shrink_to_fit();
+            span.char_widths.shrink_to_fit();
+            span.char_x_offsets.shrink_to_fit();
+        }
+        // ── end pdf_manipulator patch ──
         Ok(spans)
     }
 
@@ -16308,7 +16327,9 @@ impl PdfDocument {
         // it is clear" — the "83" citation lifts ". Thus" onto a 0.001pt-higher
         // baseline). The downstream row grouping already uses a 3pt tolerance;
         // matching it here keeps the two consistent.
-        src.sort_by(|a, b| {
+        // ── pdf_manipulator patch: the stable sort is of places, not a second copy of the list ──
+        crate::host::sort_in_place::sort_by(&mut src, |a, b| {
+        // ── end pdf_manipulator patch ──
             crate::utils::row_aware_span_cmp(a.bbox.y, a.bbox.x, b.bbox.y, b.bbox.x)
         });
         let mut out: Vec<TextSpan> = Vec::with_capacity(src.len());
@@ -16368,9 +16389,15 @@ impl PdfDocument {
                     !below
                 });
             }
-            left.sort_by(by_yx);
-            right.sort_by(by_yx);
-            trailing.sort_by(by_yx);
+            // ── pdf_manipulator patch: the stable sort is of places, not a second copy of the list ──
+            crate::host::sort_in_place::sort_by(&mut left, by_yx);
+            // ── end pdf_manipulator patch ──
+            // ── pdf_manipulator patch: the stable sort is of places, not a second copy of the list ──
+            crate::host::sort_in_place::sort_by(&mut right, by_yx);
+            // ── end pdf_manipulator patch ──
+            // ── pdf_manipulator patch: the stable sort is of places, not a second copy of the list ──
+            crate::host::sort_in_place::sort_by(&mut trailing, by_yx);
+            // ── end pdf_manipulator patch ──
             out.append(&mut left);
             out.append(&mut right);
             out.append(&mut trailing);
@@ -16387,7 +16414,9 @@ impl PdfDocument {
                 // Full-width band row: flush the columns above it, then emit the
                 // band whole (left→right), keeping it out of the column stream.
                 flush(&mut col_buf, &mut out);
-                row.sort_by(|a, b| crate::utils::safe_float_cmp(a.bbox.x, b.bbox.x));
+                // ── pdf_manipulator patch: the stable sort is of places, not a second copy of the list ──
+                crate::host::sort_in_place::sort_by(&mut row, |a, b| crate::utils::safe_float_cmp(a.bbox.x, b.bbox.x));
+                // ── end pdf_manipulator patch ──
                 out.append(&mut row);
             } else {
                 col_buf.append(&mut row);
@@ -18672,7 +18701,9 @@ impl PdfDocument {
         match reading_order {
             ReadingOrder::TopToBottom => {
                 // Row-aware sort: Y-band descending, then X ascending.
-                spans.sort_by(|a, b| {
+                // ── pdf_manipulator patch: the stable sort is of places, not a second copy of the list ──
+                crate::host::sort_in_place::sort_by(&mut spans, |a, b| {
+                // ── end pdf_manipulator patch ──
                     crate::utils::row_aware_span_cmp(a.bbox.y, a.bbox.x, b.bbox.y, b.bbox.x)
                 });
             },
@@ -18741,7 +18772,9 @@ impl PdfDocument {
                         }
                         // Re-fill those exact slots with the cells in structure
                         // (row-major) order. Non-table spans never move.
-                        cells.sort_by_key(|(r, _)| *r);
+                        // ── pdf_manipulator patch: the stable sort is of places, not a second copy of the list ──
+                        crate::host::sort_in_place::sort_by_key(&mut cells, |(r, _)| *r);
+                        // ── end pdf_manipulator patch ──
                         for (slot, (_, cell)) in slots.into_iter().zip(cells) {
                             ordered[slot] = cell;
                         }
@@ -19496,7 +19529,7 @@ impl PdfDocument {
             // The page's text operators are read as its content is decoded.
             let mut chars = extractor.extract_owned_from(source)?;
 
-            chars.sort_by(|a, b| {
+            crate::host::sort_in_place::sort_by(&mut chars, |a, b| {
                 let y_cmp = crate::utils::safe_float_cmp(b.bbox.y, a.bbox.y);
                 if y_cmp != std::cmp::Ordering::Equal {
                     return y_cmp;
@@ -19519,7 +19552,7 @@ impl PdfDocument {
     ) -> Result<Vec<crate::extractors::text::AlignedChar>> {
         self.read_page_glyphs(page_index, HashSet::new(), HashSet::new(), cancel, |extractor, source| {
             let mut glyphs = extractor.extract_aligned_from(source)?;
-            glyphs.sort_by(|a, b| {
+            crate::host::sort_in_place::sort_by(&mut glyphs, |a, b| {
                 let y_cmp = crate::utils::safe_float_cmp(b.origin_y, a.origin_y);
                 if y_cmp != std::cmp::Ordering::Equal {
                     return y_cmp;
@@ -19672,7 +19705,9 @@ impl PdfDocument {
                 use crate::pipeline::reading_order::xycut::XYCutStrategy;
                 let config = crate::extractors::TextExtractionConfig::new().with_profile(p);
                 let mut s = self.extract_spans_raw_with_extraction_config(page_index, config)?;
-                s.sort_by(|a, b| {
+                // ── pdf_manipulator patch: the stable sort is of places, not a second copy of the list ──
+                crate::host::sort_in_place::sort_by(&mut s, |a, b| {
+                // ── end pdf_manipulator patch ──
                     crate::utils::row_aware_span_cmp(a.bbox.y, a.bbox.x, b.bbox.y, b.bbox.x)
                 });
                 if !include_artifacts {
@@ -20036,7 +20071,9 @@ impl PdfDocument {
                 use crate::pipeline::reading_order::xycut::XYCutStrategy;
                 let config = crate::extractors::TextExtractionConfig::new().with_profile(p);
                 let mut s = self.extract_spans_raw_with_extraction_config(page_index, config)?;
-                s.sort_by(|a, b| {
+                // ── pdf_manipulator patch: the stable sort is of places, not a second copy of the list ──
+                crate::host::sort_in_place::sort_by(&mut s, |a, b| {
+                // ── end pdf_manipulator patch ──
                     crate::utils::row_aware_span_cmp(a.bbox.y, a.bbox.x, b.bbox.y, b.bbox.x)
                 });
                 if !include_artifacts {

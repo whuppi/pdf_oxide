@@ -174,7 +174,9 @@ fn is_vertical_majority(spans: &[TextSpan]) -> bool {
 /// characters are left untouched (they are already logical).
 fn reorder_rtl_word_runs(ordered: &mut [OrderedTextSpan]) {
     use crate::text::rtl_detector::is_rtl_text;
-    ordered.sort_by_key(|o| o.reading_order);
+    // ── pdf_manipulator patch: the stable sort is of places, not a second copy of the list ──
+    crate::host::sort_in_place::sort_by_key(&mut *ordered, |o| o.reading_order);
+    // ── end pdf_manipulator patch ──
 
     let is_space = |o: &OrderedTextSpan| o.span.text.trim().is_empty();
     let is_rtl_word = |o: &OrderedTextSpan| {

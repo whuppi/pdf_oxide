@@ -4738,7 +4738,9 @@ pub fn consolidate_adjacent_table_fragments_with_tol(
 
     // Sort by top-Y descending (top of page first in PDF y-up coordinates).
     let mut sorted = tables;
-    sorted.sort_by(|a, b| {
+    // ── pdf_manipulator patch: the stable sort is of places, not a second copy of the list ──
+    crate::host::sort_in_place::sort_by(&mut sorted, |a, b| {
+    // ── end pdf_manipulator patch ──
         let a_top = a.bbox.map(|b| b.y + b.height).unwrap_or(f32::NEG_INFINITY);
         let b_top = b.bbox.map(|b| b.y + b.height).unwrap_or(f32::NEG_INFINITY);
         crate::utils::safe_float_cmp(b_top, a_top)
