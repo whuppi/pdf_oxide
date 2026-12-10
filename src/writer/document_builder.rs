@@ -4356,8 +4356,9 @@ impl DocumentBuilder {
                         default_value,
                     } => {
                         let mut widget = TextFieldWidget::new(name.clone(), *rect);
+                        // The default value is the value the field opens with.
                         if let Some(default) = default_value {
-                            widget = widget.with_default_value(default.clone());
+                            widget = widget.with_default_value(default.clone()).with_value(default.clone());
                         }
                         if meta.required {
                             widget = widget.required();
