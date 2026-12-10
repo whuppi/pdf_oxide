@@ -435,3 +435,22 @@ fn an_editable_field_embeds_the_whole_face_and_a_read_only_one_a_subset() {
     assert!(editable > face / 2, "an editable field's file is {editable} bytes, for a face of {face}");
     assert!(read_only < face / 20, "a read-only field's file is {read_only} bytes: it embedded more than a subset");
 }
+
+/// A field's default value is the value it opens with: the file holds it as the
+/// field's value as well as its reset value, or a viewer shows an empty field.
+#[test]
+fn a_text_field_opens_with_its_default_value() {
+    let _lane = EngineState::new();
+    install_cjk_fallback();
+    let mut builder = DocumentBuilder::new();
+    builder.begin_page(PageSize::A4);
+    apply_page_op(
+        &mut builder,
+        PageOp::TextField { name: "f".into(), x: 72.0, y: 400.0, w: 100.0, h: 20.0, default_value: Some("Hello".into()) },
+    )
+    .unwrap();
+    builder.end_page();
+    let bytes = builder_save(builder.compress_streams(false)).unwrap();
+    assert!(contains(&bytes, b"/DV (Hello)"), "the reset value is missing");
+    assert!(contains(&bytes, b"/V (Hello)"), "the field has no value of its own");
+}
