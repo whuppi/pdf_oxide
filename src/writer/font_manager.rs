@@ -306,6 +306,11 @@ impl FontInfo {
 
     /// Get the width of a single character in font units (1/1000 of em).
     pub fn char_width(&self, ch: char) -> f32 {
+        // ── pdf_manipulator patch: a character the font's encoding lacks is measured in the face that draws it ──
+        if !crate::host::builder_fonts::encodable(ch) {
+            return crate::host::builder_fonts::advance_em(ch) * 1000.0;
+        }
+        // ── end pdf_manipulator patch ──
         self.widths.width_for_char(ch)
     }
 
@@ -754,6 +759,11 @@ impl TextLayout {
         font_size: f32,
         max_width: f32,
     ) -> Vec<(String, f32)> {
+        // ── pdf_manipulator patch: text the standard font cannot encode is wrapped by the width of each character in the face that draws it ──
+        if crate::host::builder_fonts::needs_fallback(text) {
+            return crate::host::builder_fonts::wrap_paragraph(text, font_name, font_size, max_width);
+        }
+        // ── end pdf_manipulator patch ──
         let mut lines = Vec::new();
         let mut current_line = String::new();
         let mut current_width = 0.0;
@@ -1053,6 +1063,19 @@ impl EmbeddedFont {
             }
         }
     }
+
+    // ── pdf_manipulator patch: a face embedded whole, for a field a user edits ──
+    /// Marks every glyph the face's cmap maps as used, so the embedded copy
+    /// holds the whole face and a viewer can draw any character typed later.
+    pub fn use_all_glyphs(&mut self) {
+        let all: Vec<(u32, u16)> = self.glyph_lookup.iter().map(|(c, g)| (*c, *g)).collect();
+        for (codepoint, gid) in all {
+            if gid != 0 {
+                self.subsetter.use_char(codepoint, gid);
+            }
+        }
+    }
+    // ── end pdf_manipulator patch ──
 
     /// Encode a string into a sequence of original-face glyph IDs for
     /// later emission into a PDF content stream.

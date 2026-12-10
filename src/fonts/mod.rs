@@ -42,7 +42,6 @@ pub mod type1_encoding;
 /// The one glyph decoder shared by extraction and rendering.
 pub(crate) mod unicode_decode;
 /// System Unicode font fallback for office round-trip.
-pub mod unicode_fallback;
 
 pub use character_mapper::{CharacterMapper, PredefinedCMapConfig};
 pub use cmap::{parse_tounicode_cmap, CMap, LazyCMap};

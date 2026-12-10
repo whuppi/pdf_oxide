@@ -1040,6 +1040,9 @@ struct PageData {
     content_builder: ContentStreamBuilder,
     annotations: AnnotationBuilder,
     form_fields: Vec<FormFieldEntry>,
+    // ── pdf_manipulator patch: the fields whose text needs a face the standard fonts lack ──
+    routed_fields: Vec<super::routed_field::RoutedField>,
+    // ── end pdf_manipulator patch ──
     // ── pdf_manipulator patch: a radio group is a field with kid widgets ──
     /// Each radio group: the field's dictionary (the one holding `/T`) and
     /// its widgets, which the writer links with `/Kids` and `/Parent`.
@@ -1216,6 +1219,7 @@ impl PdfWriter {
             content_builder: ContentStreamBuilder::new(),
             annotations: AnnotationBuilder::new(),
             form_fields: Vec::new(),
+            routed_fields: Vec::new(),
             // ── pdf_manipulator patch ──
             radio_groups: Vec::new(),
             // ── end pdf_manipulator patch ──
@@ -1275,6 +1279,140 @@ impl PdfWriter {
     // Uses PositionedWrite (position tracking without Seek) so any
     // Write-only sink works via CountingWriter.
     pub(crate) fn finish_to_writer(mut self, output: &mut impl crate::host::positioned_write::PositionedWrite) -> Result<()> {
+        // text the standard fonts cannot encode is drawn with the executor's fonts
+        // Before the fonts are subset: each fallback run records the glyphs it uses.
+        {
+            let router = crate::host::builder_fonts::Router::new();
+            let mut resources: HashMap<(usize, bool), String> = HashMap::new();
+            let PdfWriter { pages, embedded_fonts, embedded_font_order, next_embedded_font_id, .. } = &mut self;
+            let mut register = |candidate: usize, run: &str| -> Result<(String, Vec<u16>)> {
+                let whole = run == crate::host::builder_fonts::WHOLE_FACE;
+                let resource = match resources.get(&(candidate, whole)) {
+                    Some(resource) => resource.clone(),
+                    None => {
+                        let face = super::font_manager::EmbeddedFont::from_data(
+                            router.name_of(candidate),
+                            router.face(candidate).to_vec(),
+                        )
+                        .map_err(|e| crate::error::Error::Font(format!("a fallback font does not parse: {e}")))?;
+                        let resource = format!("EF{}", *next_embedded_font_id);
+                        *next_embedded_font_id += 1;
+                        let mut face = face;
+                        if whole {
+                            face.use_all_glyphs();
+                        }
+                        embedded_fonts.insert(resource.clone(), face);
+                        embedded_font_order.push(resource.clone());
+                        resources.insert((candidate, whole), resource.clone());
+                        resource
+                    },
+                };
+                if whole {
+                    return Ok((resource, Vec::new()));
+                }
+                let glyph_ids = embedded_fonts
+                    .get_mut(&resource)
+                    .map(|font| font.encode_string(run))
+                    .unwrap_or_default();
+                Ok((resource, glyph_ids))
+            };
+            for page in pages.iter_mut() {
+                page.content_builder.rewrite_operations(|operations| router.route(operations, &mut register))?;
+                for label in page.annotations.stamp_labels() {
+                    // A stamp's label is drawn in Helvetica-Bold with no router: refuse
+                    // what that font cannot write instead of writing `?`.
+                    if crate::host::builder_fonts::needs_fallback(&label) {
+                        crate::host::builder_fonts::check_text(&label, "Helvetica-Bold", crate::host::builder_fonts::building())?;
+                        return Err(crate::error::Error::Font(format!(
+                            "a stamp label \"{label}\" needs a font the stamp cannot embed"
+                        )));
+                    }
+                }
+                page.annotations.for_each_watermark(|watermark| {
+                    if watermark.needs_fallback() {
+                        crate::host::builder_fonts::check_text(
+                            watermark.text(),
+                            "Helvetica",
+                            crate::host::builder_fonts::building(),
+                        )?;
+                        watermark.route(&router, &mut register)?;
+                    }
+                    Ok(())
+                })?;
+                page.annotations.for_each_free_text(|free| {
+                    if free.needs_fallback() {
+                        free.route(&router, &mut register)?;
+                    }
+                    Ok(())
+                })?;
+                // A field's value is drawn by a viewer from its DA font, so the
+                // face is named there and in the AcroForm's resources, and the
+                // field also carries an appearance drawn with it.
+                for (index, entry) in page.form_fields.iter_mut().enumerate() {
+                    let Some(shown) = super::routed_field::field_text(entry) else { continue };
+                    let all = shown.lines.join("\n");
+                    if !crate::host::builder_fonts::needs_fallback(&all) {
+                        continue;
+                    }
+                    let face = router.single_face(&all, "Helvetica", crate::host::builder_fonts::building())?;
+                    use super::content_stream::ContentStreamOp;
+                    let height = entry.rect.height;
+                    let width = entry.rect.width;
+                    let multiline = shown.lines.len() > 1;
+                    let mut operations = vec![
+                        ContentStreamOp::Raw("/Tx BMC".to_string()),
+                        ContentStreamOp::Raw("q".to_string()),
+                        ContentStreamOp::BeginText,
+                    ];
+                    let mut resource = String::new();
+                    for (n, line) in shown.lines.iter().enumerate() {
+                        let (name, glyph_ids) = register(face, line)?;
+                        if n == 0 {
+                            resource = name.clone();
+                            operations.push(ContentStreamOp::SetFont(name.clone(), shown.size));
+                            operations.push(ContentStreamOp::Raw(shown.color.clone()));
+                            let x = if shown.centred {
+                                ((width - crate::host::builder_fonts::text_width(line, "Helvetica", shown.size)) / 2.0).max(2.0)
+                            } else {
+                                2.0
+                            };
+                            let y = if multiline { height - shown.size - 2.0 } else { ((height - shown.size) / 2.0).max(2.0) };
+                            operations.push(ContentStreamOp::MoveText(x, y));
+                        } else {
+                            operations.push(ContentStreamOp::MoveText(0.0, -shown.size * 1.2));
+                        }
+                        operations.push(ContentStreamOp::ShowEmbeddedText { font_name: name, glyph_ids });
+                    }
+                    operations.push(ContentStreamOp::EndText);
+                    operations.push(ContentStreamOp::Raw("Q".to_string()));
+                    operations.push(ContentStreamOp::Raw("EMC".to_string()));
+                    // The appearance draws the current value from a subset; the DA names
+                    // the whole face, shared by every field that needs it.
+                    // A read-only field is never typed in, so its subset is enough.
+                    let da_resource = if shown.read_only {
+                        resource.clone()
+                    } else {
+                        register(face, crate::host::builder_fonts::WHOLE_FACE)?.0
+                    };
+                    super::routed_field::rename_da_font(&mut entry.field_dict, &da_resource);
+                    super::routed_field::rename_da_font(&mut entry.widget_dict, &da_resource);
+                    if !entry.field_dict.contains_key("DA") && !entry.widget_dict.contains_key("DA") {
+                        entry.field_dict.insert(
+                            "DA".to_string(),
+                            Object::text_string(format!("/{} {} Tf {}", crate::host::name_bytes::escape_name(&da_resource), shown.size, shown.color)),
+                        );
+                    }
+                    page.routed_fields.push(super::routed_field::RoutedField {
+                        index,
+                        resource,
+                        da_resource,
+                        stream: super::routed_field::RoutedStream::new(operations),
+                        width,
+                        height,
+                    });
+                }
+            }
+        }
         let serializer = ObjectSerializer::compact();
         let mut xref_offsets: Vec<(u32, usize)> = Vec::new();
 
@@ -1386,6 +1524,25 @@ impl PdfWriter {
                 self.objects.insert(id, obj);
             }
             font_remappers.insert(resource_name.clone(), remapper);
+        }
+
+        // a routed watermark serializes with the subset fonts' remappers
+        let mut routed_dr: HashMap<String, Object> = HashMap::new();
+        for page in self.pages.iter_mut() {
+            page.annotations
+                .for_each_watermark(|watermark| watermark.finalize(&font_remappers, &font_resources))?;
+            page.annotations
+                .for_each_free_text(|free| free.finalize(&font_remappers, &font_resources))?;
+            let PageData { form_fields, routed_fields, .. } = page;
+            for routed in routed_fields.iter_mut() {
+                routed.stream.finalize(&font_remappers, &font_resources)?;
+                if let Some(font) = font_resources.get(&routed.da_resource) {
+                    routed_dr.insert(routed.da_resource.clone(), font.clone());
+                }
+                let mut ap = HashMap::new();
+                ap.insert("N".to_string(), routed.stream.xobject(routed.width, routed.height));
+                form_fields[routed.index].widget_dict.insert("AP".to_string(), Object::Dictionary(ap));
+            }
         }
 
         // Catalog object (object 1)
@@ -1738,7 +1895,15 @@ impl PdfWriter {
             if self.has_signature_fields {
                 acroform = acroform.signatures_exist();
             }
-            let acroform_dict = acroform.build_with_resources();
+            let mut acroform_dict = acroform.build_with_resources();
+            // the faces a field's DA names are the form's resources
+            if let Some(Object::Dictionary(dr)) = acroform_dict.get_mut("DR") {
+                if let Some(Object::Dictionary(fonts)) = dr.get_mut("Font") {
+                    for (name, font) in &routed_dr {
+                        fonts.insert(name.clone(), font.clone());
+                    }
+                }
+            }
             self.objects.insert(id, Object::Dictionary(acroform_dict));
             Some(id)
         } else {
@@ -2112,6 +2277,15 @@ impl PdfWriter {
             xref_offsets.push((*annot_id, output.position() as usize));
             output.write_all(&serializer.serialize_indirect(*annot_id, 0, annot_obj))?;
         }
+
+        // Hoist the appearance streams of routed form fields into indirect objects.
+        let mut hoisted_field_aps: Vec<(u32, Object)> = Vec::new();
+        for (_, field_obj) in form_field_objects.iter_mut() {
+            if let Object::Dictionary(field_dict) = field_obj {
+                hoisted_field_aps.extend(hoist_appearance_streams(field_dict, &mut self.next_obj_id));
+            }
+        }
+        form_field_objects.extend(hoisted_field_aps);
 
         // Form field objects
         for (field_id, field_obj) in &form_field_objects {

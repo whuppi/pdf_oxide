@@ -402,10 +402,12 @@ Mixed עברית and English and عربية text.
     let doc = load(pdf);
     let docx = doc.to_docx_bytes().expect("rtl docx");
     assert_ooxml(&docx, "rtl-docx");
-    let pdf_back = OfficeConverter::new()
+    // The text needs shaping, which the writer does not do: the import names
+    // the script and writes nothing.
+    let err = OfficeConverter::new()
         .convert_docx_bytes(&docx)
-        .expect("rtl docx → pdf");
-    assert_pdf(&pdf_back);
+        .expect_err("rtl docx → pdf");
+    assert!(err.to_string().contains("needs shaping"), "{err}");
 }
 
 // ---------------------------------------------------------------------------
@@ -468,11 +470,18 @@ fn exhaustive_cjk() {
     );
 }
 
+/// Hebrew and Arabic need shaping, which the writer does not do: the office
+/// import refuses them by script name instead of drawing them unshaped.
 #[test]
 fn exhaustive_rtl() {
-    exhaustive_roundtrip(
-        "# עברית والعربية\n\nפסקה בעברית.\n\nفقرة عربية.\n\nMixed עברית English عربية.",
-    );
+    let md = "# עברית والعربية\n\nפסקה בעברית.\n\nفقرة عربية.\n\nMixed עברית English عربية.";
+    let doc = load(build_pdf_from_markdown(md));
+    let docx = doc.to_docx_bytes().expect("docx");
+    assert_ooxml(&docx, "docx");
+    assert_ooxml(&doc.to_pptx_bytes().expect("pptx"), "pptx");
+    assert_ooxml(&doc.to_xlsx_bytes().expect("xlsx"), "xlsx");
+    let err = OfficeConverter::new().convert_docx_bytes(&docx).expect_err("RTL text needs shaping");
+    assert!(err.to_string().contains("needs shaping"), "{err}");
 }
 
 #[test]

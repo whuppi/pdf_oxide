@@ -1,8 +1,6 @@
 src/cancel.rs::CURRENT  thread  the running job's cancel check, entered by handle_request for the job's life; its guard restores the previous one
 src/content/parser.rs::MAX_OPERATORS_OVERRIDE  upstream-binding  the operator cap, set only by `set_max_ops_per_stream`, which the python, ffi and wasm.rs bindings call
 src/converters/office/mod.rs::REGISTERED_FONTS  thread  font names one office conversion registered; reset_conversion_context empties it when a lane starts
-src/converters/office/mod.rs::UNICODE_FALLBACK_CJK_FONT  thread  the CJK font name one office conversion registered; reset_conversion_context empties it
-src/converters/office/mod.rs::UNICODE_FALLBACK_FONT  thread  the Unicode font name one office conversion registered; reset_conversion_context empties it
 src/crypto/active.rs::ACTIVE  upstream-binding  the crypto provider, installed once by `set_provider` from the bindings; the host never calls it
 src/crypto/active.rs::ACTIVE_POLICY  upstream-binding  the crypto policy, installed once by `set_policy` from the bindings; the host never calls it
 src/crypto/active.rs::INVENTORY  upstream-binding  a bitset of crypto algorithm ids the process used, no document data; only the bindings read it
@@ -26,6 +24,8 @@ src/host/read_blocks.rs::RESERVED  thread  the bytes of read windows this execut
 src/html_css/html/tokenizer.rs::NAMED_ENTITIES  machine  the HTML named-entity table, built once from literals
 src/pipeline/reading_order/xycut.rs::SMOOTH_SCRATCH  thread  a buffer one thread clears and refills on every call
 src/python.rs::PYO3_LOG_RESET_HANDLE  upstream-binding  the Python logging handle, set only by the python binding
+src/writer/content_stream.rs::LOST_CHARS  thread  the characters a content stream could not encode, with their fonts, which the host takes and clears around each build
+src/writer/content_stream.rs::WRITING_FONT  thread  the font a content stream being written last selected, so a lost character names it
 src/rendering/band.rs::FILLS  thread  a count of the fills one thread handed to the rasteriser, compared around a drawing and reset when a lane starts
 src/rendering/page_renderer.rs::EMPTY  machine  an empty set of layer names, a constant
 src/rendering/page_renderer.rs::GRAY_FALLBACK  machine  the name object DeviceGray, a constant
@@ -35,3 +35,5 @@ src/host/font_env.rs::SERIAL  machine  a counter that names each font env's face
 src/rendering/text_rasterizer.rs::FACE_CACHE  machine  parsed faces of the font envs, keyed by the env's serial, under a byte budget; inserts run in heap::process_owned
 src/rendering/text_rasterizer.rs::FONT_BYTES_CACHE  machine  the face bytes of the font envs, keyed by the env's serial, under a byte budget; inserts run in heap::process_owned
 src/rendering/text_rasterizer.rs::RENDER_CJK_FALLBACK_FACE  machine  the bundled CJK face, parsed once
+src/host/builder_fonts.rs::ADVANCES  thread  the advances of the characters the standard fonts cannot encode, measured in one env; dropped when the env is replaced
+src/host/builder_fonts.rs::BUILDING  thread  the name of the op whose build is running, which a refused text names; set before each build

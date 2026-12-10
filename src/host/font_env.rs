@@ -113,10 +113,46 @@ impl FontEnv {
         self.fallbacks.iter().find(|face| covers(face, text)).cloned()
     }
 
+    /// The regular face of the standard sans: the bundled Liberation Sans, the
+    /// caller's own, or none for an env without standard faces. It is the last
+    /// face to draw a character no fallback covers, so Greek, Cyrillic and Latin
+    /// Extended text needs no fallback of its own.
+    pub(crate) fn standard_sans(&self) -> Option<SansFace> {
+        match &self.standard {
+            #[cfg(all(feature = "pdfa", feature = "rendering"))]
+            StandardFaces::Bundled => {
+                let index = crate::host::font_embed::index_of("Helvetica")?;
+                crate::host::font_embed::shared(index).map(SansFace::Shared)
+            },
+            #[cfg(not(all(feature = "pdfa", feature = "rendering")))]
+            StandardFaces::Bundled => None,
+            StandardFaces::Custom { sans, .. } => sans.regular.clone().map(SansFace::Own),
+            StandardFaces::None => None,
+        }
+    }
+
     /// The first fallback whose cmap has a glyph for `c`.
     pub fn fallback_for(&self, c: char) -> Option<Arc<[u8]>> {
         let one = c.to_string();
         self.fallbacks.iter().find(|face| covers(face, &one)).cloned()
+    }
+}
+
+/// The regular face of the standard sans, as the env holds it.
+pub(crate) enum SansFace {
+    /// A bundled face, decoded once for the process.
+    Shared(Arc<Vec<u8>>),
+    /// A face of the caller's.
+    Own(Arc<[u8]>),
+}
+
+impl SansFace {
+    /// The face's bytes.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Shared(face) => face,
+            Self::Own(face) => face,
+        }
     }
 }
 
@@ -147,6 +183,23 @@ pub fn family_name(face: &[u8]) -> String {
         .filter(|n| n.name_id == ttf_parser::name_id::FAMILY && n.is_unicode())
         .find_map(|n| n.to_string())
         .unwrap_or_default()
+}
+
+/// The PostScript name a face gives itself (name record 6), or, when it has
+/// none, its family name without spaces: what a file that embeds the face
+/// names it by, behind the tag of its subset.
+pub fn postscript_name(face: &[u8]) -> Option<String> {
+    let parsed = ttf_parser::Face::parse(face, 0).ok()?;
+    let named = parsed
+        .names()
+        .into_iter()
+        .filter(|n| n.name_id == ttf_parser::name_id::POST_SCRIPT_NAME)
+        .find_map(|n| n.to_string())
+        .filter(|n| !n.is_empty());
+    named.or_else(|| {
+        let family: String = family_name(face).split_whitespace().collect();
+        (!family.is_empty()).then_some(family)
+    })
 }
 
 /// Whether the face has a glyph for every character of `text` that draws.

@@ -2991,9 +2991,27 @@ pub fn apply_page_op(builder: &mut DocumentBuilder, op: PageOp) -> Result<()> {
     match op {
         PageOp::Font(ref name, sz) => page.font(name, sz),
         PageOp::At(x, y) => page.at(x, y),
-        PageOp::Text(ref text) => page.text(text),
-        PageOp::Heading(level, ref text) => page.heading(level, text),
-        PageOp::Paragraph(ref text) => page.paragraph(text),
+        PageOp::Text(ref text) => {
+            let (font, size) = page.text_font();
+            crate::host::builder_fonts::check_text(text, &font, "text")?;
+            let routed = crate::host::builder_fonts::needs_fallback(text);
+            page.text(text);
+            if routed {
+                // The layout measured the text in the standard font.
+                page.set_last_text_width(crate::host::builder_fonts::text_width(text, &font, size));
+            }
+            &mut page
+        },
+        PageOp::Heading(level, ref text) => {
+            let (font, _) = page.text_font();
+            crate::host::builder_fonts::check_text(text, &font, "heading")?;
+            page.heading(level, text)
+        },
+        PageOp::Paragraph(ref text) => {
+            let (font, _) = page.text_font();
+            crate::host::builder_fonts::check_text(text, &font, "paragraph")?;
+            page.paragraph(text)
+        },
         PageOp::Space(pts) => page.space(pts),
         PageOp::HorizontalRule => page.horizontal_rule(),
         PageOp::Image { data, x, y, w, h, alt } => {
@@ -3179,10 +3197,20 @@ pub fn builder_add_a4_page(b: &mut DocumentBuilder) -> FluentPageBuilder<'_> { b
 /// Add a Letter-sized page and return a fluent page builder.
 pub fn builder_add_letter_page(b: &mut DocumentBuilder) -> FluentPageBuilder<'_> { b.page(PageSize::Letter) }
 /// Build the document and return the PDF bytes.
-pub fn builder_save(b: DocumentBuilder) -> Result<Vec<u8>> { b.build() }
+pub fn builder_save(mut b: DocumentBuilder) -> Result<Vec<u8>> {
+    crate::host::builder_fonts::set_building("save");
+    crate::writer::take_lost_chars();
+    let built = b.build();
+    crate::host::builder_fonts::fail_on_lost_text("save")?;
+    built
+}
 /// Build the document and write the PDF to a positioned writer.
-pub fn builder_save_to_writer(b: DocumentBuilder, writer: &mut impl crate::host::positioned_write::PositionedWrite) -> Result<()> {
-    b.build_to_writer(writer)
+pub fn builder_save_to_writer(mut b: DocumentBuilder, writer: &mut impl crate::host::positioned_write::PositionedWrite) -> Result<()> {
+    crate::host::builder_fonts::set_building("save");
+    crate::writer::take_lost_chars();
+    let built = b.build_to_writer(writer);
+    crate::host::builder_fonts::fail_on_lost_text("save")?;
+    built
 }
 
 #[cfg(all(test, not(feature = "extract")))]

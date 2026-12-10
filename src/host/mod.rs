@@ -23,6 +23,7 @@ mod engine_proofs;
 pub(crate) mod flat_extras_seam;
 pub mod caches;
 pub mod font_env;
+pub(crate) mod builder_fonts;
 pub mod heap;
 pub mod group_table;
 pub mod piece_budget;

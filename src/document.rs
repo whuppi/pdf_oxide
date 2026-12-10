@@ -32496,8 +32496,19 @@ mod tests {
     // gated behind the public-api feature.
     #[cfg(feature = "public-api")]
     // ── end pdf_manipulator patch ──
+    #[cfg(all(feature = "rendering", feature = "cjk-form-fonts"))]
     #[test]
     fn test_extract_words_adjacent_spans_merged() {
+        // The full-width parenthesis is outside the standard fonts' encoding, so
+        // the builder draws it from a fallback: the env holds the bundled CJK face.
+        let _lane = crate::host::engine_state::EngineState::new();
+        crate::host::font_env::install(crate::host::font_env::FontEnv::new(
+            crate::host::font_env::StandardFaces::Bundled,
+            Vec::new(),
+            vec![std::sync::Arc::from(crate::fonts::form_fallback::font_bytes(
+                crate::fonts::form_fallback::Fallback::Cjk,
+            ))],
+        ));
         // Build a minimal one-page PDF whose content stream places "Q" then "（"
         // as two consecutive Tj operations with no word space between them.
         // We build the PDF bytes manually so we control the exact glyph positions.

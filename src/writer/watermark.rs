@@ -36,6 +36,12 @@ use crate::geometry::Rect;
 use crate::object::{Object, ObjectRef};
 use std::collections::HashMap;
 
+// ── pdf_manipulator patch: a watermark's text the standard font cannot encode is drawn with the executor's fonts ──
+use super::content_stream::ContentStreamOp;
+
+use super::routed_field::RoutedStream;
+// ── end pdf_manipulator patch ──
+
 /// A Watermark annotation per PDF spec Section 12.5.6.22.
 ///
 /// Watermark annotations display text or graphics intended to appear
@@ -66,6 +72,9 @@ pub struct WatermarkAnnotation {
     flags: AnnotationFlags,
     /// Contents/comment
     contents: Option<String>,
+    // ── pdf_manipulator patch: the routed appearance of text the standard font lacks ──
+    routed: Option<RoutedStream>,
+    // ── end pdf_manipulator patch ──
 }
 
 /// Settings for FixedPrint behavior.
@@ -98,6 +107,7 @@ impl Default for WatermarkAnnotation {
             fixed_print: None,
             flags: AnnotationFlags::new(AnnotationFlags::PRINT | AnnotationFlags::READ_ONLY),
             contents: None,
+            routed: None,
         }
     }
 }
@@ -215,8 +225,73 @@ impl WatermarkAnnotation {
         self.rect
     }
 
+    // ── pdf_manipulator patch: a watermark's text the standard font cannot encode is drawn with the executor's fonts ──
+    /// Whether the text needs a face the standard font does not have.
+    pub(crate) fn needs_fallback(&self) -> bool {
+        crate::host::builder_fonts::needs_fallback(&self.text)
+    }
+
+    /// The operations of the appearance stream, text last as a `ShowText`.
+    fn appearance_operations(&self) -> Vec<ContentStreamOp> {
+        let mut operations = vec![ContentStreamOp::Raw("q".to_string())];
+        if self.opacity < 1.0 {
+            operations.push(ContentStreamOp::Raw("/GS0 gs".to_string()));
+        }
+        let cx = self.rect.width / 2.0;
+        let cy = self.rect.height / 2.0;
+        if self.rotation != 0.0 {
+            let rad = self.rotation.to_radians();
+            let (sin_r, cos_r) = (rad.sin(), rad.cos());
+            operations.push(ContentStreamOp::Raw(format!("1 0 0 1 {} {} cm", cx, cy)));
+            operations.push(ContentStreamOp::Raw(format!("{:.6} {:.6} {:.6} {:.6} 0 0 cm", cos_r, sin_r, -sin_r, cos_r)));
+            operations.push(ContentStreamOp::Raw(format!("1 0 0 1 {} {} cm", -cx, -cy)));
+        }
+        operations.push(ContentStreamOp::BeginText);
+        operations.push(ContentStreamOp::SetFont("F1".to_string(), self.font_size));
+        operations.push(ContentStreamOp::Raw(format!("{:.3} {:.3} {:.3} rg", self.color.0, self.color.1, self.color.2)));
+        // Centred by the width of the text in the faces that draw it.
+        let width = crate::host::builder_fonts::text_width(&self.text, &self.font_name, self.font_size);
+        let text_x = ((self.rect.width - width) / 2.0).max(0.0);
+        let text_y = ((self.rect.height - self.font_size) / 2.0).max(0.0);
+        operations.push(ContentStreamOp::MoveText(text_x, text_y));
+        operations.push(ContentStreamOp::ShowText(self.text.clone()));
+        operations.push(ContentStreamOp::EndText);
+        operations.push(ContentStreamOp::Raw("Q".to_string()));
+        operations
+    }
+
+    /// Routes the appearance's text to embedded fonts, before the fonts are
+    /// subset: each run records the glyphs it uses.
+    pub(crate) fn route(
+        &mut self,
+        router: &crate::host::builder_fonts::Router,
+        register: &mut dyn FnMut(usize, &str) -> crate::error::Result<(String, Vec<u16>)>,
+    ) -> crate::error::Result<()> {
+        let operations = router.route(self.appearance_operations(), register)?;
+        self.routed = Some(RoutedStream::new(operations));
+        Ok(())
+    }
+
+    /// Serializes the routed appearance with the subset fonts' remappers, and
+    /// keeps the font objects its resources must name.
+    pub(crate) fn finalize(
+        &mut self,
+        remappers: &HashMap<String, crate::fonts::GlyphRemapper>,
+        font_resources: &HashMap<String, Object>,
+    ) -> crate::error::Result<()> {
+        let Some(routed) = self.routed.as_mut() else { return Ok(()) };
+        routed.finalize(remappers, font_resources)?;
+        Ok(())
+    }
+    // ── end pdf_manipulator patch ──
+
     /// Build the appearance stream content for the watermark.
     fn build_appearance_stream(&self) -> Vec<u8> {
+        // ── pdf_manipulator patch: the routed appearance, when the text needed one ──
+        if let Some(content) = self.routed.as_ref().and_then(|r| r.content.as_ref()) {
+            return content.clone();
+        }
+        // ── end pdf_manipulator patch ──
         let mut stream = String::new();
 
         // Save graphics state
@@ -346,6 +421,13 @@ impl WatermarkAnnotation {
         f1.insert("Subtype".to_string(), Object::Name("Type1".to_string()));
         f1.insert("BaseFont".to_string(), Object::Name(self.font_name.clone()));
         font_dict.insert("F1".to_string(), Object::Dictionary(f1));
+        // ── pdf_manipulator patch: the embedded fonts a routed appearance shows ──
+        if let Some(routed) = self.routed.as_ref() {
+            for (name, font) in &routed.fonts {
+                font_dict.insert(name.clone(), font.clone());
+            }
+        }
+        // ── end pdf_manipulator patch ──
         resources.insert("Font".to_string(), Object::Dictionary(font_dict));
 
         // ExtGState for opacity

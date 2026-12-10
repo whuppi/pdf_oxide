@@ -43,6 +43,7 @@ mod incremental_wall;
 mod ext_gstate_lines;
 mod filter_readers;
 #[cfg(all(feature = "rendering", feature = "pdfa"))]
+mod builder_fonts;
 mod font_env;
 mod form_images;
 #[cfg(feature = "rendering")]

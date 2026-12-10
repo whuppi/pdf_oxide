@@ -13,6 +13,23 @@ use crate::layout::Color;
 use std::collections::HashMap;
 use std::io::Write;
 
+// ── pdf_manipulator patch: a character the standard font cannot write is recorded, so the host fails the build instead of shipping a `?` ──
+thread_local! {
+    /// The font the stream being written last selected.
+    static WRITING_FONT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// The characters a stream could not encode, each with the font it was
+    /// written in, since the host last took them.
+    static LOST_CHARS: std::cell::RefCell<Vec<(String, char)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Takes the characters the content streams written since the last call could
+/// not encode in their font, with the font of each. The standard fonts' encoding
+/// has no glyph for them and the stream holds a `?` in their place.
+pub(crate) fn take_lost_chars() -> Vec<(String, char)> {
+    LOST_CHARS.with(|lost| std::mem::take(&mut *lost.borrow_mut()))
+}
+// ── end pdf_manipulator patch ──
+
 /// Map an arbitrary requested font name (+ bold flag) to the Standard-14
 /// PostScript base-font name actually emitted by the `Tf` operator.
 ///
@@ -393,6 +410,18 @@ pub struct ContentStreamBuilder {
 }
 
 impl ContentStreamBuilder {
+    // ── pdf_manipulator patch: the host rewrites the text operations a page shows before the build ──
+    /// Replaces the operations with those `rewrite` returns for them.
+    pub(crate) fn rewrite_operations(
+        &mut self,
+        rewrite: impl FnOnce(Vec<ContentStreamOp>) -> Result<Vec<ContentStreamOp>>,
+    ) -> Result<()> {
+        let operations = std::mem::take(&mut self.operations);
+        self.operations = rewrite(operations)?;
+        Ok(())
+    }
+    // ── end pdf_manipulator patch ──
+
     /// Create a new content stream builder.
     pub fn new() -> Self {
         Self::default()
@@ -1495,7 +1524,10 @@ impl ContentStreamBuilder {
             ContentStreamOp::BeginText => write!(w, "BT"),
             ContentStreamOp::EndText => write!(w, "ET"),
             // ── pdf_manipulator patch: a name is written through escape_name ──
-            ContentStreamOp::SetFont(name, size) => write!(w, "/{} {} Tf", crate::host::name_bytes::escape_name(&name), size),
+            ContentStreamOp::SetFont(name, size) => {
+                WRITING_FONT.with(|font| *font.borrow_mut() = name.clone());
+                write!(w, "/{} {} Tf", crate::host::name_bytes::escape_name(&name), size)
+            },
             // ── end pdf_manipulator patch ──
             ContentStreamOp::MoveText(tx, ty) => write!(w, "{} {} Td", tx, ty),
             ContentStreamOp::SetTextMatrix(a, b, c, d, e, f) => {
@@ -1711,6 +1743,9 @@ impl ContentStreamBuilder {
             let b = match crate::fonts::encoding::unicode_to_winansi(cp) {
                 Some(b) => b,
                 None => {
+                    // ── pdf_manipulator patch: the loss is recorded; the host fails the build ──
+                    WRITING_FONT.with(|font| LOST_CHARS.with(|lost| lost.borrow_mut().push((font.borrow().clone(), ch))));
+                    // ── end pdf_manipulator patch ──
                     w.write_all(b"?")?;
                     continue;
                 },
