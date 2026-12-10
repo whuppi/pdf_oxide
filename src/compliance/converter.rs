@@ -225,6 +225,33 @@ pub enum ActionType {
     AddedLanguage,
 }
 
+// ── pdf_manipulator patch: the name an action goes by on the wire and in the Dart report ──
+impl ActionType {
+    /// The name the host reports this action by.
+    pub fn wire_name(&self) -> &'static str {
+        match self {
+            Self::AddedXmpMetadata => "xmpMetadata",
+            Self::AddedPdfaIdentification => "identification",
+            Self::AddedXmpExtensionSchema => "extensionSchema",
+            Self::EmbeddedFont => "font",
+            Self::AddedOutputIntent => "outputIntent",
+            Self::RemovedJavaScript => "javaScript",
+            Self::RemovedEncryption => "encryption",
+            Self::FlattenedTransparency => "transparency",
+            Self::RemovedEmbeddedFiles => "embeddedFiles",
+            Self::AddedStructure => "structure",
+            Self::FixedAnnotation => "annotation",
+            Self::RemovedActions => "actions",
+            Self::RewrotePdfaIdentification => "identificationRewrite",
+            Self::FixedGraphics => "graphics",
+            Self::FixedEmbeddedFile => "embeddedFile",
+            Self::RewroteFile => "fileRewrite",
+            Self::AddedLanguage => "language",
+        }
+    }
+}
+// ── end pdf_manipulator patch ──
+
 /// Error during conversion.
 #[derive(Debug, Clone)]
 pub struct ConversionError {

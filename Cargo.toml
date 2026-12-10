@@ -543,6 +543,9 @@ jpeg2000 = ["dep:hayro-jpeg2000"]
 # Page rendering to images (pure Rust via tiny-skia)
 rendering = [
     "dep:tiny-skia",
+    # Upstream's name, kept. Here it gates the shaping crate and the in-memory
+    # font database (`host/font_env.rs`) and nothing more: no source of the
+    # shipped path reads a font of the machine (tool/check_device_fonts.sh).
     "system-fonts",
     "dep:hayro-jbig2",
     "jpeg2000",
