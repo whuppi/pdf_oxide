@@ -1,49 +1,173 @@
-//! The faces a non-embedded standard text font is drawn with.
+//! The faces a non-embedded standard text font is drawn with, and the
+//! catalogue that names them.
 //!
-//! The twelve Liberation faces are compiled in brotli-compressed: a TrueType
-//! file takes 4.4 MB of the binary, its compressed form 1.9 MB. A face is
-//! decoded when a font needs it and dropped after its glyphs are cut out.
+//! The twelve Liberation faces are stored brotli-compressed: a TrueType file
+//! takes 4.4 MB, its compressed form 1.9 MB. The catalogue says, without
+//! loading a face, which face stands for a name (family, weight, style), the
+//! file it is kept in and the SHA-256 of that file.
+//!
+//! Where the stored files live depends on the target. A native engine has them
+//! compiled in. The web engine has none in its wasm: they are files beside the
+//! worker (`fonts/<file>`), fetched by a synchronous import the first time a
+//! face is needed, and checked against the catalogue's hash before they are
+//! used, so a wrong or short file is never decoded. A face is decoded when a
+//! font needs it and dropped after its glyphs are cut out; the face database
+//! of an env decodes a face once for the process, on its first use.
 
+use std::borrow::Cow;
 use std::io::Read;
+use std::sync::{Arc, OnceLock};
 
-/// The twelve standard text fonts and the compressed Liberation face that
-/// stands in for each. Helvetica, Times and Courier have the metrics of
-/// Liberation Sans, Serif and Mono, so a line keeps its width.
-const FACES: [(&str, &[u8]); 12] = [
-    ("Helvetica", include_bytes!("../../compliance/fonts/LiberationSans-Regular.ttf.br")),
-    ("Helvetica-Bold", include_bytes!("../../compliance/fonts/LiberationSans-Bold.ttf.br")),
-    ("Helvetica-Oblique", include_bytes!("../../compliance/fonts/LiberationSans-Italic.ttf.br")),
-    (
-        "Helvetica-BoldOblique",
-        include_bytes!("../../compliance/fonts/LiberationSans-BoldItalic.ttf.br"),
-    ),
-    ("Times-Roman", include_bytes!("../../compliance/fonts/LiberationSerif-Regular.ttf.br")),
-    ("Times-Bold", include_bytes!("../../compliance/fonts/LiberationSerif-Bold.ttf.br")),
-    ("Times-Italic", include_bytes!("../../compliance/fonts/LiberationSerif-Italic.ttf.br")),
-    (
-        "Times-BoldItalic",
-        include_bytes!("../../compliance/fonts/LiberationSerif-BoldItalic.ttf.br"),
-    ),
-    ("Courier", include_bytes!("../../compliance/fonts/LiberationMono-Regular.ttf.br")),
-    ("Courier-Bold", include_bytes!("../../compliance/fonts/LiberationMono-Bold.ttf.br")),
-    ("Courier-Oblique", include_bytes!("../../compliance/fonts/LiberationMono-Italic.ttf.br")),
-    (
-        "Courier-BoldOblique",
-        include_bytes!("../../compliance/fonts/LiberationMono-BoldItalic.ttf.br"),
-    ),
+/// Which family a face belongs to: the class a name falls into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FaceClass {
+    /// Liberation Sans, the metrics of Helvetica and Arial.
+    Sans,
+    /// Liberation Serif, the metrics of Times.
+    Serif,
+    /// Liberation Mono, the metrics of Courier.
+    Mono,
+}
+
+/// One shipped face, as the catalogue knows it before it is loaded.
+#[derive(Debug)]
+pub(crate) struct FaceInfo {
+    /// The standard font it stands for: its `/BaseFont`.
+    pub name: &'static str,
+    /// The file it is kept in, brotli-compressed, beside the worker on web.
+    pub file: &'static str,
+    /// The family name the face gives itself.
+    pub family: &'static str,
+    /// The class of the font names it answers.
+    pub class: FaceClass,
+    /// Whether it is the bold weight.
+    pub bold: bool,
+    /// Whether it is the italic style.
+    pub italic: bool,
+    /// The SHA-256 of the stored file, in lower-case hex.
+    pub sha256: &'static str,
+    /// The size of the stored file in bytes.
+    pub stored_bytes: usize,
+}
+
+const fn face(
+    name: &'static str,
+    file: &'static str,
+    family: &'static str,
+    class: FaceClass,
+    (bold, italic): (bool, bool),
+    stored_bytes: usize,
+    sha256: &'static str,
+) -> FaceInfo {
+    FaceInfo { name, file, family, class, bold, italic, sha256, stored_bytes }
+}
+
+/// The twelve standard text fonts and the Liberation face that stands in for
+/// each. Helvetica, Times and Courier have the metrics of Liberation Sans,
+/// Serif and Mono, so a line keeps its width. The test below proves every row
+/// against the file it names.
+pub(crate) const CATALOGUE: [FaceInfo; 12] = [
+    face("Helvetica", "LiberationSans-Regular.ttf.br", "Liberation Sans", FaceClass::Sans, (false, false), 169061, "085d296741389387c1c384832082d2496f13ff693dc6e0dfd56508bd9f07dc37"),
+    face("Helvetica-Bold", "LiberationSans-Bold.ttf.br", "Liberation Sans", FaceClass::Sans, (true, false), 170316, "8d97bd03eb3bdca6c17ac608f29bd3c2fcdb02fd0f040241b815f910d8203cfb"),
+    face("Helvetica-Oblique", "LiberationSans-Italic.ttf.br", "Liberation Sans", FaceClass::Sans, (false, true), 176566, "9b228f0a1567282ec76daad35e5740541d1c2eae056f9669a5136eade1ef517c"),
+    face("Helvetica-BoldOblique", "LiberationSans-BoldItalic.ttf.br", "Liberation Sans", FaceClass::Sans, (true, true), 174207, "c020065b0b1c336dd977b82f4bcd8fb8e003a0d86186d2dec6db8d8f48b9362d"),
+    face("Times-Roman", "LiberationSerif-Regular.ttf.br", "Liberation Serif", FaceClass::Serif, (false, false), 173370, "10176ab87a37bd407757170b42e7aff40bd383f2ed18e6db18132888beca1616"),
+    face("Times-Bold", "LiberationSerif-Bold.ttf.br", "Liberation Serif", FaceClass::Serif, (true, false), 166862, "a65c99fe3b7e2b1fd91981f372e695200132a5015221707cf207120988e5ba20"),
+    face("Times-Italic", "LiberationSerif-Italic.ttf.br", "Liberation Serif", FaceClass::Serif, (false, true), 175187, "bf9c68c97c3c5ad4bbbf6ed28873182dde8fdd95e0900550e5eb366f94788481"),
+    face("Times-BoldItalic", "LiberationSerif-BoldItalic.ttf.br", "Liberation Serif", FaceClass::Serif, (true, true), 175277, "f530f5b17b5cfde833c8356715be9345d1f728eb1087a2411069153be7cd4fd4"),
+    face("Courier", "LiberationMono-Regular.ttf.br", "Liberation Mono", FaceClass::Mono, (false, false), 147255, "49770ba3234d7e7f5c4efc8e5eb791a9b904cf56b9f1f931216794f5673d6218"),
+    face("Courier-Bold", "LiberationMono-Bold.ttf.br", "Liberation Mono", FaceClass::Mono, (true, false), 144696, "c396ad2f46a248f3010acc94ae1d5cc99a5a263f52eab3e4e05e54a84c2d1c5f"),
+    face("Courier-Oblique", "LiberationMono-Italic.ttf.br", "Liberation Mono", FaceClass::Mono, (false, true), 137044, "303f9584c503e795fce6611fdae0d052710f927840cd8d0adf52a348d8d9dcb5"),
+    face("Courier-BoldOblique", "LiberationMono-BoldItalic.ttf.br", "Liberation Mono", FaceClass::Mono, (true, true), 139423, "3d8b370b3cd2bcbd09b2ae4231ebec9f9973ee3321be392b5e02b767da3bd02b"),
 ];
+
+/// The stored files of a native engine, in catalogue order.
+#[cfg(not(target_arch = "wasm32"))]
+const STORED: [&[u8]; 12] = [
+    include_bytes!("../../compliance/fonts/LiberationSans-Regular.ttf.br"),
+    include_bytes!("../../compliance/fonts/LiberationSans-Bold.ttf.br"),
+    include_bytes!("../../compliance/fonts/LiberationSans-Italic.ttf.br"),
+    include_bytes!("../../compliance/fonts/LiberationSans-BoldItalic.ttf.br"),
+    include_bytes!("../../compliance/fonts/LiberationSerif-Regular.ttf.br"),
+    include_bytes!("../../compliance/fonts/LiberationSerif-Bold.ttf.br"),
+    include_bytes!("../../compliance/fonts/LiberationSerif-Italic.ttf.br"),
+    include_bytes!("../../compliance/fonts/LiberationSerif-BoldItalic.ttf.br"),
+    include_bytes!("../../compliance/fonts/LiberationMono-Regular.ttf.br"),
+    include_bytes!("../../compliance/fonts/LiberationMono-Bold.ttf.br"),
+    include_bytes!("../../compliance/fonts/LiberationMono-Italic.ttf.br"),
+    include_bytes!("../../compliance/fonts/LiberationMono-BoldItalic.ttf.br"),
+];
+
+/// The catalogue index of the standard text font `base_font` (a subset tag,
+/// six capital letters and `+`, is ignored). Symbol, ZapfDingbats and every
+/// other name have none.
+pub(crate) fn index_of(base_font: &str) -> Option<usize> {
+    let name = strip_subset_tag(base_font);
+    CATALOGUE.iter().position(|face| face.name == name)
+}
+
+/// The stored (compressed) file of the face at `index`. On web it is fetched
+/// from beside the worker and refused unless it is the catalogue's file.
+fn stored(index: usize) -> Option<Cow<'static, [u8]>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    return Some(Cow::Borrowed(STORED[index]));
+    #[cfg(target_arch = "wasm32")]
+    {
+        use sha2::{Digest, Sha256};
+        let info = &CATALOGUE[index];
+        let bytes = crate::host::wasm::js_faces::fetch(info.file)?;
+        let hex: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+        if bytes.len() != info.stored_bytes || hex != info.sha256 {
+            log::warn!("{}: not the file the catalogue lists", info.file);
+            return None;
+        }
+        Some(Cow::Owned(bytes))
+    }
+}
+
+/// The TrueType file of the face at `index`, decoded. `None` when the stored
+/// file is missing (web) or does not decode.
+fn decode(index: usize) -> Option<Vec<u8>> {
+    let stored = stored(index)?;
+    let mut face = Vec::new();
+    // The bytes are ours and proved at every build by the test below; a
+    // stream that does not decode is a face this build does not have.
+    brotli::Decompressor::new(&*stored, 4096).read_to_end(&mut face).ok()?;
+    Some(face)
+}
 
 /// The face that stands in for a standard text font, by its `/BaseFont`
 /// (a subset tag, six capital letters and `+`, is ignored): the TrueType file,
 /// decoded. Symbol, ZapfDingbats and every other name have no stand-in here.
 pub(crate) fn standard_text_face(base_font: &str) -> Option<Vec<u8>> {
-    let name = strip_subset_tag(base_font);
-    let (_, stored) = FACES.iter().find(|(face, _)| *face == name)?;
-    let mut face = Vec::new();
-    // The bytes are ours and proved at every build by the test below; a
-    // stream that does not decode is a face this build does not have.
-    brotli::Decompressor::new(*stored, 4096).read_to_end(&mut face).ok()?;
-    Some(face)
+    decode(index_of(base_font)?)
+}
+
+/// The face at `index`, decoded once for the process and shared by every env
+/// that holds it. Built outside the count of the lane that asked first, since
+/// it serves every lane. `None` when it cannot be loaded; a later call tries
+/// again.
+pub(crate) fn shared(index: usize) -> Option<Arc<Vec<u8>>> {
+    static DECODED: [OnceLock<Arc<Vec<u8>>>; 12] = [const { OnceLock::new() }; 12];
+    if let Some(face) = DECODED[index].get() {
+        return Some(face.clone());
+    }
+    #[cfg(test)]
+    DECODES.with(|n| n.set(n.get() + 1));
+    let face = crate::host::heap::process_owned(|| decode(index).map(Arc::new))?;
+    Some(DECODED[index].get_or_init(|| face).clone())
+}
+
+#[cfg(test)]
+thread_local! {
+    static DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many faces this thread has decoded for [`shared`], as proof that a
+/// face is read when something draws with it and not before.
+#[cfg(test)]
+pub(crate) fn decodes_by_this_thread() -> usize {
+    DECODES.with(std::cell::Cell::get)
 }
 
 fn strip_subset_tag(name: &str) -> &str {
@@ -105,6 +229,59 @@ mod tests {
         }
     }
 
+    /// Every row of the catalogue is true of the file it names and of the
+    /// face inside it: the hash and size of the stored file, the name, family,
+    /// weight and style the face gives itself. The web engine trusts the
+    /// catalogue to pick and to verify a file it has never seen.
+    #[test]
+    fn every_catalogue_row_is_true_of_its_file() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/compliance/fonts");
+        assert_eq!(CATALOGUE.len(), TWELVE.len());
+        for (info, (name, _)) in CATALOGUE.iter().zip(TWELVE) {
+            assert_eq!(info.name, name);
+            let stored = std::fs::read(dir.join(info.file)).unwrap_or_else(|e| panic!("{}: {e}", info.file));
+            assert_eq!(stored.len(), info.stored_bytes, "{}: size", info.file);
+            assert_eq!(hex(&Sha256::digest(&stored)), info.sha256, "{}: sha256", info.file);
+
+            let face = standard_text_face(info.name).unwrap();
+            let parsed = ttf_parser::Face::parse(&face, 0).unwrap();
+            let family = parsed
+                .names()
+                .into_iter()
+                .find(|n| n.name_id == ttf_parser::name_id::FAMILY && n.is_unicode())
+                .and_then(|n| n.to_string())
+                .unwrap();
+            assert_eq!(family, info.family, "{}: family", info.file);
+            assert_eq!(parsed.is_bold(), info.bold, "{}: bold", info.file);
+            assert_eq!(parsed.is_italic(), info.italic, "{}: italic", info.file);
+            assert_eq!(parsed.is_monospaced(), info.class == FaceClass::Mono, "{}: monospaced", info.file);
+            let class = if info.family.ends_with("Sans") {
+                FaceClass::Sans
+            } else if info.family.ends_with("Serif") {
+                FaceClass::Serif
+            } else {
+                FaceClass::Mono
+            };
+            assert_eq!(class, info.class, "{}: class", info.file);
+        }
+    }
+
+    /// The directory holds the twelve stored files and nothing else the web
+    /// build would have to ship or forget.
+    #[test]
+    fn the_catalogue_names_every_stored_file() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/compliance/fonts");
+        let mut on_disk: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.ends_with(".br"))
+            .collect();
+        on_disk.sort();
+        let mut listed: Vec<String> = CATALOGUE.iter().map(|f| f.file.to_string()).collect();
+        listed.sort();
+        assert_eq!(on_disk, listed);
+    }
+
     #[test]
     fn symbol_zapf_and_other_names_do_not() {
         for name in [
@@ -122,13 +299,21 @@ mod tests {
     }
 
     /// The twelve faces take under 2.1 MB of the binary, 2.4 MB less than the
-    /// TrueType files they stand for. The binary of every engine that embeds
-    /// them (a web user downloads it) carries what is compiled in here.
+    /// TrueType files they stand for. The binary of a native engine carries
+    /// what is compiled in here; a web engine carries none of it.
     /// No Dart battery can observe this: the embedded fonts are the same
     /// bytes either way, and only the engine's own table knows what it holds.
     #[test]
     fn the_compiled_in_faces_stay_under_two_megabytes_and_a_tenth() {
-        let compiled: usize = FACES.iter().map(|(_, stored)| stored.len()).sum();
+        let compiled: usize = STORED.iter().map(|stored| stored.len()).sum();
         assert!(compiled < 2_100_000, "the faces take {compiled} bytes of the binary");
+    }
+
+    /// A face is decoded once for the process, however many envs ask.
+    #[test]
+    fn a_shared_face_is_decoded_once() {
+        let a = shared(0).unwrap();
+        let b = shared(0).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
     }
 }

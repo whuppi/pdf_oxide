@@ -148,7 +148,10 @@ fn cached_font_bytes(
     crate::host::heap::process_owned(|| {
         let mut result: Option<(Arc<Vec<u8>>, u32)> = None;
         db.with_face_data(id, |data, index| {
-            result = Some((Arc::new(data.to_vec()), index));
+            // No data is a face that could not be loaded: nothing to cache.
+            if !data.is_empty() {
+                result = Some((Arc::new(data.to_vec()), index));
+            }
         });
         if let Some(ref entry) = result {
             let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -956,7 +959,12 @@ impl TextRasterizer {
             crate::host::caches::with(|e| e.note_font(pdf_font_name, None));
             return None;
         };
-        let (data, index) = cached_font_bytes(id, &self.fontdb)?;
+        let Some((data, index)) = cached_font_bytes(id, &self.fontdb) else {
+            // The face is in the env but its bytes could not be had.
+            log::warn!("The face for '{}' could not be loaded", pdf_font_name);
+            crate::host::caches::with(|e| e.note_font(pdf_font_name, None));
+            return None;
+        };
         let family = self.fontdb.face(id).and_then(|f| f.families.first().map(|(n, _)| n.as_str()));
         crate::host::caches::with(|e| e.note_font(pdf_font_name, family));
         Some((id, data, index))

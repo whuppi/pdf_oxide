@@ -167,7 +167,10 @@ impl Blocks {
         // fetched: the next try starts at `pos` itself, as a reader that
         // keeps no alignment would.
         for _ in 0..2 {
-            let count = self.window.min((length - start) as usize);
+            // The remaining length is a u64 and is narrowed only after it is
+            // bounded by the window: on wasm32 a usize is 32 bits, and a source
+            // 4 GiB and a few KiB long has a few KiB left to a narrowing cast.
+            let count = (self.window as u64).min(length - start) as usize;
             let mut block = self.take();
             let got = fetch(start, count, &mut block.data[..count])?;
             if got < count && start + (got as u64) < length {

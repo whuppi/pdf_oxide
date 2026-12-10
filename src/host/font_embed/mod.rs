@@ -16,6 +16,9 @@ mod retrofit;
 mod sfnt;
 mod usage;
 
-pub(crate) use faces::standard_text_face;
+#[allow(unused_imports)]
+pub(crate) use faces::{index_of, shared, standard_text_face, FaceClass, CATALOGUE};
+#[cfg(test)]
+pub(crate) use faces::decodes_by_this_thread;
 pub(crate) use retrofit::{codes_from, retrofit, Codes, Retrofit};
 pub(crate) use usage::drawn_codes;

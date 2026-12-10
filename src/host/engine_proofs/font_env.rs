@@ -194,3 +194,21 @@ fn a_face_names_its_family() {
     assert_eq!(font_env::family_name(&face("Courier-Bold")), "Liberation Mono");
     assert_eq!(font_env::family_name(b"not a font"), "");
 }
+
+/// The bundled database is built from the catalogue and reads no face: a
+/// face is decoded when something first draws with it. An eager database
+/// would decode all twelve, and on the web fetch all twelve files, for one
+/// line of Helvetica.
+#[test]
+fn the_bundled_database_reads_a_face_only_when_something_draws_with_it() {
+    use crate::host::font_embed::decodes_by_this_thread;
+    let _lane = EngineState::new();
+    let before = decodes_by_this_thread();
+    let db = font_env::current().db();
+    assert_eq!(db.faces().count(), 12);
+    assert_eq!(decodes_by_this_thread(), before, "building the database decoded a face");
+    let drawn = ink();
+    assert!(drawn > 500, "the bundled sans drew {drawn} pixels");
+    let decoded = decodes_by_this_thread() - before;
+    assert!(decoded <= 1, "a line of one font decoded {decoded} faces");
+}

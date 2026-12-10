@@ -2063,7 +2063,10 @@ fn load_env_font_bytes(font_name: &str) -> Option<Vec<u8>> {
     let id = db.resolve_exact(font_name)?;
     let mut result: Option<Vec<u8>> = None;
     db.with_face_data(id, |data, _index| {
-        result = Some(data.to_vec());
+        // No data is a face that could not be loaded.
+        if !data.is_empty() {
+            result = Some(data.to_vec());
+        }
     });
     result
 }

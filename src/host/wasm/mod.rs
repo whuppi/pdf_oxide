@@ -4,9 +4,11 @@
 //! Provides JS-callback-based I/O for the WASM path. The native path
 //! uses `host::native` instead (condvar-based I/O).
 //!
+//! - `js_faces` — the shipped faces, fetched as files beside the worker
 //! - `js_reader` — Read+Seek via JS callback (O(1)-memory source I/O)
 //! - `js_writer` — Write+Seek via JS callback (O(1)-memory output I/O)
 
+pub mod js_faces;
 pub mod js_reader;
 pub mod js_writer;
 
