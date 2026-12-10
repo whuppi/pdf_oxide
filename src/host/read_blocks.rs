@@ -170,7 +170,7 @@ impl Blocks {
         // fetched: the next try starts at `pos` itself, as a reader that
         // keeps no alignment would.
         for _ in 0..2 {
-            let count = self.window.min((length - start) as usize);
+            let count = count_for(self.window, length - start);
             let mut block = self.take();
             let got = fetch(start, count, &mut block.data[..count])?;
             if got < count && start + (got as u64) < length {
@@ -192,6 +192,16 @@ impl Drop for Blocks {
     fn drop(&mut self) {
         self.budget.fetch_sub(self.reserved, Ordering::Relaxed);
     }
+}
+
+/// How many bytes a block asks the source for: the window, or what is left of
+/// the source when that is less. What is left is compared as a `u64` and a
+/// value too big for the word is bigger than any window: narrowing it first
+/// wraps, and on a 32-bit word a source with 4 GiB and 4 KiB left would ask for
+/// 4 KiB. Generic over the word so a test on any platform can stand a narrow
+/// one in for `usize`.
+fn count_for<W: Copy + Ord + TryFrom<u64>>(window: W, remaining: u64) -> W {
+    W::try_from(remaining).map_or(window, |left| left.min(window))
 }
 
 /// The largest power of two that is at most `n` (0 for 0).
@@ -392,6 +402,39 @@ mod tests {
         }
         assert_eq!(reserved(), 0);
         assert_eq!(Plan::native(16), first, "the plan of a job after three hundred jobs");
+    }
+
+    /// What a block asks for is the window or what is left, whichever is less,
+    /// for every length around the largest value of every word: 8, 16, 32 and
+    /// the platform's own. Narrowing what is left before comparing it wraps a
+    /// source that passes the word by a little to a small count (4 GiB and 4 KiB
+    /// on a 32-bit word asked for 4 KiB), and the narrow words here are what
+    /// every platform has of that. The wrapped answer is shown to be wrong at
+    /// those lengths, so the test cannot pass without the bound.
+    #[test]
+    fn a_block_asks_for_the_window_or_what_is_left_at_every_length_around_a_word() {
+        fn check<W>(window: W, max: u64, widen: impl Fn(W) -> u64)
+        where
+            W: Copy + Ord + TryFrom<u64>,
+        {
+            let w = widen(window);
+            let past = |by: u64| max.saturating_add(by);
+            let lengths = [0, 1, w - 1, w, w + 1, max - 1, max, past(1), past(w), past(4096 + 1), past(max / 2 + 5), u64::MAX];
+            for remaining in lengths {
+                let want = w.min(remaining);
+                assert_eq!(widen(count_for(window, remaining)), want, "window {w}, {remaining} left");
+            }
+        }
+        check::<u8>(200, u64::from(u8::MAX), u64::from);
+        check::<u16>(4096, u64::from(u16::MAX), u64::from);
+        check::<u32>(64 * 1024, u64::from(u32::MAX), u64::from);
+        check::<usize>(1 << 20, usize::MAX as u64, |w| w as u64);
+
+        // The narrowing it replaces gives the wrong count where a source passes the word.
+        let wrapped = |window: u32, remaining: u64| window.min(remaining as u32);
+        assert_eq!(wrapped(64 * 1024, (1 << 32) + 4096), 4096, "the wrap that asked for 4 KiB");
+        assert_eq!(count_for(64 * 1024u32, (1 << 32) + 4096), 64 * 1024);
+        assert_ne!(wrapped(64 * 1024, (1 << 32) + 4096), count_for(64 * 1024u32, (1 << 32) + 4096));
     }
 
     #[test]
