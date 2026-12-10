@@ -287,29 +287,29 @@ mod database {
             let (mut sans, mut serif, mut mono) = (Vec::new(), Vec::new(), Vec::new());
             match &env.standard {
                 StandardFaces::Bundled => {
-                    for (names, into) in [
-                        (
-                            ["Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique"],
-                            &mut sans,
-                        ),
-                        (["Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic"], &mut serif),
-                        (["Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique"], &mut mono),
-                    ] {
-                        for (name, (bold, italic)) in
-                            names.iter().zip([(false, false), (true, false), (false, true), (true, true)])
-                        {
-                            // The faces ship with the build that embeds them
-                            // (`pdfa`); a render-only build draws no standard font.
-                            #[cfg(all(feature = "pdfa", feature = "rendering"))]
-                            if let Some(face) = bundled_face(name) {
-                                for mut entry in load(&mut db, &face) {
-                                    entry.bold = bold;
-                                    entry.italic = italic;
-                                    into.push(entry);
-                                }
-                            }
-                            #[cfg(not(all(feature = "pdfa", feature = "rendering")))]
-                            let _ = (name, bold, italic, &mut *into);
+                    // The faces ship with the build that embeds them
+                    // (`pdfa`); a render-only build draws no standard font.
+                    // The database holds the catalogue's rows, not the faces:
+                    // a face is read when something first draws with it.
+                    #[cfg(all(feature = "pdfa", feature = "rendering"))]
+                    for (index, info) in crate::host::font_embed::CATALOGUE.iter().enumerate() {
+                        use crate::host::font_embed::FaceClass;
+                        let id = db.push_face_info(fontdb::FaceInfo {
+                            id: fontdb::ID::dummy(),
+                            source: fontdb::Source::Binary(Arc::new(LazyFace::new(index))),
+                            index: 0,
+                            families: vec![(info.family.to_string(), fontdb::Language::English_UnitedStates)],
+                            post_script_name: info.file.trim_end_matches(".ttf.br").to_string(),
+                            style: if info.italic { fontdb::Style::Italic } else { fontdb::Style::Normal },
+                            weight: fontdb::Weight(if info.bold { 700 } else { 400 }),
+                            stretch: fontdb::Stretch::Normal,
+                            monospaced: info.class == FaceClass::Mono,
+                        });
+                        let entry = Entry { id, bold: info.bold, italic: info.italic };
+                        match info.class {
+                            FaceClass::Sans => sans.push(entry),
+                            FaceClass::Serif => serif.push(entry),
+                            FaceClass::Mono => mono.push(entry),
                         }
                     }
                 },
@@ -398,28 +398,35 @@ mod database {
         }
     }
 
-    /// The bundled faces, decoded: compiled in compressed, constant for the
-    /// process, so they are decoded once and every env's database copies them.
+    /// The data of a bundled face for the face database: the face is decoded
+    /// the first time something reads it, once for the process, and the
+    /// database holds this handle instead. An empty slice means the face could
+    /// not be loaded (a web engine whose file is missing); nothing is
+    /// remembered of that, so the next read tries again.
     #[cfg(all(feature = "pdfa", feature = "rendering"))]
-    fn bundled_face(name: &str) -> Option<Arc<Vec<u8>>> {
-        static FACES: OnceLock<HashMap<&'static str, Arc<Vec<u8>>>> = OnceLock::new();
-        FACES
-            .get_or_init(|| {
-                crate::host::heap::process_owned(|| {
-                    [
-                        "Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique",
-                        "Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic",
-                        "Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique",
-                    ]
-                    .into_iter()
-                    .filter_map(|n| {
-                        crate::host::font_embed::standard_text_face(n).map(|f| (n, Arc::new(f)))
-                    })
-                    .collect()
-                })
-            })
-            .get(name)
-            .cloned()
+    struct LazyFace {
+        index: usize,
+        data: OnceLock<Arc<Vec<u8>>>,
+    }
+
+    #[cfg(all(feature = "pdfa", feature = "rendering"))]
+    impl LazyFace {
+        fn new(index: usize) -> Self {
+            Self { index, data: OnceLock::new() }
+        }
+    }
+
+    #[cfg(all(feature = "pdfa", feature = "rendering"))]
+    impl AsRef<[u8]> for LazyFace {
+        fn as_ref(&self) -> &[u8] {
+            if let Some(face) = self.data.get() {
+                return face;
+            }
+            match crate::host::font_embed::shared(self.index) {
+                Some(face) => self.data.get_or_init(|| face),
+                None => &[],
+            }
+        }
     }
 
     /// The database of an env that holds the bundled faces and nothing else:

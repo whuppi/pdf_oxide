@@ -16,7 +16,6 @@ src/host/bridge_api.rs::SOURCE_FAILURE  thread  the message of the first read th
 src/host/caches.rs::DEFAULT  upstream-binding  the EngineCaches used when none is installed: the python, ffi and wasm.rs bindings and upstream tests; an executor always installs its own
 src/host/caches.rs::INSTALLED  executor  the pointer to the EngineCaches the current executor thread installed
 src/host/file_facts.rs::LEXICAL  thread  the rules the tokens one thread read since the last `take` broke; emptied by `take`
-src/host/font_embed/faces.rs::DECODED  machine  the bundled Liberation faces, each decoded once on first draw and read only
 src/host/plain_metadata.rs::ACTIVE  thread  whether the save on this thread keeps the metadata stream unfiltered; set by the save's guard, cleared when it drops
 src/host/heap.rs::MINE  executor  what the current thread holds and its peak
 src/host/heap.rs::OWNED  executor  how many process-owned calls the current thread is inside
@@ -32,8 +31,8 @@ src/python.rs::PYO3_LOG_RESET_HANDLE  upstream-binding  the Python logging handl
 src/rendering/band.rs::FILLS  thread  a count of the fills one thread handed to the rasteriser, compared around a drawing and reset when a lane starts
 src/rendering/page_renderer.rs::EMPTY  machine  an empty set of layer names, a constant
 src/rendering/page_renderer.rs::GRAY_FALLBACK  machine  the name object DeviceGray, a constant
+src/host/font_embed/faces.rs::DECODED  machine  the twelve shipped faces decoded from their stored files, each constant for the process and decoded on first use; built in heap::process_owned
 src/host/font_env.rs::DB  machine  the face database of an env that holds the bundled faces alone, the same for every executor, built once; built in heap::process_owned
-src/host/font_env.rs::FACES  machine  the twelve bundled faces decoded from the compiled-in brotli, constant for the process, decoded once; built in heap::process_owned
 src/host/font_env.rs::SERIAL  machine  a counter that names each font env's face database, so the caches below never mix the faces of two envs
 src/rendering/text_rasterizer.rs::BUNDLED_FACES  machine  the bundled Liberation faces parsed, each once on first draw and read only
 src/rendering/text_rasterizer.rs::FACE_CACHE  machine  parsed faces of the font envs, keyed by the env's serial, under a byte budget; inserts run in heap::process_owned

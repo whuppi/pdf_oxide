@@ -5,8 +5,8 @@
 //!
 //! A PDF that names Helvetica, Times or Courier without embedding a program
 //! relies on the reader to have it. The renderer draws it with a Liberation
-//! face of the same metrics (`faces`) when the machine gives none. PDF/A
-//! forbids the reliance, so the converter gives such a font a program of its
+//! face of the same metrics (`faces`) unless `PdfConfig.fonts` names a face
+//! for it. PDF/A forbids the reliance, so the converter gives such a font a program of its
 //! own: the glyphs its encoding names, cut from the same faces, written as a
 //! simple TrueType font (`retrofit`) whose codes are mapped by a Macintosh
 //! Roman cmap (`sfnt`). A font whose contents draw a code its encoding names
@@ -22,7 +22,7 @@ mod usage;
 
 #[cfg(feature = "pdfa")]
 pub(crate) use faces::standard_text_face;
-pub(crate) use faces::{class_of, index_for_name, shared, style_of, FaceClass};
+pub(crate) use faces::{class_of, index_for_name, index_of, shared, style_of, FaceClass, CATALOGUE};
 #[cfg(test)]
 pub(crate) use faces::{decodes_by_this_thread, TWELVE};
 #[cfg(feature = "pdfa")]
