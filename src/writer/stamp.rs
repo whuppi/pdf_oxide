@@ -129,6 +129,11 @@ impl StampAnnotation {
         .build()
     }
 
+    /// The label the stamp shows.
+    pub(crate) fn label(&self) -> String {
+        self.display_label()
+    }
+
     /// Display label: camel-case PDF name split into words + uppercased
     /// ("NotApproved" → "NOT APPROVED"), matching the convention of
     /// viewer-synthesized standard stamps.

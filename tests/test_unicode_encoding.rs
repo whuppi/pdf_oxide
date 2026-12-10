@@ -215,22 +215,17 @@ fn metadata_with_cjk_title_uses_utf16be_bom() {
 }
 
 #[test]
-fn content_stream_chars_above_ff_replaced_with_question_mark() {
-    // Characters above U+00FF in base-14 font context cannot be represented
-    // in WinAnsiEncoding and should be substituted with '?' (0x3F), not
-    // written as raw UTF-8 bytes.
+fn content_stream_chars_above_ff_fail_the_build_with_the_font_and_the_characters() {
+    // Characters above U+00FF in a base-14 font cannot be represented in
+    // WinAnsiEncoding. With no fallback covering them the build fails naming
+    // the font and the characters; it writes neither a `?` nor raw UTF-8 bytes.
     let mut builder = DocumentBuilder::new();
     builder.a4_page().at(72.0, 700.0).text("中文").done();
 
-    let pdf_bytes = builder.build().expect("build should succeed");
-
-    // UTF-8 encoding of 中 is 0xE4 0xB8 0xAD — this multi-byte sequence must not appear
-    let utf8_zhong: &[u8] = &[0xE4, 0xB8, 0xAD];
-    fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
-        haystack.windows(needle.len()).any(|w| w == needle)
+    match builder.build() {
+        Err(pdf_oxide::error::Error::FontMissing { sample_text, .. }) => {
+            assert_eq!(sample_text, "中文");
+        },
+        other => panic!("expected FontMissing, got {:?}", other.map(|b| b.len())),
     }
-    assert!(
-        !contains_subslice(&pdf_bytes, utf8_zhong),
-        "Raw UTF-8 bytes for '中' found in PDF — write_escaped_string bug"
-    );
 }

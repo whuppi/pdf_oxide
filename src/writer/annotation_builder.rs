@@ -853,6 +853,49 @@ impl AnnotationBuilder {
         self.annotations.is_empty()
     }
 
+    // ── pdf_manipulator patch: the writer routes a free text's text before the fonts are subset ──
+    /// Runs `visit` on each free text annotation of the page.
+    pub(crate) fn for_each_free_text(
+        &mut self,
+        mut visit: impl FnMut(&mut super::freetext::FreeTextAnnotation) -> crate::error::Result<()>,
+    ) -> crate::error::Result<()> {
+        for annotation in &mut self.annotations {
+            if let Annotation::FreeText(free) = annotation {
+                visit(free)?;
+            }
+        }
+        Ok(())
+    }
+    // ── end pdf_manipulator patch ──
+
+    // ── pdf_manipulator patch: the writer refuses a stamp label no font draws ──
+    /// The labels of the page's stamps.
+    pub(crate) fn stamp_labels(&self) -> Vec<String> {
+        self.annotations
+            .iter()
+            .filter_map(|a| match a {
+                Annotation::Stamp(stamp) => Some(stamp.label()),
+                _ => None,
+            })
+            .collect()
+    }
+    // ── end pdf_manipulator patch ──
+
+    // ── pdf_manipulator patch: the writer routes a watermark's text before the fonts are subset ──
+    /// Runs `visit` on each watermark of the page.
+    pub(crate) fn for_each_watermark(
+        &mut self,
+        mut visit: impl FnMut(&mut WatermarkAnnotation) -> crate::error::Result<()>,
+    ) -> crate::error::Result<()> {
+        for annotation in &mut self.annotations {
+            if let Annotation::Watermark(watermark) = annotation {
+                visit(watermark)?;
+            }
+        }
+        Ok(())
+    }
+    // ── end pdf_manipulator patch ──
+
     /// Get the number of annotations.
     pub fn len(&self) -> usize {
         self.annotations.len()

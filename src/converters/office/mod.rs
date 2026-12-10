@@ -181,8 +181,6 @@ impl OfficeConverter {
         let mut extra_fonts: Vec<(String, Vec<u8>)> = doc
             .as_docx().map(|d| d.embedded_fonts.clone()).unwrap_or_default();
         let ir = doc.to_ir();
-        let _ = maybe_load_unicode_fallback(&ir, &mut extra_fonts);
-        let _ = maybe_load_cjk_fallback(&ir, &mut extra_fonts);
         if has_positional_layout(&ir) {
             return render_positional_ir_writer(&ir, &self.config, &extra_fonts, output);
         }
@@ -222,8 +220,6 @@ impl OfficeConverter {
         let mut extra_fonts: Vec<(String, Vec<u8>)> = doc
             .as_xlsx().map(|d| d.embedded_fonts.clone()).unwrap_or_default();
         let ir = doc.to_ir();
-        let _ = maybe_load_unicode_fallback(&ir, &mut extra_fonts);
-        let _ = maybe_load_cjk_fallback(&ir, &mut extra_fonts);
         ir_to_pdf_writer(&ir, &self.config, &extra_fonts, output)
     }
     // ── end pdf_manipulator patch ──
@@ -261,8 +257,6 @@ impl OfficeConverter {
         let mut extra_fonts: Vec<(String, Vec<u8>)> = doc
             .as_pptx().map(|d| d.embedded_fonts.clone()).unwrap_or_default();
         let ir = doc.to_ir();
-        let _ = maybe_load_unicode_fallback(&ir, &mut extra_fonts);
-        let _ = maybe_load_cjk_fallback(&ir, &mut extra_fonts);
         if pptx_has_positional(&ir) {
             return render_pptx_positional_writer(&ir, &self.config, &extra_fonts, output);
         }
@@ -303,6 +297,17 @@ impl OfficeConverter {
 /// Threshold: ≥3 positioned paragraphs. A handful of incidental
 /// `<w:framePr>` uses in a normal-flow document shouldn't trigger
 /// the positional path.
+/// A build's error as the conversion reports it: the refusals of the font rule
+/// (a character no font draws, a script that needs shaping, a face that may not
+/// be embedded) reach the caller as they are; any other becomes an invalid
+/// operation naming the stage.
+fn build_error(stage: &str, error: Error) -> Error {
+    match error {
+        Error::FontMissing { .. } | Error::FontNotEmbeddable { .. } | Error::Unsupported(_) => error,
+        other => Error::InvalidOperation(format!("{stage}: {other}")),
+    }
+}
+
 fn has_positional_layout(ir: &DocumentIR) -> bool {
     // Only switch to the positional renderer when the IR carries
     // *paragraph-level* absolute positioning (the layout-preserving
@@ -341,7 +346,7 @@ pub(crate) fn render_positional_ir_writer<W: std::io::Write>(
     render_positional_ir_core(ir, config, extra_fonts, |builder| {
         let mut writer = CountingWriter::new(output);
         builder.build_to_writer(&mut writer)
-            .map_err(|e| Error::InvalidOperation(format!("positional PDF build: {e}")))
+            .map_err(|e| build_error("positional PDF build", e))
     })
 }
 
@@ -395,18 +400,6 @@ fn render_positional_ir_core<R>(
             },
         }
     }
-    let unicode_fallback =
-        if registered.contains(crate::fonts::unicode_fallback::UNICODE_FALLBACK_NAME) {
-            Some(crate::fonts::unicode_fallback::UNICODE_FALLBACK_NAME.to_string())
-        } else {
-            None
-        };
-    let cjk_fallback =
-        if registered.contains(crate::fonts::unicode_fallback::UNICODE_FALLBACK_CJK_NAME) {
-            Some(crate::fonts::unicode_fallback::UNICODE_FALLBACK_CJK_NAME.to_string())
-        } else {
-            None
-        };
 
     // Page geometry is derived per-section so a multi-section DOCX
     // with mixed page sizes round-trips with each section's pages at
@@ -424,15 +417,12 @@ fn render_positional_ir_core<R>(
     // them) reset to a fresh page so multi-page layout DOCX renders
     // each section's content on its own page.
     //
-    // Wrap the emission in `with_registered_fonts_full` so spans
-    // with CJK / Hebrew / Arabic text route through the registered
-    // Unicode fallback faces (`Pdfox-UnicodeFallback`,
-    // `Pdfox-UnicodeFallback-CJK`). Without this the positional
-    // layout DOCX path bypasses `resolve_font_for_text` and lands
-    // back on the source PDF's CID-only face name, which has no
-    // mapping in the writer and silently falls back to Helvetica
-    // (no Han / Hebrew / Arabic glyphs).
-    with_registered_fonts_full(registered, unicode_fallback, cjk_fallback, || -> Result<()> {
+    // Wrap the emission in `with_registered_fonts` so a span in a face
+    // the document embeds keeps its name, and any other lands on a standard
+    // font. Text those cannot encode is routed to the executor's fonts when
+    // the document is built (`host::builder_fonts`), or fails the import with
+    // the font it needed.
+    with_registered_fonts(registered, || -> Result<()> {
         for section in &ir.sections {
             let (page_w_pt, page_h_pt) = section
                 .page_setup
@@ -464,7 +454,7 @@ fn render_positional_ir_core<R>(
                             if text.is_empty() {
                                 continue;
                             }
-                            let resolved = resolve_font_for_text(&font_name, &text);
+                            let resolved = resolve_font_name(&font_name);
                             page = page
                                 .font(&resolved, size_pt)
                                 .at(x_pt, y_baseline_pt)
@@ -482,7 +472,7 @@ fn render_positional_ir_core<R>(
                             if text.is_empty() {
                                 continue;
                             }
-                            let resolved = resolve_font_for_text(&font_name, &text);
+                            let resolved = resolve_font_name(&font_name);
                             page = page
                                 .font(&resolved, size_pt)
                                 .at(x_pt, y_baseline_pt)
@@ -517,7 +507,11 @@ fn render_positional_ir_core<R>(
         Ok(())
     })?;
 
-    finalize(builder)
+    crate::host::builder_fonts::set_building("convertToPdf");
+    crate::writer::take_lost_chars();
+    let built = finalize(builder);
+    crate::host::builder_fonts::fail_on_lost_text("convertToPdf")?;
+    built
 }
 
 // ── end pdf_manipulator patch ──
@@ -688,16 +682,7 @@ fn ir_to_pdf_core<R>(
     if let Some(ref a) = ir.metadata.author { doc = doc.author(a); }
     if let Some(ref s) = ir.metadata.subject { doc = doc.subject(s); }
 
-    let unicode_fallback =
-        if registered.contains(crate::fonts::unicode_fallback::UNICODE_FALLBACK_NAME) {
-            Some(crate::fonts::unicode_fallback::UNICODE_FALLBACK_NAME.to_string())
-        } else { None };
-    let cjk_fallback =
-        if registered.contains(crate::fonts::unicode_fallback::UNICODE_FALLBACK_CJK_NAME) {
-            Some(crate::fonts::unicode_fallback::UNICODE_FALLBACK_CJK_NAME.to_string())
-        } else { None };
-
-    with_registered_fonts_full(registered, unicode_fallback, cjk_fallback, || {
+    with_registered_fonts(registered, || {
         let section_page_size = |section: &Section| -> PageSize {
             if let Some(ps) = section.page_setup.as_ref() {
                 let w_pt = ps.width_twips as f32 / TWIPS_PER_PT;
@@ -747,7 +732,11 @@ fn ir_to_pdf_core<R>(
             }
         }
         page.done();
-        finalize(doc)
+        crate::host::builder_fonts::set_building("convertToPdf");
+        crate::writer::take_lost_chars();
+        let built = finalize(doc);
+        crate::host::builder_fonts::fail_on_lost_text("convertToPdf")?;
+        built
     })
 }
 
@@ -755,7 +744,7 @@ fn ir_to_pdf_bytes(
     ir: &DocumentIR, config: &OfficeConfig, extra_fonts: &[(String, Vec<u8>)],
 ) -> Result<Vec<u8>> {
     ir_to_pdf_core(ir, config, extra_fonts, |doc| {
-        doc.build().map_err(|e| Error::InvalidOperation(format!("PDF build: {e}")))
+        doc.build().map_err(|e| build_error("PDF build", e))
     })
 }
 
@@ -766,7 +755,7 @@ pub(crate) fn ir_to_pdf_writer<W: std::io::Write>(
     ir_to_pdf_core(ir, config, extra_fonts, |doc| {
         let mut writer = CountingWriter::new(output);
         doc.build_to_writer(&mut writer)
-            .map_err(|e| Error::InvalidOperation(format!("PDF build: {e}")))
+            .map_err(|e| build_error("PDF build", e))
     })
 }
 // ── end pdf_manipulator patch ──
@@ -920,8 +909,8 @@ fn render_section_columned<'a>(
                         _ => TextAlign::Left,
                     };
                     let font_owned = first_inline_font_name(&h.content)
-                        .map(|n| resolve_font_for_text(&n, &t))
-                        .unwrap_or_else(|| resolve_font_for_text("Helvetica-Bold", &t));
+                        .map(|n| resolve_font_name(&n))
+                        .unwrap_or_else(|| resolve_font_name("Helvetica-Bold"));
                     Some((t, sz, font_owned, align))
                 }
             },
@@ -947,8 +936,8 @@ fn render_section_columned<'a>(
                         (false, false) => "Helvetica",
                     };
                     let font_owned = first_inline_font_name(&p.content)
-                        .map(|n| resolve_font_for_text(&n, &t))
-                        .unwrap_or_else(|| resolve_font_for_text(default, &t));
+                        .map(|n| resolve_font_name(&n))
+                        .unwrap_or_else(|| resolve_font_name(default));
                     let align = match p.alignment {
                         Some(ParagraphAlignment::Center) => TextAlign::Center,
                         Some(ParagraphAlignment::Right) => TextAlign::Right,
@@ -1073,7 +1062,7 @@ fn render_heading<'a>(page: FluentPageBuilder<'a>, h: &Heading) -> FluentPageBui
     // Helvetica-Bold instead of Times-Bold — wrong family.
     let bold_font = first_inline_font_name(&h.content)
         .map(|n| {
-            let resolved = resolve_font_for_text(&n, &text);
+            let resolved = resolve_font_name(&n);
             match resolved.as_str() {
                 "Helvetica" | "Helvetica-Oblique" => "Helvetica-Bold".to_string(),
                 "Times-Roman" | "Times-Italic" => "Times-Bold".to_string(),
@@ -1083,7 +1072,7 @@ fn render_heading<'a>(page: FluentPageBuilder<'a>, h: &Heading) -> FluentPageBui
         })
         .unwrap_or_else(|| {
             let cur_font = page.text_config_font_name().to_string();
-            let cur_resolved = resolve_font_for_text(&cur_font, &text);
+            let cur_resolved = resolve_font_name(&cur_font);
             match cur_resolved.as_str() {
                 "Helvetica" | "Helvetica-Oblique" => "Helvetica-Bold".to_string(),
                 "Times-Roman" | "Times-Italic" => "Times-Bold".to_string(),
@@ -1336,203 +1325,22 @@ thread_local! {
     /// base-14 family while embeddable ones keep their source name.
     static REGISTERED_FONTS: std::cell::RefCell<Option<std::collections::HashSet<String>>>
         = const { std::cell::RefCell::new(None) };
-
-    /// Name under which a Unicode-capable system font was registered
-    /// for this conversion (or `None` if no such font was loaded /
-    /// no non-Latin text was found). Consulted by
-    /// `resolve_font_for_text` to route Hebrew / Arabic / Latin
-    /// Extended spans away from base-14 fonts that can't render them.
-    static UNICODE_FALLBACK_FONT: std::cell::RefCell<Option<String>>
-        = const { std::cell::RefCell::new(None) };
-
-    /// Name under which a CJK-capable system font was registered for
-    /// this conversion (or `None` if no CJK text was found / no CJK
-    /// font is available on the system). The CJK fallback is
-    /// separate from the general Unicode fallback because typical
-    /// Unicode-capable fonts (DejaVu Sans / FreeSans) don't include
-    /// Han / Hiragana / Hangul glyphs — Chinese / Japanese / Korean
-    /// text needs to route to a dedicated CJK face.
-    static UNICODE_FALLBACK_CJK_FONT: std::cell::RefCell<Option<String>>
-        = const { std::cell::RefCell::new(None) };
 }
 
 // ── pdf_manipulator patch: a lane starts on a clean thread (host::caches::install) ──
 /// Forgets the font-resolution context a conversion that never finished left.
 pub(crate) fn reset_conversion_context() {
     REGISTERED_FONTS.with(|cell| cell.replace(None));
-    UNICODE_FALLBACK_FONT.with(|cell| cell.replace(None));
-    UNICODE_FALLBACK_CJK_FONT.with(|cell| cell.replace(None));
 }
 // ── end pdf_manipulator patch ──
 
-/// Run `body` with the full font-resolution context: registered
-/// embedded faces, plus optional Unicode + CJK fallback names. Used
-/// to scope `resolve_font_name` / `resolve_font_for_text` answers to
-/// one PDF render pass.
-fn with_registered_fonts_full<R>(
-    set: std::collections::HashSet<String>,
-    unicode_fallback: Option<String>,
-    cjk_fallback: Option<String>,
-    body: impl FnOnce() -> R,
-) -> R {
+/// Run `body` with the registered embedded faces, which scope
+/// `resolve_font_name` answers to one PDF render pass.
+fn with_registered_fonts<R>(set: std::collections::HashSet<String>, body: impl FnOnce() -> R) -> R {
     REGISTERED_FONTS.with(|cell| cell.replace(Some(set)));
-    UNICODE_FALLBACK_FONT.with(|cell| cell.replace(unicode_fallback));
-    UNICODE_FALLBACK_CJK_FONT.with(|cell| cell.replace(cjk_fallback));
     let r = body();
     REGISTERED_FONTS.with(|cell| cell.replace(None));
-    UNICODE_FALLBACK_FONT.with(|cell| cell.replace(None));
-    UNICODE_FALLBACK_CJK_FONT.with(|cell| cell.replace(None));
     r
-}
-
-/// Resolve the font name for a span carrying `text`. When the text
-/// contains characters outside the base-14 Latin-1 range AND a
-/// Unicode-capable fallback was registered for this conversion,
-/// route the span to that font; otherwise fall back to the
-/// family-aware [`resolve_font_name`] mapping.
-///
-/// Without this, Hebrew / Arabic / Latin Extended source text would
-/// route through Helvetica / Times — neither covers those Unicode
-/// blocks, so the renderer emits `.notdef` (`?` or missing-glyph
-/// boxes) for every non-Latin character. With it, the span draws
-/// in the system Unicode font registered by [`maybe_load_unicode_fallback`].
-fn resolve_font_for_text(source_name: &str, text: &str) -> String {
-    // CJK first: a CJK-capable face also covers Latin, but the
-    // general Unicode fallback (DejaVu Sans / FreeSans) doesn't
-    // cover Han / Hiragana / Hangul. Route any text with CJK
-    // codepoints to the dedicated CJK fallback if one was loaded.
-    if crate::fonts::unicode_fallback::needs_cjk_fallback(text) {
-        let fallback = UNICODE_FALLBACK_CJK_FONT.with(|cell| cell.borrow().clone());
-        if let Some(name) = fallback {
-            return name;
-        }
-    }
-    if crate::fonts::unicode_fallback::needs_unicode_fallback(text) {
-        let fallback = UNICODE_FALLBACK_FONT.with(|cell| cell.borrow().clone());
-        if let Some(name) = fallback {
-            return name;
-        }
-    }
-    resolve_font_name(source_name)
-}
-
-/// If the IR carries any text outside the base-14 Latin-1 range AND
-/// a system Unicode font is available, load it once and append to
-/// `extra_fonts` under [`crate::fonts::unicode_fallback::UNICODE_FALLBACK_NAME`].
-/// Returns the name to advertise to `resolve_font_for_text`
-/// (or `None` if no non-Latin text was found / no font could be
-/// loaded).
-// ── pdf_manipulator patch: pub(crate) for the streaming converters ──
-// ── end pdf_manipulator patch ──
-pub(crate) fn maybe_load_unicode_fallback(
-    ir: &DocumentIR,
-    extra_fonts: &mut Vec<(String, Vec<u8>)>,
-) -> Option<String> {
-    if !ir_has_non_latin_text(ir) {
-        return None;
-    }
-    let bytes = crate::fonts::unicode_fallback::load_unicode_fallback_bytes()?;
-    let name = crate::fonts::unicode_fallback::UNICODE_FALLBACK_NAME.to_string();
-    // Avoid double-registering if the caller already added it.
-    if !extra_fonts.iter().any(|(n, _)| n == &name) {
-        extra_fonts.push((name.clone(), bytes));
-    }
-    Some(name)
-}
-
-/// If the IR contains CJK text AND a system CJK font is available,
-/// load it once and append to `extra_fonts` under
-/// [`crate::fonts::unicode_fallback::UNICODE_FALLBACK_CJK_NAME`].
-/// Returns the name to advertise to `resolve_font_for_text` (or
-/// `None` if no CJK text was found / no CJK font is available).
-// ── pdf_manipulator patch: pub(crate) for the streaming converters ──
-// ── end pdf_manipulator patch ──
-pub(crate) fn maybe_load_cjk_fallback(
-    ir: &DocumentIR,
-    extra_fonts: &mut Vec<(String, Vec<u8>)>,
-) -> Option<String> {
-    if !ir_has_cjk_text(ir) {
-        return None;
-    }
-    let bytes = crate::fonts::unicode_fallback::load_cjk_fallback_bytes()?;
-    let name = crate::fonts::unicode_fallback::UNICODE_FALLBACK_CJK_NAME.to_string();
-    if !extra_fonts.iter().any(|(n, _)| n == &name) {
-        extra_fonts.push((name.clone(), bytes));
-    }
-    Some(name)
-}
-
-/// Recurse into the IR's text-bearing elements, return `true` as
-/// soon as any character code-point exceeds the base-14 Latin-1
-/// range. Cheap — short-circuits on the first hit.
-fn ir_has_non_latin_text(ir: &DocumentIR) -> bool {
-    for section in &ir.sections {
-        if section_has_non_latin(&section.elements) {
-            return true;
-        }
-    }
-    false
-}
-
-fn section_has_non_latin(elements: &[Element]) -> bool {
-    for el in elements {
-        if element_has_non_latin(el) {
-            return true;
-        }
-    }
-    false
-}
-
-fn element_has_non_latin(el: &Element) -> bool {
-    match el {
-        Element::Paragraph(p) => inline_has_non_latin(&p.content),
-        Element::Heading(h) => inline_has_non_latin(&h.content),
-        Element::List(l) => l.items.iter().any(|it| section_has_non_latin(&it.content)),
-        Element::Table(t) => t.rows.iter().any(|row| {
-            row.cells
-                .iter()
-                .any(|cell| section_has_non_latin(&cell.content))
-        }),
-        Element::TextBox(tb) => section_has_non_latin(&tb.content),
-        _ => false,
-    }
-}
-
-fn inline_has_non_latin(content: &[InlineContent]) -> bool {
-    content.iter().any(|ic| match ic {
-        InlineContent::Text(s) => crate::fonts::unicode_fallback::needs_unicode_fallback(&s.text),
-        _ => false,
-    })
-}
-
-/// Mirror of [`ir_has_non_latin_text`] for the CJK heuristic. Walks
-/// the same element tree and returns `true` as soon as any text
-/// span contains a CJK codepoint. Used to gate loading the larger
-/// CJK fallback font.
-fn ir_has_cjk_text(ir: &DocumentIR) -> bool {
-    fn section(elements: &[Element]) -> bool {
-        elements.iter().any(element)
-    }
-    fn element(el: &Element) -> bool {
-        match el {
-            Element::Paragraph(p) => inline(&p.content),
-            Element::Heading(h) => inline(&h.content),
-            Element::List(l) => l.items.iter().any(|it| section(&it.content)),
-            Element::Table(t) => t
-                .rows
-                .iter()
-                .any(|row| row.cells.iter().any(|cell| section(&cell.content))),
-            Element::TextBox(tb) => section(&tb.content),
-            _ => false,
-        }
-    }
-    fn inline(content: &[InlineContent]) -> bool {
-        content.iter().any(|ic| match ic {
-            InlineContent::Text(s) => crate::fonts::unicode_fallback::needs_cjk_fallback(&s.text),
-            _ => false,
-        })
-    }
-    ir.sections.iter().any(|s| section(&s.elements))
 }
 
 fn render_paragraph<'a>(page: FluentPageBuilder<'a>, p: &Paragraph) -> FluentPageBuilder<'a> {
@@ -1611,10 +1419,10 @@ fn render_paragraph<'a>(page: FluentPageBuilder<'a>, p: &Paragraph) -> FluentPag
         let size_pt = span_size_pt.unwrap_or_else(|| page.text_config_font_size());
         let body_text = inline_content_to_text(&p.content);
         let face = span_font_name
-            .map(|n| resolve_font_for_text(&n, &body_text))
+            .map(|n| resolve_font_name(&n))
             .unwrap_or_else(|| {
                 let cur = page.text_config_font_name().to_string();
-                resolve_font_for_text(&cur, &body_text)
+                resolve_font_name(&cur)
             });
         page = page.font(&face, size_pt);
     }
@@ -2039,8 +1847,8 @@ fn render_text_box<'a>(
                         InlineContent::Text(s) => s.font_name.clone(),
                         _ => None,
                     })
-                    .map(|n| resolve_font_for_text(&n, &text))
-                    .unwrap_or_else(|| resolve_font_for_text(default_face, &text));
+                    .map(|n| resolve_font_name(&n))
+                    .unwrap_or_else(|| resolve_font_name(default_face));
                 page = page.font(&font_name, size_pt);
                 let has_color = p
                     .content
@@ -2188,7 +1996,7 @@ pub(crate) fn render_pptx_positional_writer<W: std::io::Write>(
     render_pptx_positional_core(ir, config, extra_fonts, |builder| {
         let mut writer = CountingWriter::new(output);
         builder.build_to_writer(&mut writer)
-            .map_err(|e| Error::InvalidOperation(format!("PPTX positional PDF build: {e}")))
+            .map_err(|e| build_error("PPTX positional PDF build", e))
     })
 }
 
@@ -2234,22 +2042,8 @@ fn render_pptx_positional_core<R>(
         (w, h)
     };
 
-    let unicode_fallback =
-        if registered.contains(crate::fonts::unicode_fallback::UNICODE_FALLBACK_NAME) {
-            Some(crate::fonts::unicode_fallback::UNICODE_FALLBACK_NAME.to_string())
-        } else {
-            None
-        };
-    let cjk_fallback =
-        if registered.contains(crate::fonts::unicode_fallback::UNICODE_FALLBACK_CJK_NAME) {
-            Some(crate::fonts::unicode_fallback::UNICODE_FALLBACK_CJK_NAME.to_string())
-        } else {
-            None
-        };
-    let result = with_registered_fonts_full(
+    let result = with_registered_fonts(
         registered,
-        unicode_fallback,
-        cjk_fallback,
         || -> Result<R> {
             for section in &ir.sections {
                 let (page_w_pt, page_h_pt) = section
@@ -2330,7 +2124,11 @@ fn render_pptx_positional_core<R>(
                 page.done();
             }
 
-            finalize(builder)
+            crate::host::builder_fonts::set_building("convertToPdf");
+            crate::writer::take_lost_chars();
+            let built = finalize(builder);
+            crate::host::builder_fonts::fail_on_lost_text("convertToPdf")?;
+            built
         },
     );
     result
@@ -2384,8 +2182,8 @@ fn render_pptx_element<'a>(
                             _ => body_size,
                         });
                     let face = first_inline_font_name(&h.content)
-                        .map(|n| resolve_font_for_text(&n, &text))
-                        .unwrap_or_else(|| resolve_font_for_text("Helvetica-Bold", &text));
+                        .map(|n| resolve_font_name(&n))
+                        .unwrap_or_else(|| resolve_font_name("Helvetica-Bold"));
                     let page = page.font(&face, size_pt);
                     let cursor_x = page.cursor_x();
                     let cursor_y = page.cursor_y();
@@ -2417,8 +2215,8 @@ fn render_pptx_element<'a>(
                             _ => body_size,
                         });
                     let face = first_inline_font_name(&h.content)
-                        .map(|n| resolve_font_for_text(&n, &text))
-                        .unwrap_or_else(|| resolve_font_for_text("Helvetica-Bold", &text));
+                        .map(|n| resolve_font_name(&n))
+                        .unwrap_or_else(|| resolve_font_name("Helvetica-Bold"));
                     let page = page.font(&face, size_pt);
                     Ok(page.text(&text))
                 }
@@ -2479,8 +2277,8 @@ fn render_pptx_element<'a>(
                 let size_pt = office_oxide::ir::first_inline_font_size_pt(&p.content)
                     .unwrap_or(config.default_font_size);
                 let face = first_inline_font_name(&p.content)
-                    .map(|n| resolve_font_for_text(&n, &text))
-                    .unwrap_or_else(|| resolve_font_for_text("Helvetica", &text));
+                    .map(|n| resolve_font_name(&n))
+                    .unwrap_or_else(|| resolve_font_name("Helvetica"));
                 let page = page.font(&face, size_pt);
                 // Honour explicit center/right alignment from the
                 // source PPTX. `paragraph()` is left-only, so when
@@ -2603,8 +2401,8 @@ fn render_pptx_textbox_content<'a>(
                     _ => 14.0,
                 };
                 let h_face = first_inline_font_name(&h.content)
-                    .map(|n| resolve_font_for_text(&n, &text))
-                    .unwrap_or_else(|| resolve_font_for_text("Helvetica-Bold", &text));
+                    .map(|n| resolve_font_name(&n))
+                    .unwrap_or_else(|| resolve_font_name("Helvetica-Bold"));
                 page = page.font(&h_face, size_pt);
                 let rect_y = cursor_top - size_pt;
                 let rect = Rect::new(inner_x, rect_y, inner_w, size_pt);
@@ -2654,8 +2452,8 @@ fn render_pptx_textbox_content<'a>(
                     (false, false) => "Helvetica",
                 };
                 let p_face = first_inline_font_name(&p.content)
-                    .map(|n| resolve_font_for_text(&n, &text))
-                    .unwrap_or_else(|| resolve_font_for_text(default_font, &text));
+                    .map(|n| resolve_font_name(&n))
+                    .unwrap_or_else(|| resolve_font_name(default_font));
                 page = page.font(&p_face, size_pt);
                 let lines = wrap_estimate(&text, inner_w, size_pt);
                 let block_h = size_pt * 1.2 * lines.max(1) as f32;
@@ -2690,7 +2488,7 @@ fn render_pptx_textbox_content<'a>(
                     if line.trim().is_empty() {
                         continue;
                     }
-                    let l_face = resolve_font_for_text("Helvetica", &line);
+                    let l_face = resolve_font_name("Helvetica");
                     page = page.font(&l_face, config.default_font_size);
                     let lines = wrap_estimate(&line, inner_w, config.default_font_size);
                     let block_h = config.default_font_size * 1.2 * lines.max(1) as f32;

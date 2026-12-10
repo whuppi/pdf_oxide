@@ -75,6 +75,9 @@ pub struct FreeTextAnnotation {
     pub creation_date: Option<String>,
     /// Modification date (PDF date format)
     pub modification_date: Option<String>,
+    // ── pdf_manipulator patch: the routed appearance of text the standard font lacks ──
+    routed: Option<super::routed_field::RoutedStream>,
+    // ── end pdf_manipulator patch ──
 }
 
 impl FreeTextAnnotation {
@@ -106,6 +109,7 @@ impl FreeTextAnnotation {
             flags: AnnotationFlags::printable(),
             creation_date: None,
             modification_date: None,
+            routed: None,
         }
     }
 
@@ -249,6 +253,73 @@ impl FreeTextAnnotation {
         self.rich_text = Some(xhtml.into());
         self
     }
+
+    // ── pdf_manipulator patch: a free text whose text the standard font cannot encode is drawn with the executor's fonts ──
+    /// Whether the text needs a face the standard font does not have.
+    pub(crate) fn needs_fallback(&self) -> bool {
+        crate::host::builder_fonts::needs_fallback(&self.contents)
+    }
+
+    /// Routes the text to one embedded face, before the fonts are subset: the
+    /// appearance the annotation then carries draws it. `register(i, run)`
+    /// embeds candidate `i` and returns the resource name and glyph ids.
+    pub(crate) fn route(
+        &mut self,
+        router: &crate::host::builder_fonts::Router,
+        register: &mut dyn FnMut(usize, &str) -> crate::error::Result<(String, Vec<u16>)>,
+    ) -> crate::error::Result<()> {
+        use super::content_stream::ContentStreamOp;
+        let tokens: Vec<&str> = self.default_appearance.split_whitespace().collect();
+        let size = tokens
+            .iter()
+            .position(|t| *t == "Tf")
+            .and_then(|tf| tokens.get(tf.checked_sub(1)?))
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|s| *s > 0.0)
+            .unwrap_or(12.0);
+        let face = router.single_face(&self.contents, "Helvetica", crate::host::builder_fonts::building())?;
+        let width = self.rect.width - 4.0;
+        let mut operations = vec![
+            ContentStreamOp::Raw("q".to_string()),
+            ContentStreamOp::BeginText,
+        ];
+        let mut y = self.rect.height - size - 2.0;
+        let mut resource = String::new();
+        for line in self
+            .contents
+            .split('\n')
+            .flat_map(|paragraph| crate::host::builder_fonts::wrap_paragraph(paragraph, "Helvetica", size, width.max(size)))
+        {
+            let (name, glyph_ids) = register(face, &line.0)?;
+            if resource.is_empty() {
+                resource = name.clone();
+                operations.push(ContentStreamOp::SetFont(name.clone(), size));
+                operations.push(ContentStreamOp::Raw("0 g".to_string()));
+                operations.push(ContentStreamOp::MoveText(2.0, y));
+            } else {
+                operations.push(ContentStreamOp::MoveText(0.0, -size * 1.2));
+            }
+            y -= size * 1.2;
+            operations.push(ContentStreamOp::ShowEmbeddedText { font_name: name, glyph_ids });
+        }
+        operations.push(ContentStreamOp::EndText);
+        operations.push(ContentStreamOp::Raw("Q".to_string()));
+        self.routed = Some(super::routed_field::RoutedStream::new(operations));
+        Ok(())
+    }
+
+    /// Serializes the routed appearance with the subset fonts' remappers.
+    pub(crate) fn finalize(
+        &mut self,
+        remappers: &HashMap<String, crate::fonts::GlyphRemapper>,
+        font_resources: &HashMap<String, Object>,
+    ) -> crate::error::Result<()> {
+        match self.routed.as_mut() {
+            Some(routed) => routed.finalize(remappers, font_resources),
+            None => Ok(()),
+        }
+    }
+    // ── end pdf_manipulator patch ──
 
     /// Build the annotation dictionary for PDF output.
     ///
@@ -408,6 +479,14 @@ impl FreeTextAnnotation {
         if let Some(ref date) = self.modification_date {
             dict.insert("M".to_string(), Object::text_string(date));
         }
+
+        // ── pdf_manipulator patch: the routed appearance, when the text needed one ──
+        if let Some(routed) = self.routed.as_ref().filter(|r| r.content.is_some()) {
+            let mut ap = HashMap::new();
+            ap.insert("N".to_string(), routed.xobject(self.rect.width, self.rect.height));
+            dict.insert("AP".to_string(), Object::Dictionary(ap));
+        }
+        // ── end pdf_manipulator patch ──
 
         dict
     }

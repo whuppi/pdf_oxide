@@ -941,6 +941,22 @@ impl<'a> PageBuilder<'a> {
         self
     }
 
+    // ── pdf_manipulator patch: the host reads the font the next text is drawn in, and corrects the box of text it measured itself ──
+    /// The font name and size the next text is drawn in.
+    pub(crate) fn text_font(&self) -> (String, f32) {
+        let state = &self.builder.pages[self.page_index].state;
+        (state.text_config.font.clone(), state.text_config.size)
+    }
+
+    /// Sets the width of the box the last text left, for a markup that follows
+    /// it, when the host measured the text with faces the layout does not know.
+    pub(crate) fn set_last_text_width(&mut self, width: f32) {
+        if let Some(rect) = self.state_mut().last_text_rect.as_mut() {
+            rect.width = width;
+        }
+    }
+    // ── end pdf_manipulator patch ──
+
     /// Same as [`FluentPageBuilder::space`], applied in place.
     pub fn space(&mut self, points: f32) -> &mut Self {
         self.state_mut().cursor_y -= points;
