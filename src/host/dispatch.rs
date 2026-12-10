@@ -1616,12 +1616,35 @@ pub fn edit_set_image_bounds(
     }
 }
 
+/// One fix a PDF/A conversion made: what kind it is, what was done, and the
+/// clauses of the standard the problems it fixed broke.
+#[derive(Debug)]
+pub struct PdfaFixRow {
+    /// The wire name of the kind of fix.
+    pub kind: &'static str,
+    /// What was done.
+    pub description: String,
+    /// The clauses of the problems this fix cleared, sorted, without repeats.
+    pub clauses: Vec<String>,
+}
+
+/// What a PDF/A conversion that claims its file did.
+#[derive(Debug)]
+pub struct PdfaConversionRow {
+    /// The level the file now claims: `a1`, `a2` or `a3`.
+    pub level: &'static str,
+    /// The fixes, in the order they were made.
+    pub fixes: Vec<PdfaFixRow>,
+}
+
 /// Convert the editor's document to PDF/A at the given conformance level.
+/// Returns what it fixed, or an error and the editor as it was: a conversion
+/// either claims its file or refuses.
 pub fn edit_convert_to_pdf_a(
     editor: &mut DocumentEditor,
     level: i32,
     cancel: &crate::cancel::CancelCheck,
-) -> Result<()> {
+) -> Result<PdfaConversionRow> {
     #[cfg(not(feature = "pdfa"))]
     {
         let _ = (editor, level, cancel);
@@ -1630,12 +1653,13 @@ pub fn edit_convert_to_pdf_a(
     #[cfg(feature = "pdfa")]
     {
     use crate::compliance::PdfALevel;
-    let pdf_level = match level {
-        1 => PdfALevel::A1b,
-        3 => PdfALevel::A3b,
-        _ => PdfALevel::A2b,
+    let (pdf_level, name) = match level {
+        1 => (PdfALevel::A1b, "a1"),
+        3 => (PdfALevel::A3b, "a3"),
+        _ => (PdfALevel::A2b, "a2"),
     };
     let converter = crate::compliance::PdfAConverter::new(pdf_level).with_cancel(cancel.clone());
+    let mut fixes = Vec::new();
     // The edits are staged and the save writes them. All or nothing: a cancel
     // or an error at any point of the conversion puts the editor back as it was.
     // A problem the conversion cannot fix refuses it, and the editor stays as
@@ -1668,8 +1692,31 @@ pub fn edit_convert_to_pdf_a(
                 result.errors.iter().map(|e| e.reason.clone()).collect(),
             ));
         }
+        for action in &result.actions {
+            // The clauses of the problems the validator found that this
+            // action fixed: the converter names the code, the validator the
+            // clause.
+            let mut clauses: Vec<String> = match action.fixed_error {
+                Some(code) => result
+                    .validation
+                    .errors
+                    .iter()
+                    .filter(|e| e.code == code)
+                    .filter_map(|e| e.clause.clone())
+                    .collect(),
+                None => Vec::new(),
+            };
+            clauses.sort();
+            clauses.dedup();
+            fixes.push(PdfaFixRow {
+                kind: action.action_type.wire_name(),
+                description: action.description.clone(),
+                clauses,
+            });
+        }
         Ok(())
-    })
+    })?;
+    Ok(PdfaConversionRow { level: name, fixes })
     }
 }
 

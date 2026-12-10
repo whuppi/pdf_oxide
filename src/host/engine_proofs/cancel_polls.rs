@@ -320,7 +320,7 @@ fn convert_to_pdf_a_with_fonts_cancelled_at_any_poll_changes_nothing() {
     let bytes = text_pdf(3, 5);
     editor_at_every_poll(
         || editor_of(&bytes),
-        |editor, cancel| crate::host::dispatch::edit_convert_to_pdf_a(editor, 2, cancel),
+        |editor, cancel| crate::host::dispatch::edit_convert_to_pdf_a(editor, 2, cancel).map(|_| ()),
         true,
         22,
     );

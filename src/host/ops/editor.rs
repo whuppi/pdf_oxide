@@ -716,8 +716,17 @@ fn do_editor_mutate(
             let name = req.get_str("level").unwrap_or("a2");
             let level = dispatch::pdfa_level_from_name(name)
                 .ok_or_else(|| Error::InvalidOperation(format!("unknown PDF/A level: {name}")))?;
-            dispatch::edit_convert_to_pdf_a(editor, level, cancel)?;
-            ok_response()
+            let row = dispatch::edit_convert_to_pdf_a(editor, level, cancel)?;
+            let mut w = ResponseWriter::ok();
+            w.put_str("level", row.level);
+            w.put_map_list("fixes", row.fixes.len(), |i, item| {
+                let fix = &row.fixes[i];
+                item.put_str("kind", fix.kind);
+                item.put_str("description", &fix.description);
+                let clauses: Vec<&str> = fix.clauses.iter().map(String::as_str).collect();
+                item.put_string_list("clauses", &clauses);
+            });
+            Ok(w.finish())
         }
         "setImageBounds" => {
             let form_path: Vec<String> = req

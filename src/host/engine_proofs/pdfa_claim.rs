@@ -184,3 +184,30 @@ fn a_font_whose_unnamed_codes_are_not_drawn_is_embedded() {
     };
     assert_eq!(font.get("Subtype").and_then(Object::as_name), Some("TrueType"));
 }
+
+/// A conversion that claims its file says what it fixed, by kind and by the
+/// clauses of the standard the problems broke, and the level it claims.
+#[test]
+#[cfg(feature = "rendering")]
+fn a_conversion_reports_what_it_fixed_and_the_level_it_claims() {
+    let file = document(&["<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]);
+    let mut editor = open_editor_from_bytes(&file, "pdfa_claim_report");
+    let row = edit_convert_to_pdf_a(&mut editor, 2, &CancelCheck::none()).unwrap();
+    assert_eq!(row.level, "a2");
+    let clauses_of = |kind: &str| -> Vec<&str> {
+        row.fixes
+            .iter()
+            .filter(|f| f.kind == kind)
+            .flat_map(|f| f.clauses.iter().map(String::as_str))
+            .collect()
+    };
+    // The embedded font cleared a font problem, which a clause names; the
+    // output intent and the identification have none to name.
+    assert!(row.fixes.iter().any(|f| f.kind == "font"), "{row:?}");
+    assert!(!clauses_of("font").is_empty(), "the font fix names its clause: {row:?}");
+    assert!(row.fixes.iter().any(|f| f.kind == "outputIntent"), "{row:?}");
+    assert!(
+        row.fixes.iter().all(|f| !f.description.is_empty() && f.clauses.windows(2).all(|w| w[0] < w[1])),
+        "each fix says what it did, and its clauses are sorted without repeats: {row:?}"
+    );
+}
