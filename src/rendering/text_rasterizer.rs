@@ -138,6 +138,30 @@ fn system_fontdb() -> std::sync::Arc<fontdb::Database> {
         .get_or_init(|| {
             let mut db = fontdb::Database::new();
             db.load_system_fonts();
+            // The browser has no system font directory. Register the existing
+            // PDF/A faces without copying their bytes into each worker heap.
+            #[cfg(target_arch = "wasm32")]
+            {
+                macro_rules! register {
+                    ($family:literal, $style:literal) => {
+                        db.load_font_source(fontdb::Source::Binary(Arc::new(
+                            &include_bytes!(concat!("../compliance/fonts/Liberation",
+                                $family, "-", $style, ".ttf"))[..],
+                        )));
+                    };
+                }
+                macro_rules! family {
+                    ($name:literal) => {
+                        register!($name, "Regular");
+                        register!($name, "Bold");
+                        register!($name, "Italic");
+                        register!($name, "BoldItalic");
+                    };
+                }
+                family!("Sans");
+                family!("Serif");
+                family!("Mono");
+            }
             // Guarantee a CJK-covering face exists no matter which fonts the
             // host has installed. Registered under its real family name
             // ("Droid Sans Fallback"), so the existing fallback resolver only
@@ -1136,6 +1160,12 @@ impl TextRasterizer {
             || clean_name.contains("CMR")
             || clean_name.contains("CMBX")
             || clean_name.contains("CMTI");
+        // ── pdf_manipulator patch: use the bundled Latin fonts in web workers ──
+        #[cfg(target_arch = "wasm32")]
+        if clean_name.contains("Courier") || clean_name.contains("Mono") {
+            variants.push("Liberation Mono".to_string());
+        }
+        // ── end pdf_manipulator patch ──
         if is_serif {
             variants.push("Times New Roman".to_string());
             variants.push("Liberation Serif".to_string());
