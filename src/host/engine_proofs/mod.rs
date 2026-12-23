@@ -46,6 +46,8 @@ mod editor_trailer;
 mod incremental_wall;
 #[cfg(feature = "rendering")]
 mod ext_gstate_lines;
+#[cfg(feature = "rendering")]
+mod unembedded_faces;
 mod filter_readers;
 #[cfg(feature = "rendering")]
 mod extract_1bit;
