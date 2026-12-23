@@ -20,6 +20,9 @@ use crate::content::operators::TextElement;
 use crate::content::GraphicsState;
 use crate::document::PdfDocument;
 use crate::error::{Error, Result};
+// ── pdf_manipulator patch: the class of a font name ──
+use crate::host::font_embed::FaceClass;
+// ── end pdf_manipulator patch ──
 use crate::fonts::unicode_decode::{
     char_codes_with_widths, get_byte_mode, ByteMode, DecodePolicy, TextCharIter,
 };
@@ -158,6 +161,24 @@ fn system_fontdb() -> std::sync::Arc<fontdb::Database> {
     })
     // ── end pdf_manipulator patch ──
 }
+
+// ── pdf_manipulator patch: the class of each machine face the search names ──
+/// The class of the family `name` in the search's table of faces. `None` for
+/// a name the table does not hold: it is the font's own name.
+fn class_of_variant(name: &str) -> Option<FaceClass> {
+    match name {
+        "Arial" | "Helvetica" | "Liberation Sans" | "DejaVu Sans" | "Noto Sans" | "FreeSans"
+        | "Nimbus Sans" => Some(FaceClass::Sans),
+        "Times New Roman" | "Liberation Serif" | "DejaVu Serif" | "Nimbus Roman"
+        | "Palatino Linotype" | "TeX Gyre Pagella" | "P052" | "Bookman URW" | "C059"
+        | "Latin Modern Roman" | "Computer Modern" => Some(FaceClass::Serif),
+        "Courier" | "Courier New" | "Nimbus Mono PS" | "Liberation Mono" | "DejaVu Sans Mono" => {
+            Some(FaceClass::Mono)
+        },
+        _ => None,
+    }
+}
+// ── end pdf_manipulator patch ──
 
 /// Process-wide cache mapping fontdb::ID → (font bytes, face index).
 ///
@@ -783,16 +804,16 @@ impl TextRasterizer {
                             "Embedded font '{}' lacks usable cmap, falling back to system font",
                             info.base_font
                         );
-                        self.load_font_data(&info.base_font)
-                            .map(|(id, d, i)| (Some(id), d, i, false))
+                        self.load_font_data(&info.base_font, &info.base_font)
+                            .map(|(id, d, i)| (id, d, i, false))
                     }
                 } else {
-                    self.load_font_data(&info.base_font)
-                        .map(|(id, d, i)| (Some(id), d, i, false))
+                    self.load_font_data(&info.base_font, &info.base_font)
+                        .map(|(id, d, i)| (id, d, i, false))
                 }
             } else {
-                self.load_font_data(pdf_font_name)
-                    .map(|(id, d, i)| (Some(id), d, i, false))
+                self.load_font_data(pdf_font_name, pdf_font_name)
+                    .map(|(id, d, i)| (id, d, i, false))
             };
 
         if let Some((font_id, font_data, index, use_cid_to_gid)) = font_data_and_index {
@@ -818,15 +839,16 @@ impl TextRasterizer {
                             "Direct CID/CFF rendering failed: {}, falling back to system font",
                             e
                         );
+                        let base_font = font_info.as_deref().map_or(pdf_font_name, |i| &i.base_font);
                         if let Some((fb_id, fallback_data, fallback_idx)) =
-                            self.load_font_data(pdf_font_name)
+                            self.load_font_data(pdf_font_name, base_font)
                         {
                             return self.render_unicode_text(
                                 pixmap,
                                 &unicode_text,
                                 text,
                                 font_info.as_deref(),
-                                Some(fb_id),
+                                fb_id,
                                 fallback_data,
                                 fallback_idx,
                                 &paint,
@@ -1040,9 +1062,16 @@ impl TextRasterizer {
         Err(Error::InvalidPdf(format!("Font {} not found", font_name)))
     }
 
-    /// Find and load font data from system. Returns a `fontdb::ID` alongside
-    /// the `Arc`-wrapped bytes so callers can look up the parsed-face cache.
-    fn load_font_data(&self, pdf_font_name: &str) -> Option<(fontdb::ID, Arc<Vec<u8>>, u32)> {
+    /// Find and load font data for `pdf_font_name` from system. Returns a
+    /// `fontdb::ID` alongside the `Arc`-wrapped bytes so callers can look up
+    /// the parsed-face cache.
+    // ── pdf_manipulator patch: a machine with no face for the name draws it with the bundled face of `base_font`'s class, which has no id ──
+    fn load_font_data(
+        &self,
+        pdf_font_name: &str,
+        base_font: &str,
+    ) -> Option<(Option<fontdb::ID>, Arc<Vec<u8>>, u32)> {
+        // ── end pdf_manipulator patch ──
         // Strip subset prefix (e.g., "ABCDEF+FontName" -> "FontName")
         let clean_name = if let Some(plus_idx) = pdf_font_name.find('+') {
             &pdf_font_name[plus_idx + 1..]
@@ -1084,8 +1113,21 @@ impl TextRasterizer {
             clean_name
         };
 
+        // ── pdf_manipulator patch: a machine face stands in only when it has the class, weight and slant the name asks for ──
+        let asked = crate::host::font_embed::class_of(base_font);
+        let (bold, italic) = crate::host::font_embed::style_of(base_font);
+        // ── end pdf_manipulator patch ──
+
         // Map well-known PDF/LaTeX font names to system font equivalents
         let mut variants = vec![final_name.to_string()];
+        // ── pdf_manipulator patch: `Courier-Bold` is the bold face of the family `Courier` ──
+        // Not for a serif name: the list of serif faces below holds the one that draws it.
+        if asked != FaceClass::Serif {
+            if let Some((family, _)) = final_name.split_once(['-', ',']) {
+                variants.push(family.to_string());
+            }
+        }
+        // ── end pdf_manipulator patch ──
 
         // URW/TeX font mappings to URW base35 system fonts
         if clean_name.contains("URWPalladioL") || clean_name.contains("Palatino") {
@@ -1123,24 +1165,22 @@ impl TextRasterizer {
             variants.push("Droid Sans Fallback".to_string());
         }
 
-        // Generic fallbacks — detect serif vs sans-serif
-        let is_serif = clean_name.contains("Roman")
-            || clean_name.contains("Serif")
-            || clean_name.contains("Times")
-            || clean_name.contains("Palladio")
-            || clean_name.contains("Palatino")
-            || clean_name.contains("Bookman")
-            || clean_name.contains("Garamond")
-            || clean_name.contains("Century")
-            || clean_name.contains("Georgia")
-            || clean_name.contains("CMR")
-            || clean_name.contains("CMBX")
-            || clean_name.contains("CMTI");
-        if is_serif {
-            variants.push("Times New Roman".to_string());
-            variants.push("Liberation Serif".to_string());
-            variants.push("DejaVu Serif".to_string());
+        // ── pdf_manipulator patch: the fallbacks follow the one classifier of font names ──
+        match asked {
+            FaceClass::Serif => {
+                variants.push("Times New Roman".to_string());
+                variants.push("Liberation Serif".to_string());
+                variants.push("DejaVu Serif".to_string());
+            },
+            FaceClass::Mono => {
+                variants.push("Courier New".to_string());
+                variants.push("Courier".to_string());
+                variants.push("Liberation Mono".to_string());
+                variants.push("DejaVu Sans Mono".to_string());
+            },
+            FaceClass::Sans => {},
         }
+        // ── end pdf_manipulator patch ──
         variants.push("Arial".to_string());
         variants.push("Helvetica".to_string());
         variants.push("Liberation Sans".to_string());
@@ -1148,24 +1188,33 @@ impl TextRasterizer {
         variants.push("Noto Sans".to_string());
         variants.push("FreeSans".to_string());
 
-        let weight = if pdf_font_name.contains("Bold") || pdf_font_name.contains("Black") {
+        // ── pdf_manipulator patch: a machine face stands in only when it has the class, weight and slant the name asks for ──
+        let weight = if bold {
             fontdb::Weight::BOLD
         } else {
             fontdb::Weight::NORMAL
         };
 
-        let style = if pdf_font_name.contains("Italic") || pdf_font_name.contains("Oblique") {
+        let style = if italic {
             fontdb::Style::Italic
         } else {
             fontdb::Style::Normal
         };
 
         for variant in variants {
-            let families = [
-                fontdb::Family::Name(&variant),
-                fontdb::Family::Serif,
-                fontdb::Family::SansSerif,
-            ];
+            // The CJK faces hold glyphs no stand-in has, so a CJK name keeps
+            // any face the query falls through to.
+            let families = if is_cjk_probability {
+                vec![
+                    fontdb::Family::Name(&variant),
+                    fontdb::Family::Serif,
+                    fontdb::Family::SansSerif,
+                ]
+            } else if class_of_variant(&variant).is_some_and(|class| class != asked) {
+                continue;
+            } else {
+                vec![fontdb::Family::Name(&variant)]
+            };
             let query = fontdb::Query {
                 families: &families,
                 weight,
@@ -1174,6 +1223,16 @@ impl TextRasterizer {
             };
 
             if let Some(id) = self.font_db().query(&query) {
+                // The query answers with the nearest style the family has.
+                let true_stand_in = is_cjk_probability
+                    || self.font_db().face(id).is_some_and(|face| {
+                        (face.weight.0 >= 600) == bold
+                            && (face.style != fontdb::Style::Normal) == italic
+                    });
+                if !true_stand_in {
+                    continue;
+                }
+                // ── end pdf_manipulator patch ──
                 if let Some((arc_data, index)) = cached_font_bytes(id, self.font_db()) {
                     log::debug!(
                         "Matched system font for {}: variant={}, index={}, size={} bytes",
@@ -1182,21 +1241,42 @@ impl TextRasterizer {
                         index,
                         arc_data.len()
                     );
-                    return Some((id, arc_data, index));
+                    return Some((Some(id), arc_data, index));
                 }
             }
         }
+        // ── pdf_manipulator patch: the bundled face of the name's class is the last resort ──
         log::debug!(
-            "No system font matched for '{}' after trying all fallback variants",
-            pdf_font_name
+            "No system font matched for '{}', drawing with the bundled face of '{}'",
+            pdf_font_name,
+            base_font
         );
-        None
+        let face = crate::host::font_embed::shared(crate::host::font_embed::index_for_name(base_font))?;
+        Some((None, face, 0))
+        // ── end pdf_manipulator patch ──
     }
 
     // ── pdf_manipulator patch: expose the face an unembedded font is drawn with, so the text-mode oracle uses the rasteriser's own resolution ──
     #[cfg(test)]
     pub(crate) fn unembedded_face(pdf_font_name: &str) -> Option<(Arc<Vec<u8>>, u32)> {
-        let (_, data, index) = Self::new().load_font_data(pdf_font_name)?;
+        Self::new().face_for(pdf_font_name)
+    }
+
+    /// Draws `text` as a run with no face, the way no name can reach it.
+    #[cfg(test)]
+    pub(crate) fn run_without_a_face(
+        &self,
+        pixmap: &mut Pixmap,
+        text: &str,
+        gs: &GraphicsState,
+    ) -> Result<f32> {
+        self.render_text_fallback(pixmap, text, &Paint::default(), Transform::identity(), gs, None)
+    }
+
+    /// The face this rasterizer draws the unembedded font `name` with.
+    #[cfg(test)]
+    pub(crate) fn face_for(&self, name: &str) -> Option<(Arc<Vec<u8>>, u32)> {
+        let (_, data, index) = self.load_font_data(name, name)?;
         Some((data, index))
     }
     // ── end pdf_manipulator patch ──
@@ -1251,15 +1331,16 @@ impl TextRasterizer {
                 if allow_fallback {
                     log::warn!("Failed to parse font data for '{}', falling back to system font", pdf_font_name);
         // ── end pdf_manipulator patch ──
+                    let base_font = font_info.map_or(pdf_font_name, |i| &i.base_font);
                     if let Some((fb_id, fallback_data, fallback_index)) =
-                        self.load_font_data(pdf_font_name)
+                        self.load_font_data(pdf_font_name, base_font)
                     {
                         return self.render_unicode_text(
                             pixmap,
                             text,
                             bytes,
                             font_info,
-                            Some(fb_id),
+                            fb_id,
                             fallback_data,
                             fallback_index,
                             paint,
@@ -2093,56 +2174,25 @@ impl TextRasterizer {
         Ok(measure_text_bytes(bytes, gs, Some(font_info)))
     }
 
-    /// Fallback simple rendering if no font found.
+    /// A run with no face at all: nothing is painted and the text moves on by
+    /// the estimated advance.
     /// Returns the total horizontal advance in PDF points.
+    // ── pdf_manipulator patch: a glyph with no face is never drawn as a block ──
     fn render_text_fallback(
         &self,
-        pixmap: &mut Pixmap,
+        _pixmap: &mut Pixmap,
         text: &str,
-        paint: &Paint,
-        base_transform: Transform,
+        _paint: &Paint,
+        _base_transform: Transform,
         gs: &GraphicsState,
-        clip_mask: Option<&tiny_skia::Mask>,
+        _clip_mask: Option<&tiny_skia::Mask>,
     ) -> Result<f32> {
-        // Just draw rectangles for now as very last resort
         let font_size = gs.font_size;
         let char_width = font_size * 0.6;
         let mut x_cursor: f32 = 0.0;
         let h_scale = gs.horizontal_scaling / 100.0;
 
-        let text_transform = Transform::from_row(
-            gs.text_matrix.a,
-            gs.text_matrix.b,
-            gs.text_matrix.c,
-            gs.text_matrix.d,
-            gs.text_matrix.e,
-            gs.text_matrix.f,
-        );
-        let transform = base_transform.pre_concat(text_transform);
-
         for c in text.chars() {
-            if !c.is_whitespace() {
-                let mut pb = PathBuilder::new();
-                if let Some(rect) = tiny_skia::Rect::from_xywh(
-                    x_cursor * h_scale,
-                    0.0,
-                    char_width * 0.8,
-                    font_size * 0.8,
-                ) {
-                    pb.push_rect(rect);
-                    if let Some(path) = pb.finish() {
-                        guarded_fill_path(
-                            pixmap,
-                            &path,
-                            paint,
-                            tiny_skia::FillRule::Winding,
-                            transform,
-                            clip_mask,
-                        );
-                    }
-                }
-            }
-
             x_cursor += (char_width + gs.char_space) / h_scale;
             if c == ' ' {
                 x_cursor += gs.word_space / h_scale;
@@ -2151,6 +2201,7 @@ impl TextRasterizer {
 
         Ok(x_cursor * h_scale)
     }
+    // ── end pdf_manipulator patch ──
 }
 
 impl Default for TextRasterizer {

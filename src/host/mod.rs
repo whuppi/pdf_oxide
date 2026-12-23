@@ -84,8 +84,8 @@ pub(crate) mod page_resources;
 pub mod font_optimizer;
 pub(crate) mod font_budget;
 pub(crate) mod font_subset;
-// The faces ship with the same feature pair that carries them today.
-#[cfg(all(feature = "pdfa", feature = "rendering"))]
+// The faces the renderer falls back on; PDF/A's retrofit of them is gated inside.
+#[cfg(feature = "rendering")]
 pub(crate) mod font_embed;
 #[cfg(all(feature = "pdfa", feature = "rendering"))]
 pub(crate) mod appearance_fill;

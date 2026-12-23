@@ -18,6 +18,7 @@ src/host/bridge_api.rs::SOURCE_FAILURE  thread  the message of the first read th
 src/host/caches.rs::DEFAULT  upstream-binding  the EngineCaches used when none is installed: the python, ffi and wasm.rs bindings and upstream tests; an executor always installs its own
 src/host/caches.rs::INSTALLED  executor  the pointer to the EngineCaches the current executor thread installed
 src/host/file_facts.rs::LEXICAL  thread  the rules the tokens one thread read since the last `take` broke; emptied by `take`
+src/host/font_embed/faces.rs::DECODED  machine  the bundled Liberation faces, each decoded once on first draw and read only
 src/host/plain_metadata.rs::ACTIVE  thread  whether the save on this thread keeps the metadata stream unfiltered; set by the save's guard, cleared when it drops
 src/host/heap.rs::MINE  executor  what the current thread holds and its peak
 src/host/heap.rs::OWNED  executor  how many process-owned calls the current thread is inside
