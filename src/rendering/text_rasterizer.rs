@@ -252,6 +252,7 @@ unsafe impl Sync for CachedFace {}
 impl CachedFace {
     fn new(data: Arc<Vec<u8>>, index: u32) -> Option<Self> {
         // ── pdf_manipulator patch: the text names its glyphs, so no shaper is built or kept ──
+        count_parse();
         let ttf_face: ttf_parser::Face<'_> = ttf_parser::Face::parse(&data, index).ok()?;
         let units_per_em = ttf_face.units_per_em() as f32;
         // SAFETY: ttf_face borrows the data slice. We store an Arc to that
@@ -266,6 +267,42 @@ impl CachedFace {
         })
     }
 }
+
+// ── pdf_manipulator patch: the parses a proof counts ──
+#[cfg(test)]
+thread_local! {
+    static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn count_parse() {
+    #[cfg(test)]
+    PARSES.with(|n| n.set(n.get() + 1));
+}
+// ── end pdf_manipulator patch ──
+
+// ── pdf_manipulator patch: a bundled face has no font database id, and its parsed form is the process's ──
+/// The face a text run is drawn with, as the parsed-face caches know it.
+#[derive(Clone, Copy)]
+enum FaceKey {
+    /// A face of the machine's font database.
+    Machine(fontdb::ID),
+    /// The bundled face at this index of the twelve.
+    Bundled(usize),
+}
+
+/// The bundled faces parsed, each once for the process on its first draw.
+static BUNDLED_FACES: [std::sync::OnceLock<Arc<CachedFace>>; 12] =
+    [const { std::sync::OnceLock::new() }; 12];
+
+fn bundled_face(index: usize, data: Arc<Vec<u8>>) -> Option<Arc<CachedFace>> {
+    if let Some(face) = BUNDLED_FACES[index].get() {
+        return Some(face.clone());
+    }
+    // Built outside the count of the lane that asked first, like the bytes.
+    let face = crate::host::heap::process_owned(|| CachedFace::new(data, 0).map(Arc::new))?;
+    Some(BUNDLED_FACES[index].get_or_init(|| face).clone())
+}
+// ── end pdf_manipulator patch ──
 
 // ── pdf_manipulator patch: the cache holds a byte budget of faces, evicting the least recently used ──
 static FACE_CACHE: std::sync::OnceLock<
@@ -678,7 +715,7 @@ impl TextRasterizer {
 
         // Find and load font - prioritize embedded font data
         let pdf_font_name = gs.font_name.as_deref().unwrap_or("Helvetica");
-        let font_data_and_index: Option<(Option<fontdb::ID>, Arc<Vec<u8>>, u32, bool)> =
+        let font_data_and_index: Option<(Option<FaceKey>, Arc<Vec<u8>>, u32, bool)> =
             if let Some(ref info) = font_info {
                 if let Some(ref embedded) = info.embedded_font_data {
                     // Simple (non-Type0) TrueType subsets whose sole cmap subtable
@@ -1065,12 +1102,12 @@ impl TextRasterizer {
     /// Find and load font data for `pdf_font_name` from system. Returns a
     /// `fontdb::ID` alongside the `Arc`-wrapped bytes so callers can look up
     /// the parsed-face cache.
-    // ── pdf_manipulator patch: a machine with no face for the name draws it with the bundled face of `base_font`'s class, which has no id ──
+    // ── pdf_manipulator patch: a machine with no face for the name draws it with the bundled face of `base_font`'s class ──
     fn load_font_data(
         &self,
         pdf_font_name: &str,
         base_font: &str,
-    ) -> Option<(Option<fontdb::ID>, Arc<Vec<u8>>, u32)> {
+    ) -> Option<(Option<FaceKey>, Arc<Vec<u8>>, u32)> {
         // ── end pdf_manipulator patch ──
         // Strip subset prefix (e.g., "ABCDEF+FontName" -> "FontName")
         let clean_name = if let Some(plus_idx) = pdf_font_name.find('+') {
@@ -1241,7 +1278,7 @@ impl TextRasterizer {
                         index,
                         arc_data.len()
                     );
-                    return Some((Some(id), arc_data, index));
+                    return Some((Some(FaceKey::Machine(id)), arc_data, index));
                 }
             }
         }
@@ -1251,8 +1288,9 @@ impl TextRasterizer {
             pdf_font_name,
             base_font
         );
-        let face = crate::host::font_embed::shared(crate::host::font_embed::index_for_name(base_font))?;
-        Some((None, face, 0))
+        let bundled = crate::host::font_embed::index_for_name(base_font);
+        let face = crate::host::font_embed::shared(bundled)?;
+        Some((Some(FaceKey::Bundled(bundled)), face, 0))
         // ── end pdf_manipulator patch ──
     }
 
@@ -1271,6 +1309,43 @@ impl TextRasterizer {
         gs: &GraphicsState,
     ) -> Result<f32> {
         self.render_text_fallback(pixmap, text, &Paint::default(), Transform::identity(), gs, None)
+    }
+
+    /// Draws `runs` text runs in the unembedded font `name`, as a page does,
+    /// and says whether any of them left ink.
+    #[cfg(test)]
+    pub(crate) fn draw_runs(&self, name: &str, runs: usize) -> Result<bool> {
+        let mut pixmap = Pixmap::new(64, 64).ok_or(Error::InvalidPdf("pixmap".to_string()))?;
+        let mut gs = GraphicsState::new();
+        gs.font_size = 12.0;
+        let (id, data, index) = self
+            .load_font_data(name, name)
+            .ok_or(Error::InvalidPdf("no face".to_string()))?;
+        for _ in 0..runs {
+            self.render_unicode_text(
+                &mut pixmap,
+                "AB",
+                b"AB",
+                None,
+                id,
+                Arc::clone(&data),
+                index,
+                &Paint::default(),
+                Transform::identity(),
+                &gs,
+                None,
+                name,
+                false,
+            )?;
+        }
+        Ok(pixmap.data().iter().any(|&byte| byte != 0))
+    }
+
+    /// How many font faces this thread has parsed to draw text, as proof that a
+    /// face the process holds is parsed once.
+    #[cfg(test)]
+    pub(crate) fn parses_by_this_thread() -> usize {
+        PARSES.with(std::cell::Cell::get)
     }
 
     /// The face this rasterizer draws the unembedded font `name` with.
@@ -1294,7 +1369,7 @@ impl TextRasterizer {
         text: &str,
         bytes: &[u8],
         font_info: Option<&crate::fonts::FontInfo>,
-        font_id: Option<fontdb::ID>,
+        font_id: Option<FaceKey>,
         font_data: Arc<Vec<u8>>,
         index: u32,
         paint: &Paint,
@@ -1310,8 +1385,13 @@ impl TextRasterizer {
         // 1. Resolve faces — prefer process-wide cache to avoid re-parsing font tables
         //    on every text segment.  Embedded fonts (font_id == None) are not cached
         //    because they are unique per-PDF and typically only rendered once.
-        let cached_arc: Option<Arc<CachedFace>> =
-            font_id.and_then(|id| cached_face(id, Arc::clone(&font_data), index));
+        // ── pdf_manipulator patch: a bundled face is kept parsed beside its bytes ──
+        let cached_arc: Option<Arc<CachedFace>> = match font_id {
+            Some(FaceKey::Machine(id)) => cached_face(id, Arc::clone(&font_data), index),
+            Some(FaceKey::Bundled(bundled)) => bundled_face(bundled, Arc::clone(&font_data)),
+            None => None,
+        };
+        // ── end pdf_manipulator patch ──
 
         // ── pdf_manipulator patch: the face is parsed once for outlines and cmap; no shaper is built ──
         // Storage for locally-created faces when there is no cache entry
@@ -1326,6 +1406,7 @@ impl TextRasterizer {
             ttf_face_ref = &c.ttf_face;
             units_per_em = c.units_per_em;
         } else {
+            count_parse();
             _local_ttf = ttf_parser::Face::parse(&font_data, index).ok();
             if _local_ttf.is_none() {
                 if allow_fallback {
