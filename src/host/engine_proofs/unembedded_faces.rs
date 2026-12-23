@@ -153,6 +153,20 @@ fn a_machine_bold_face_of_the_family_is_taken() {
     });
 }
 
+/// A bundled face is parsed once for the process, however many text runs and
+/// renderers draw with it: on web every unembedded font takes this path.
+///
+/// No Dart battery can observe it, and in a process of its own, since the
+/// parsed faces are the process's.
+#[test]
+fn a_bundled_face_is_parsed_once_for_every_text_run() {
+    alone(module_path!(), "a_bundled_face_is_parsed_once_for_every_text_run", || {
+        assert!(without_fonts().draw_runs("Helvetica", 100).expect("drawn"), "no ink");
+        assert!(without_fonts().draw_runs("Helvetica", 100).expect("drawn"), "no ink");
+        assert_eq!(TextRasterizer::parses_by_this_thread(), 1);
+    });
+}
+
 /// A face is decoded when a font first draws with it, once, and every
 /// renderer shares that one copy.
 ///

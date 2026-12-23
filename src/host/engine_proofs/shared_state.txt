@@ -34,6 +34,7 @@ src/python.rs::PYO3_LOG_RESET_HANDLE  upstream-binding  the Python logging handl
 src/rendering/band.rs::FILLS  thread  a count of the fills one thread handed to the rasteriser, compared around a drawing and reset when a lane starts
 src/rendering/page_renderer.rs::EMPTY  machine  an empty set of layer names, a constant
 src/rendering/page_renderer.rs::GRAY_FALLBACK  machine  the name object DeviceGray, a constant
+src/rendering/text_rasterizer.rs::BUNDLED_FACES  machine  the bundled Liberation faces parsed, each once on first draw and read only
 src/rendering/text_rasterizer.rs::CJK_FALLBACK  machine  the CJK face found in the machine's fonts, kept for the process
 src/rendering/text_rasterizer.rs::FACE_CACHE  machine  the machine's font faces under a byte budget; inserts run in heap::process_owned
 src/rendering/text_rasterizer.rs::FONT_BYTES_CACHE  machine  the machine's font files under a byte budget; inserts run in heap::process_owned
