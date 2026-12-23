@@ -12,13 +12,16 @@
 //!
 //! Lifecycle:
 //!   1. Lane thread locks the mutex
-//!   2. Lane thread writes (offset, count) to shared buffer and notes the
-//!      response word it will wait to see change
+//!   2. Lane thread numbers the request and writes (offset, count) to the
+//!      shared buffer
 //!   3. Lane thread calls notify_fn (wakes Dart listener)
 //!   4. Lane thread blocks on condvar (atomically unlocks mutex + parks)
-//!   5. Dart reads from DataSource, writes bytes to shared buffer
-//!   6. Dart publishes READY in the response word, locks mutex, signals
-//!      condvar, unlocks mutex
+//!   5. Dart reads from DataSource, writes the bytes and their length to the
+//!      shared buffer
+//!   6. Dart calls `channel_answer_read`, which locks the mutex, stores the
+//!      response word (request number + READY), signals the condvar and
+//!      unlocks. The word is stored nowhere else: the lane reads it under the
+//!      mutex, so it cannot see the word before the bytes
 //!   7. Lane thread wakes (mutex re-locked), copies bytes, unlocks, returns
 //!
 //! Cancellation: FLAG_CANCELLED lives in the channel's own cancel word,

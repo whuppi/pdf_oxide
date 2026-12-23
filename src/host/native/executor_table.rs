@@ -481,12 +481,19 @@ pub unsafe extern "C" fn channel_destroy_read(buf: *mut u8) {
     sb::destroy_sync(buf, sb::read_channel::OFFSET_SYNC_PTR);
 }
 
-/// Signal the read-channel condvar (host filled a request).
+/// Answer read request number `request` with `kind` (`FLAG_READY` after the
+/// payload and its length are written, or `FLAG_ERROR`) and wake the lane.
 /// # Safety
 /// `buf` must have been initialized via `channel_init_read`.
 #[no_mangle]
-pub unsafe extern "C" fn channel_signal_read(buf: *mut u8) {
-    sb::notify(buf, sb::read_channel::OFFSET_SYNC_PTR);
+pub unsafe extern "C" fn channel_answer_read(buf: *mut u8, request: u32, kind: u32) {
+    sb::answer(
+        buf,
+        sb::read_channel::OFFSET_SYNC_PTR,
+        sb::read_channel::OFFSET_RESPONSE,
+        request,
+        kind,
+    );
 }
 
 /// Initialize the sync pair inside a write-channel buffer.
@@ -505,12 +512,20 @@ pub unsafe extern "C" fn channel_destroy_write(buf: *mut u8) {
     sb::destroy_sync(buf, sb::write_channel::OFFSET_SYNC_PTR);
 }
 
-/// Signal the write-channel condvar (host acknowledged a chunk).
+/// Answer write request number `request` with `kind` (`FLAG_ACK` once the
+/// host has read the chunk out of the buffer, or `FLAG_ERROR`) and wake the
+/// lane.
 /// # Safety
 /// `buf` must have been initialized via `channel_init_write`.
 #[no_mangle]
-pub unsafe extern "C" fn channel_signal_write(buf: *mut u8) {
-    sb::notify(buf, sb::write_channel::OFFSET_SYNC_PTR);
+pub unsafe extern "C" fn channel_answer_write(buf: *mut u8, request: u32, kind: u32) {
+    sb::answer(
+        buf,
+        sb::write_channel::OFFSET_SYNC_PTR,
+        sb::write_channel::OFFSET_RESPONSE,
+        request,
+        kind,
+    );
 }
 
 // ── Tests ───────────────────────────────────────────────────────────
@@ -532,6 +547,65 @@ mod tests {
             thread::sleep(Duration::from_millis(2));
         }
         cond()
+    }
+
+    /// Calls `answer` for request 7 from another thread while this one holds
+    /// the channel's pair mutex, and asserts that the response word changes
+    /// only after the unlock. The lane reads the word under that mutex, so a
+    /// word stored outside it could be seen before the payload.
+    fn assert_published_under_the_mutex(
+        mut buf: Vec<u8>,
+        sync_offset: usize,
+        response_offset: usize,
+        cancel_offset: usize,
+        kind: u32,
+        answer: unsafe extern "C" fn(*mut u8, u32, u32),
+    ) {
+        let base = buf.as_mut_ptr();
+        unsafe { sb::init_sync(base, sync_offset) };
+        sb::set_cancelled(base, cancel_offset);
+        let pair = unsafe { sb::get_sync(base, sync_offset) };
+        let guard = pair.mutex.lock().unwrap();
+
+        let address = base as usize;
+        let host = thread::spawn(move || unsafe { answer(address as *mut u8, 7, kind) });
+        // A correct answer blocks on the lock for as long as it is held; the
+        // bound only limits how long a wrong one is given to show itself.
+        let until = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < until {
+            assert_eq!(sb::load_response(base, response_offset), 0, "published without the mutex");
+            thread::yield_now();
+        }
+        drop(guard);
+        host.join().unwrap();
+
+        assert_eq!(sb::load_response(base, response_offset), (7 << sb::RESPONSE_SEQ_SHIFT) | kind);
+        assert!(sb::is_cancelled(base, cancel_offset), "an answer must not clear a cancel");
+        unsafe { sb::destroy_sync(base, sync_offset) };
+    }
+
+    #[test]
+    fn a_read_answer_is_published_only_under_the_channel_mutex() {
+        assert_published_under_the_mutex(
+            vec![0u8; sb::read_channel::TOTAL_SIZE],
+            sb::read_channel::OFFSET_SYNC_PTR,
+            sb::read_channel::OFFSET_RESPONSE,
+            sb::read_channel::OFFSET_CANCEL,
+            sb::FLAG_READY,
+            channel_answer_read,
+        );
+    }
+
+    #[test]
+    fn a_write_answer_is_published_only_under_the_channel_mutex() {
+        assert_published_under_the_mutex(
+            vec![0u8; sb::write_channel::TOTAL_SIZE],
+            sb::write_channel::OFFSET_SYNC_PTR,
+            sb::write_channel::OFFSET_RESPONSE,
+            sb::write_channel::OFFSET_CANCEL,
+            sb::FLAG_ACK,
+            channel_answer_write,
+        );
     }
 
     /// Minimal parseable request: op "open" with zero fields. With a

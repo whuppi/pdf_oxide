@@ -4,7 +4,10 @@
 //!
 //! Implements `Write` for the PDF engine. Output chunks flow to the
 //! host (Dart main isolate) via shared memory + condvar. The lane
-//! thread blocks until the host acknowledges each chunk.
+//! thread blocks until the host acknowledges each chunk through
+//! `channel_answer_write`, which stores the response word under the pair
+//! mutex, so the next chunk is written only after the host's reads of this
+//! one.
 //!
 //! The engine tracks byte offsets through a counting wrapper
 //! (`CountingWriter`); no seek ever occurs on the output. Output is

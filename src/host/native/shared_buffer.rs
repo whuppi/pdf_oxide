@@ -14,7 +14,8 @@
 //! stored in the buffer's sync_ptr slot (Dart never reads it).
 //! Cross-platform: Linux, macOS, Windows, Android, iOS.
 //! The lane thread sleeps (zero CPU) while waiting. The Dart isolate
-//! signals via an FFI call that locks the mutex before notify_one().
+//! answers via an FFI call that stores the response word and calls
+//! notify_one() with the mutex held.
 
 use crate::host::native::cancel::CancelFlags;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -29,8 +30,9 @@ use std::time::Duration;
 //   request word  — written only by Rust. A sequence number, bumped on
 //                   every request the channel carries, for the channel's
 //                   whole life (a held channel outlives its jobs).
-//   response word — written only by Dart. Low nibble: the kind of the
-//                   response (READY / ERROR / ACK). Upper 28 bits: the
+//   response word — written only by `answer`, the call the Dart host
+//                   makes, under the pair mutex. Low nibble: the kind of
+//                   the response (READY / ERROR / ACK). Upper 28 bits: the
 //                   request number being answered, echoed. Rust takes a
 //                   response only when it echoes the request it waits on,
 //                   so the late answer of a cancelled request, landing
@@ -63,7 +65,7 @@ pub const REQUEST_SEQ_MASK: u32 = u32::MAX >> RESPONSE_SEQ_SHIFT;
 // 0       request_offset     8      byte offset engine wants to read
 // 8       request_count      8      byte count engine wants
 // 16      response_length    8      bytes actually returned by host
-// 24      response           4      Dart-written word: kind + echoed request number
+// 24      response           4      answer word: kind + echoed request number
 // 28      cancel             4      Rust-written word: FLAG_CANCELLED
 // 32      sync_ptr           8      *mut SyncPair (Rust-side only, Dart never reads)
 // 40      request            4      Rust-written word: request number
@@ -81,7 +83,7 @@ pub mod read_channel {
     pub const OFFSET_REQUEST_COUNT: usize = 8;
     /// Offset of the actual response length (i64).
     pub const OFFSET_RESPONSE_LENGTH: usize = 16;
-    /// Offset of the response word (u32), written only by Dart.
+    /// Offset of the response word (u32), written only by `answer`.
     pub const OFFSET_RESPONSE: usize = 24;
     /// Offset of the cancel word (u32), written only by Rust.
     pub const OFFSET_CANCEL: usize = 28;
@@ -100,7 +102,7 @@ pub mod read_channel {
 //
 // Offset  Field              Size   Purpose
 // 0       chunk_length       8      bytes in this output chunk
-// 8       response           4      Dart-written word: kind + echoed request number
+// 8       response           4      answer word: kind + echoed request number
 // 12      cancel             4      Rust-written word: FLAG_CANCELLED
 // 16      sync_ptr           8      *mut SyncPair (Rust-side only, Dart never reads)
 // 24      request            4      Rust-written word: request number
@@ -114,7 +116,7 @@ pub mod write_channel {
 
     /// Offset of the chunk length (i64).
     pub const OFFSET_CHUNK_LENGTH: usize = 0;
-    /// Offset of the response word (u32), written only by Dart.
+    /// Offset of the response word (u32), written only by `answer`.
     pub const OFFSET_RESPONSE: usize = 8;
     /// Offset of the cancel word (u32), written only by Rust.
     pub const OFFSET_CANCEL: usize = 12;
@@ -160,8 +162,9 @@ pub unsafe fn data_ptr(base: *mut u8, offset: usize) -> *mut u8 {
 }
 
 #[inline]
-/// Load the response word (written only by Dart) with Acquire, so the
-/// payload Dart wrote before it is visible once the word has changed.
+/// Load the response word. The lane calls this with the pair mutex held,
+/// and `answer` stores the word under it: that is what makes the payload the
+/// host wrote before answering visible with the word.
 pub fn load_response(base: *const u8, response_offset: usize) -> u32 {
     unsafe { flags_ref(base, response_offset).load(Ordering::Acquire) }
 }
@@ -216,8 +219,9 @@ pub fn next_request(base: *mut u8, request_offset: usize) -> u32 {
 }
 
 #[cfg(test)]
-/// Answer request number `request` the way the Dart host does: publish the
-/// response kind and the echoed request number in one store.
+/// Store an answer to request number `request` without the lock and the
+/// signal of `answer`, for a test host that runs inside the lane's own
+/// `notify_fn`, where the pair mutex is already held.
 pub fn host_respond_to(base: *mut u8, response_offset: usize, request: u32, kind: u32) {
     let word = (request << RESPONSE_SEQ_SHIFT) | kind;
     unsafe { flags_ref(base, response_offset).store(word, Ordering::Release) };
@@ -284,16 +288,28 @@ pub unsafe fn destroy_sync(base: *mut u8, ptr_offset: usize) {
     }
 }
 
-/// Signal the condvar. Called from Dart via FFI after fulfilling a request.
+/// Publish the host's answer to request number `request` and wake the lane.
 ///
-/// MUST lock the mutex before signaling — this prevents lost wakeups
-/// when the signal fires between the waiter's flag-check and park.
+/// The response word is stored while the pair mutex is held, and the lane
+/// reads it only under that mutex, so the lane that sees the word also sees
+/// everything the host stored before this call: the payload and its length,
+/// or, for a write, the host's reads of the chunk it took. Holding the mutex
+/// across the signal also keeps the wake from being lost between the lane's
+/// check and its park.
 ///
 /// # Safety
 /// `base` must have been initialized via `init_sync`.
-pub unsafe fn notify(base: *mut u8, ptr_offset: usize) {
-    let pair = &*read_sync_ptr(base, ptr_offset);
+pub unsafe fn answer(
+    base: *mut u8,
+    sync_offset: usize,
+    response_offset: usize,
+    request: u32,
+    kind: u32,
+) {
+    let pair = &*read_sync_ptr(base, sync_offset);
+    let word = (request << RESPONSE_SEQ_SHIFT) | (kind & RESPONSE_KIND_MASK);
     let _guard = pair.mutex.lock().unwrap();
+    flags_ref(base, response_offset).store(word, Ordering::Release);
     pair.condvar.notify_one();
 }
 
@@ -457,8 +473,8 @@ mod tests {
         let ptr_offset = 32;
         unsafe {
             init_sync(buf.as_mut_ptr(), ptr_offset);
-            // notify should not panic
-            notify(buf.as_mut_ptr(), ptr_offset);
+            // an answer with no waiter should not panic
+            answer(buf.as_mut_ptr(), ptr_offset, 24, 1, FLAG_READY);
             destroy_sync(buf.as_mut_ptr(), ptr_offset);
         }
     }
