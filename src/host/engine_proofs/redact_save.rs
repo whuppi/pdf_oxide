@@ -3,6 +3,7 @@
 //! content; an applied mark removes its content and draws its box.
 
 use super::support::{contains, open_editor_from_bytes, stream_object};
+pub(super) use super::support::{obj, write_pdf};
 use crate::editor::{DocumentEditor, SaveOptions};
 use crate::object::{Object, ObjectRef};
 use crate::rendering::{render_page, RenderOptions};
@@ -15,37 +16,8 @@ pub(super) const DPI: u32 = 150;
 const BOX: [f32; 4] = [15.0, 135.0, 130.0, 170.0];
 const RED: [f32; 3] = [1.0, 0.0, 0.0];
 
-pub(super) fn obj(id: u32, body: &str) -> (u32, Vec<u8>) {
-    (id, format!("{id} 0 obj\n{body}\nendobj\n").into_bytes())
-}
-
 pub(super) fn stream(id: u32, data: &[u8]) -> (u32, Vec<u8>) {
     (id, stream_object(id, "", data))
-}
-
-/// Writes objects by their ids in order. The ids need not be consecutive.
-pub(super) fn write_pdf(objs: &[(u32, Vec<u8>)]) -> Vec<u8> {
-    let mut sorted: Vec<&(u32, Vec<u8>)> = objs.iter().collect();
-    sorted.sort_by_key(|(id, _)| *id);
-    let mut out = b"%PDF-1.4\n".to_vec();
-    let mut offsets = std::collections::BTreeMap::new();
-    for (id, bytes) in sorted {
-        offsets.insert(*id, out.len());
-        out.extend_from_slice(bytes);
-    }
-    let size = objs.iter().map(|(id, _)| *id).max().unwrap_or(0) + 1;
-    let xref_at = out.len();
-    out.extend_from_slice(format!("xref\n0 {size}\n0000000000 65535 f \n").as_bytes());
-    for id in 1..size {
-        match offsets.get(&id) {
-            Some(off) => out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes()),
-            None => out.extend_from_slice(b"0000000000 65535 f \n"),
-        }
-    }
-    out.extend_from_slice(
-        format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref_at}\n%%EOF\n").as_bytes(),
-    );
-    out
 }
 
 /// Widths for the 95 codes of a Helvetica-like font: every glyph 600/1000 em.

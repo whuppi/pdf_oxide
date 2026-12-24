@@ -2,8 +2,7 @@
 //! form an appearance draws, shows glyphs with, with the clause of the level,
 //! and only for a font that shows glyphs.
 
-use super::redact_save::{obj, write_pdf};
-use super::support::stream_object;
+use super::support::{obj, stream_object, write_pdf};
 use crate::compliance::{validate_pdf_a, ErrorCode, PdfALevel};
 use crate::PdfDocument;
 
