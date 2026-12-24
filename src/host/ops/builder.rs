@@ -341,6 +341,7 @@ fn handle_builder_page_op(
             w: req.get_f64("width").unwrap_or(0.0) as f32,
             h: req.get_f64("height").unwrap_or(0.0) as f32,
             default_value: req.get_str("defaultValue").map(|s| s.to_string()),
+            read_only: req.get_bool("readOnly").unwrap_or(false),
         },
         "checkbox" => dispatch::PageOp::Checkbox {
             name: req.get_str("name").unwrap_or("").to_string(),
@@ -349,6 +350,7 @@ fn handle_builder_page_op(
             w: req.get_f64("width").unwrap_or(0.0) as f32,
             h: req.get_f64("height").unwrap_or(0.0) as f32,
             checked: req.get_bool("checked").unwrap_or(false),
+            read_only: req.get_bool("readOnly").unwrap_or(false),
         },
         "comboBox" => dispatch::PageOp::ComboBox {
             name: req.get_str("name").unwrap_or("").to_string(),
@@ -358,6 +360,7 @@ fn handle_builder_page_op(
             h: req.get_f64("height").unwrap_or(0.0) as f32,
             options: req.get_string_list("options").unwrap_or_default().into_iter().map(|s| s.to_string()).collect(),
             selected: req.get_str("selected").map(|s| s.to_string()),
+            read_only: req.get_bool("readOnly").unwrap_or(false),
         },
         "pushButton" => dispatch::PageOp::PushButton {
             name: req.get_str("name").unwrap_or("").to_string(),
@@ -366,6 +369,7 @@ fn handle_builder_page_op(
             w: req.get_f64("width").unwrap_or(0.0) as f32,
             h: req.get_f64("height").unwrap_or(0.0) as f32,
             caption: req.get_str("caption").unwrap_or("").to_string(),
+            read_only: req.get_bool("readOnly").unwrap_or(false),
         },
         "signatureField" => dispatch::PageOp::SignatureField {
             name: req.get_str("name").unwrap_or("").to_string(),
@@ -384,6 +388,7 @@ fn handle_builder_page_op(
                 ws: options.iter().map(|o| option_f32(o, "width")).collect(),
                 hs: options.iter().map(|o| option_f32(o, "height")).collect(),
                 selected: req.get_str("selected").map(|s| s.to_string()),
+                read_only: req.get_bool("readOnly").unwrap_or(false),
             }
         }
         "fieldKeystroke" => dispatch::PageOp::FieldKeystroke(req.get_str("script").unwrap_or("").to_string()),
@@ -830,6 +835,7 @@ mod tests {
             w: 200.0,
             h: 20.0,
             default_value: None,
+            read_only: false,
         }
     }
 

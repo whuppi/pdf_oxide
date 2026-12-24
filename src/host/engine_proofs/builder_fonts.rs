@@ -308,9 +308,9 @@ fn every_path_that_draws_text_uses_the_fallback_or_refuses_the_save() {
         ("columns", vec![PageOp::Columns { column_count: 2, gap_pt: 10.0, text: han.clone() }]),
         ("watermark", vec![PageOp::Watermark(han.clone())]),
         ("freeText", vec![PageOp::FreeText { x: 72.0, y: 500.0, w: 200.0, h: 40.0, text: han.clone() }]),
-        ("textField", vec![PageOp::TextField { name: "f".into(), x: 72.0, y: 400.0, w: 100.0, h: 20.0, default_value: Some(han.clone()) }]),
-        ("comboBox", vec![PageOp::ComboBox { name: "c".into(), x: 72.0, y: 400.0, w: 100.0, h: 20.0, options: vec![han.clone()], selected: Some(han.clone()) }]),
-        ("pushButton", vec![PageOp::PushButton { name: "b".into(), x: 72.0, y: 400.0, w: 100.0, h: 20.0, caption: han.clone() }]),
+        ("textField", vec![PageOp::TextField { name: "f".into(), x: 72.0, y: 400.0, w: 100.0, h: 20.0, default_value: Some(han.clone()), read_only: false }]),
+        ("comboBox", vec![PageOp::ComboBox { name: "c".into(), x: 72.0, y: 400.0, w: 100.0, h: 20.0, options: vec![han.clone()], selected: Some(han.clone()), read_only: false }]),
+        ("pushButton", vec![PageOp::PushButton { name: "b".into(), x: 72.0, y: 400.0, w: 100.0, h: 20.0, caption: han.clone(), read_only: false }]),
         ("streamingTable", vec![PageOp::StreamingTableBlock { config_columns: vec![(han.clone(), None, crate::writer::CellAlign::Left)], repeat_header: false, has_header: true, rows: vec![vec![(han.clone(), 1)]], mode: "fixed".into(), sample_rows: 1, min_col_width_pt: 20.0, max_col_width_pt: 200.0, max_rowspan: 1 }]),
     ];
     let mut failures: Vec<String> = Vec::new();
@@ -419,7 +419,7 @@ fn an_editable_field_embeds_the_whole_face_and_a_read_only_one_a_subset() {
         builder.begin_page(PageSize::A4);
         apply_page_op(
             &mut builder,
-            PageOp::TextField { name: "f".into(), x: 72.0, y: 400.0, w: 100.0, h: 20.0, default_value: Some("東".into()) },
+            PageOp::TextField { name: "f".into(), x: 72.0, y: 400.0, w: 100.0, h: 20.0, default_value: Some("東".into()), read_only: false },
         )
         .unwrap();
         if read_only {
@@ -446,7 +446,7 @@ fn a_text_field_opens_with_its_default_value() {
     builder.begin_page(PageSize::A4);
     apply_page_op(
         &mut builder,
-        PageOp::TextField { name: "f".into(), x: 72.0, y: 400.0, w: 100.0, h: 20.0, default_value: Some("Hello".into()) },
+        PageOp::TextField { name: "f".into(), x: 72.0, y: 400.0, w: 100.0, h: 20.0, default_value: Some("Hello".into()), read_only: false },
     )
     .unwrap();
     builder.end_page();

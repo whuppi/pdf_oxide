@@ -2673,6 +2673,8 @@ pub enum PageOp {
         h: f32,
         /// Optional default value.
         default_value: Option<String>,
+        /// Whether the field is displayed but not editable.
+        read_only: bool,
     },
     /// Add a checkbox field.
     Checkbox {
@@ -2688,6 +2690,8 @@ pub enum PageOp {
         h: f32,
         /// Initial checked state.
         checked: bool,
+        /// Whether the field is displayed but not editable.
+        read_only: bool,
     },
     /// Add a combo box (dropdown) field.
     ComboBox {
@@ -2705,6 +2709,8 @@ pub enum PageOp {
         options: Vec<String>,
         /// Initially selected option.
         selected: Option<String>,
+        /// Whether the field is displayed but not editable.
+        read_only: bool,
     },
     /// Add a push button field.
     PushButton {
@@ -2720,6 +2726,8 @@ pub enum PageOp {
         h: f32,
         /// Button label text.
         caption: String,
+        /// Whether the field is displayed but not editable.
+        read_only: bool,
     },
     /// Add an empty digital signature field.
     SignatureField {
@@ -2750,6 +2758,8 @@ pub enum PageOp {
         hs: Vec<f32>,
         /// Initially selected value.
         selected: Option<String>,
+        /// Whether the group is displayed but not editable.
+        read_only: bool,
     },
     /// Attach a JavaScript keystroke action to the most recent field.
     FieldKeystroke(String),
@@ -3026,17 +3036,45 @@ pub fn apply_page_op(builder: &mut DocumentBuilder, op: PageOp) -> Result<()> {
             }
         }
         PageOp::Watermark(text) => page.watermark(&text),
-        PageOp::TextField { name, x, y, w, h, default_value } => page.text_field(name, x, y, w, h, default_value),
-        PageOp::Checkbox { name, x, y, w, h, checked } => page.checkbox(&name, x, y, w, h, checked),
-        PageOp::ComboBox { name, x, y, w, h, options, selected } => page.combo_box(name, x, y, w, h, options, selected),
-        PageOp::PushButton { name, x, y, w, h, caption } => page.push_button(&name, x, y, w, h, &caption),
+        PageOp::TextField { name, x, y, w, h, default_value, read_only } => {
+            let field = page.text_field(name, x, y, w, h, default_value);
+            if read_only {
+                field.read_only();
+            }
+            field
+        }
+        PageOp::Checkbox { name, x, y, w, h, checked, read_only } => {
+            let field = page.checkbox(&name, x, y, w, h, checked);
+            if read_only {
+                field.read_only();
+            }
+            field
+        }
+        PageOp::ComboBox { name, x, y, w, h, options, selected, read_only } => {
+            let field = page.combo_box(name, x, y, w, h, options, selected);
+            if read_only {
+                field.read_only();
+            }
+            field
+        }
+        PageOp::PushButton { name, x, y, w, h, caption, read_only } => {
+            let field = page.push_button(&name, x, y, w, h, &caption);
+            if read_only {
+                field.read_only();
+            }
+            field
+        }
         PageOp::SignatureField { name, x, y, w, h } => page.signature_field(&name, x, y, w, h),
-        PageOp::RadioGroup { name, values, xs, ys, ws, hs, selected } => {
+        PageOp::RadioGroup { name, values, xs, ys, ws, hs, selected, read_only } => {
             let buttons: Vec<(String, f32, f32, f32, f32)> = values.into_iter()
                 .zip(xs).zip(ys).zip(ws).zip(hs)
                 .map(|((((v, x), y), w), h)| (v, x, y, w, h))
                 .collect();
-            page.radio_group(name, buttons, selected)
+            let group = page.radio_group(name, buttons, selected);
+            if read_only {
+                group.read_only();
+            }
+            group
         }
         PageOp::FieldKeystroke(script) => page.field_keystroke(script),
         PageOp::FieldFormat(script) => page.field_format(script),
