@@ -157,6 +157,11 @@ fn an_edit_costs_what_it_touches_not_what_is_staged() {
         if kind.starts_with("background watermark") && last.1 > 5_000 {
             wrong.push(format!("{kind}: {} allocations for one page of {PAGES}", last.1));
         }
+        // A first value on a field looks the field up; reading every field of
+        // the form for it, on each call, is many times this bound.
+        if kind.starts_with("form field value") && last.1 > 500 {
+            wrong.push(format!("{kind}: {} allocations for one field of {PAGES}", last.1));
+        }
         // The margin covers a staged map doubling on the measured edit and the
         // page-bounded copies, not a copy of what is staged.
         if last.1 > first.1 + 200 {

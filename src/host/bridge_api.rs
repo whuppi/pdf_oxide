@@ -260,7 +260,7 @@ pub(crate) fn handle_request(
                 document.forget_reads();
             }
             if let Some(editor) = ctx.state.editors.get_mut(&handle) {
-                editor.source_mut().forget_reads();
+                editor.forget_reads();
             }
         }
         ctx.state.caches().clear_fonts();
