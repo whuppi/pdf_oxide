@@ -22,6 +22,8 @@ pub struct Std14Flags {
     pub is_times: bool,
     /// Font is one of the Courier (monospace) family.
     pub is_courier: bool,
+    /// Font is ZapfDingbats.
+    pub is_zapf: bool,
     /// Font name carries a Bold marker.
     pub is_bold: bool,
     /// Font name carries a BoldItalic marker.
@@ -3051,8 +3053,14 @@ impl FontInfo {
     }
 
     /// The mark a `/Differences` glyph name of ZapfDingbats puts at `char_code`.
+    /// Whether this font is ZapfDingbats: asked for every glyph, so it is
+    /// answered from the memoized classification.
+    fn is_zapf(&self) -> bool {
+        self.std14_memo.get_or_init(|| self.classify_std14()).is_some_and(|font| font.is_zapf)
+    }
+
     fn zapf_named_char(&self, char_code: u32) -> Option<char> {
-        if !is_zapf_dingbats(&self.base_font) {
+        if !self.is_zapf() {
             return None;
         }
         let name = self.diff_glyph_names.get(&u8::try_from(char_code).ok()?)?;
@@ -3074,7 +3082,7 @@ impl FontInfo {
                 }
             }
         }
-        if is_zapf_dingbats(&self.base_font) {
+        if self.is_zapf() {
             // A glyph name of the font in `/Differences` moves its mark, and
             // its width with it, to this code.
             let code = match self.zapf_named_char(u32::from(char_code)) {
@@ -3227,6 +3235,7 @@ impl FontInfo {
         Some(Std14Flags {
             is_times,
             is_courier,
+            is_zapf: is_zapf_dingbats(&self.base_font),
             is_bold: name.contains("Bold"),
             is_bold_italic: name.contains("BoldItalic"),
             is_helvetica,
@@ -5825,9 +5834,17 @@ fn symbol_encoding_lookup(code: u8) -> Option<char> {
     }
 }
 
+// The names compared with ZapfDingbats, for the proofs.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ZAPF_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether `base_font` names ZapfDingbats (a subset tag, six capital letters and
 /// `+`, is ignored).
 pub(crate) fn is_zapf_dingbats(base_font: &str) -> bool {
+    #[cfg(test)]
+    ZAPF_CHECKS.with(|checks| checks.set(checks.get() + 1));
     match base_font.split_once('+') {
         Some((tag, rest)) if tag.len() == 6 && tag.bytes().all(|b| b.is_ascii_uppercase()) => {
             rest == "ZapfDingbats"
