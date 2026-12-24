@@ -576,6 +576,37 @@ struct FlatSet {
     xobjects: Vec<(u32, String)>,
 }
 
+/// The texts of one appearance laid out over the `/DA` font and fallback fonts.
+struct FallbackRuns {
+    /// The fallback fonts by resource name
+    fonts: HashMap<String, Object>,
+    /// The objects of the embedded subsets
+    extra_objects: Vec<(u32, Object)>,
+    /// Each text's runs: the resource name of a fallback font, or `None` for
+    /// the `/DA` font, and the string operand
+    shown: HashMap<String, Vec<(Option<String>, String)>>,
+    /// The characters no font draws
+    missing: String,
+}
+
+impl FallbackRuns {
+    /// The operators that select fonts and show `text`.
+    fn show(&self, text: &str, da_font: &str, size: f32) -> String {
+        let Some(runs) = self.shown.get(text) else {
+            return crate::writer::form_fields::show_win_ansi(text, da_font, size);
+        };
+        let mut content = String::new();
+        for (font, operand) in runs {
+            match font {
+                Some(name) => content.push_str(&format!("/{name} {size} Tf\n")),
+                None => content.push_str(&format!("{da_font} {size} Tf\n")),
+            }
+            content.push_str(&format!("{operand} Tj\n"));
+        }
+        content
+    }
+}
+
 /// What one flatten of one page draws and takes off the page.
 #[derive(Default)]
 struct Flattened {
@@ -11595,6 +11626,14 @@ impl DocumentEditor {
         if text.is_empty() || !text.chars().any(|c| form_fallback::classify(c).is_some()) {
             return Ok(None);
         }
+        // A list box draws its options, not its value alone.
+        if matches!(annotation.field_type, Some(WidgetFieldType::Choice { ref options, .. }) if !options.is_empty())
+            && annotation.raw_dict.as_ref().is_some_and(|dict| {
+                !crate::host::form_choice::is_combo(crate::host::form_choice::flags_of(&self.source, dict))
+            })
+        {
+            return Ok(None);
+        }
 
         // ── pdf_manipulator patch: fallback availability is a runtime question
         // (registered font first, compiled-in asset second), not a compile-time
@@ -11610,10 +11649,6 @@ impl DocumentEditor {
         annotation: &crate::annotations::Annotation,
         text: &str,
     ) -> Result<Option<AnnotationAppearance>> {
-        use crate::fonts::form_fallback::{self, Fallback};
-        use crate::writer::{build_embedded_font_objects, EmbeddedFont};
-        use std::collections::BTreeMap;
-
         let rect = match annotation.rect {
             Some(r) => r,
             None => return Ok(None),
@@ -11641,84 +11676,15 @@ impl DocumentEditor {
             }
         }
 
-        // Parse the value into runs, and build one EmbeddedFont per fallback
-        // kind present, recording the glyphs each run uses.
-        let runs = form_fallback::split_runs(text);
-        let mut fonts: BTreeMap<Fallback, EmbeddedFont> = BTreeMap::new();
-        for run in &runs {
-            if let Some(kind) = run.fallback {
-                if !fonts.contains_key(&kind) {
-                    // ── pdf_manipulator patch: registered-or-embedded lookup;
-                    // a missing font degrades to the /DA path with a warning
-                    // (the pre-registry builds said "rebuild with the
-                    // `cjk-form-fonts` feature" here). ──
-                    let sample: String = runs
-                        .iter()
-                        .filter(|r| r.fallback == Some(kind))
-                        .map(|r| r.text.as_str())
-                        .collect();
-                    let bytes = match form_fallback::resolve_font_bytes(kind, &sample) {
-                        Some(b) => b,
-                        None => {
-                            self.flatten_warnings.push(format!(
-                                "field value contains {:?} characters the /DA font cannot \
-                                 render, and no fallback in PdfConfig.fonts has a glyph for \
-                                 all of them",
-                                kind
-                            ));
-                            return Ok(None);
-                        },
-                    };
-                    // A face whose licence forbids embedding it, or a subset
-                    // of it, is no fallback: the value would not be baked.
-                    if let Some(reason) = crate::host::font_env::embedding_refusal(&bytes, true) {
-                        return Err(crate::error::Error::FontNotEmbeddable {
-                            op: "flattenForms".to_string(),
-                            font_name: crate::host::font_env::family_name(&bytes),
-                            reason: reason.to_string(),
-                        });
-                    }
-                    match EmbeddedFont::from_data(None, bytes.to_vec()) {
-                        // ── end pdf_manipulator patch ──
-                        Ok(f) => {
-                            fonts.insert(kind, f);
-                        },
-                        // A font that won't parse → give up, use the /DA path.
-                        Err(_) => return Ok(None),
-                    }
-                }
-            }
+        // ── pdf_manipulator patch: the value's runs over the /DA font and the fallbacks ──
+        let runs = self.fallback_runs(&[text.to_string()])?;
+        // Nothing to embed, or a character no font draws: the plain path
+        // draws the value, or refuses it.
+        if runs.fonts.is_empty() || !runs.missing.is_empty() {
+            return Ok(None);
         }
-        // Per run, the original-face glyph IDs (for fallback runs).
-        let mut run_gids: Vec<Vec<u16>> = Vec::with_capacity(runs.len());
-        for run in &runs {
-            match run.fallback {
-                Some(kind) => {
-                    let gids = fonts
-                        .get_mut(&kind)
-                        .expect("font present")
-                        .encode_string(&run.text);
-                    run_gids.push(gids);
-                },
-                None => run_gids.push(Vec::new()),
-            }
-        }
-
-        // Build the embedded-font object graph for each kind and remember the
-        // subset remapper + the resource name we registered it under.
-        let mut extra_objects: Vec<(u32, Object)> = Vec::new();
-        let mut placed: BTreeMap<Fallback, (String, crate::fonts::GlyphRemapper)> = BTreeMap::new();
-        for (kind, font) in fonts.iter_mut() {
-            let (ids, objs, remapper) =
-                build_embedded_font_objects(font, || self.allocate_object_id())?;
-            let res_name = match kind {
-                Fallback::Cjk => "FbCJK",
-                Fallback::Emoji => "FbEmoji",
-            };
-            font_res.insert(res_name.to_string(), Object::Reference(ObjectRef::new(ids.type0, 0)));
-            extra_objects.extend(objs);
-            placed.insert(*kind, (res_name.to_string(), remapper));
-        }
+        font_res.extend(runs.fonts.clone());
+        // ── end pdf_manipulator patch ──
 
         // Emit the appearance content per ISO 32000-1 §12.7.3.3.
         let mut content = String::new();
@@ -11728,26 +11694,7 @@ impl DocumentEditor {
         let y = ((height - font_size) / 2.0).max(2.0);
         content.push_str(&format!("2 {} Td\n", y));
 
-        for (run, gids) in runs.iter().zip(run_gids.iter()) {
-            match run.fallback {
-                None => {
-                    content.push_str(&format!("{} {} Tf\n", da_font, font_size));
-                    content.push_str(&format!("({}) Tj\n", Self::escape_pdf_literal(&run.text)));
-                },
-                Some(kind) => {
-                    let (res_name, remapper) = placed.get(&kind).expect("placed font");
-                    // ── pdf_manipulator patch: a name is written through escape_name ──
-                    content.push_str(&format!("/{} {} Tf\n", crate::host::name_bytes::escape_name(&res_name), font_size));
-                    // ── end pdf_manipulator patch ──
-                    content.push('<');
-                    for &orig in gids {
-                        let sub = remapper.get(orig).unwrap_or(orig);
-                        content.push_str(&format!("{:04X}", sub));
-                    }
-                    content.push_str("> Tj\n");
-                },
-            }
-        }
+        content.push_str(&runs.show(text, &da_font, font_size));
         content.push_str("ET\nQ\nEMC\n");
 
         let mut res = HashMap::new();
@@ -11765,7 +11712,7 @@ impl DocumentEditor {
             ],
             matrix: None,
             resources: Some(Object::Dictionary(res)),
-            extra_objects,
+            extra_objects: runs.extra_objects,
         }))
     }
 
@@ -11774,27 +11721,39 @@ impl DocumentEditor {
     /// Regenerate a widget's appearance for the flatten overlay by delegating to
     /// the shared `PdfDocument::regenerate_widget_appearance` (form_regen.rs,
     /// also used by the page renderer) and wrapping the result into an
-    /// `AnnotationAppearance`.
+    /// `AnnotationAppearance`. Text the `/DA` font cannot draw is drawn with a
+    /// fallback font, and text no font draws is refused, not written as `?`.
     fn generate_widget_appearance(
-        &self,
+        &mut self,
         annotation: &crate::annotations::Annotation,
     ) -> Result<Option<AnnotationAppearance>> {
-        // A value no font can draw is refused, not written as `?`.
-        let (missing, font_name) = self.source.undrawable_widget_text(annotation);
-        if !missing.is_empty() {
+        let (texts, font_name) = self.source.widget_texts(annotation);
+        let runs = self.fallback_runs(&texts)?;
+        if !runs.missing.is_empty() {
             let lower = font_name.to_lowercase();
             return Err(Error::FontMissing {
                 op: "flattenForms".to_string(),
                 bold: lower.contains("bold"),
                 italic: lower.contains("italic") || lower.contains("oblique"),
                 font_name,
-                sample_text: missing,
+                sample_text: runs.missing,
             });
         }
-        let generated = match self.source.regenerate_widget_appearance(annotation)? {
+        let generated = match self.source.regenerate_widget_appearance_showing(
+            annotation,
+            &|text, da_font, size| runs.show(text, da_font, size),
+        )? {
             Some(g) => g,
             None => return Ok(None),
         };
+        let mut resources = generated.resources;
+        if !runs.fonts.is_empty() {
+            let mut dict = resources.as_ref().and_then(|r| r.as_dict()).cloned().unwrap_or_default();
+            let mut fonts = dict.get("Font").and_then(|f| f.as_dict()).cloned().unwrap_or_default();
+            fonts.extend(runs.fonts);
+            dict.insert("Font".to_string(), Object::Dictionary(fonts));
+            resources = Some(Object::Dictionary(dict));
+        }
         let annot_rect = annotation
             .rect
             .map(|r| [r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32])
@@ -11805,9 +11764,108 @@ impl DocumentEditor {
             bbox: generated.bbox,
             annot_rect,
             matrix: None,
-            resources: generated.resources,
-            extra_objects: Vec::new(),
+            resources,
+            extra_objects: runs.extra_objects,
         }))
+    }
+
+    /// Lays `texts` out over the `/DA` font and the fallback fonts that cover
+    /// what it cannot draw, building the embedded subsets those need.
+    fn fallback_runs(&mut self, texts: &[String]) -> Result<FallbackRuns> {
+        use crate::fonts::form_fallback::{self, Fallback, FallbackBytes};
+        use crate::writer::{build_embedded_font_objects, EmbeddedFont};
+
+        let mut fonts: Vec<(Fallback, FallbackBytes, EmbeddedFont)> = Vec::new();
+        let mut laid: Vec<(String, Vec<(Option<usize>, String, Vec<u16>)>)> = Vec::new();
+        let mut missing = String::new();
+        for text in texts {
+            crate::cancel::poll()?;
+            let mut pieces = Vec::new();
+            for run in form_fallback::split_runs(text) {
+                let bytes = run
+                    .fallback
+                    .and_then(|kind| Some((kind, form_fallback::resolve_font_bytes(kind, &run.text)?)));
+                let mut font = None;
+                if let Some((kind, bytes)) = bytes {
+                    // A face whose licence forbids embedding it, or a subset
+                    // of it, is no fallback: the value would not be baked.
+                    if let Some(reason) = crate::host::font_env::embedding_refusal(&bytes, true) {
+                        return Err(crate::error::Error::FontNotEmbeddable {
+                            op: "flattenForms".to_string(),
+                            font_name: crate::host::font_env::family_name(&bytes),
+                            reason: reason.to_string(),
+                        });
+                    }
+                    font = fonts.iter().position(|(_, held, _)| held.as_ptr() == bytes.as_ptr());
+                    // A font that will not parse is no fallback either.
+                    if font.is_none() {
+                        if let Ok(parsed) = EmbeddedFont::from_data(None, bytes.to_vec()) {
+                            fonts.push((kind, bytes, parsed));
+                            font = Some(fonts.len() - 1);
+                        }
+                    }
+                }
+                let glyphs = match font {
+                    Some(at) => fonts[at].2.encode_string(&run.text),
+                    None => {
+                        for c in run.text.chars() {
+                            if crate::writer::form_fields::win_ansi_byte(c).is_none()
+                                && !missing.contains(c)
+                            {
+                                missing.push(c);
+                            }
+                        }
+                        Vec::new()
+                    },
+                };
+                pieces.push((font, run.text, glyphs));
+            }
+            laid.push((text.clone(), pieces));
+        }
+
+        let mut resources: HashMap<String, Object> = HashMap::new();
+        let mut extra_objects = Vec::new();
+        let mut placed = Vec::new();
+        for (kind, _, font) in fonts.iter_mut() {
+            let (ids, objects, remapper) =
+                build_embedded_font_objects(font, || self.allocate_object_id())?;
+            let stem = match kind {
+                Fallback::Cjk => "FbCJK",
+                Fallback::Emoji => "FbEmoji",
+            };
+            let name = if resources.contains_key(stem) {
+                format!("{stem}{}", placed.len())
+            } else {
+                stem.to_string()
+            };
+            resources.insert(name.clone(), Object::Reference(ObjectRef::new(ids.type0, 0)));
+            extra_objects.extend(objects);
+            placed.push((name, remapper));
+        }
+
+        let shown = laid
+            .into_iter()
+            .map(|(text, pieces)| {
+                let operands = pieces
+                    .into_iter()
+                    .map(|(font, run, glyphs)| match font {
+                        Some(at) => {
+                            let (name, remapper) = &placed[at];
+                            let mut hex = String::from("<");
+                            for original in glyphs {
+                                let glyph = remapper.get(original).unwrap_or(original);
+                                hex.push_str(&format!("{:04X}", glyph));
+                            }
+                            hex.push('>');
+                            (Some(crate::host::name_bytes::escape_name(name).to_string()), hex)
+                        },
+                        None => (None, format!("({})", Self::escape_pdf_literal(&run))),
+                    })
+                    .collect();
+                (text, operands)
+            })
+            .collect();
+        Ok(FallbackRuns { fonts: resources, extra_objects, shown, missing })
     }
     // ── end pdf_manipulator patch ──
 

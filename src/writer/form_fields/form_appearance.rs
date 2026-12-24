@@ -58,6 +58,22 @@ impl FormAppearanceGenerator {
         font_size: f32,
         text_color: (f32, f32, f32),
     ) -> String {
+        self.text_field_appearance_showing(rect, text, font_name, font_size, text_color, &show_win_ansi)
+    }
+
+    // ── pdf_manipulator patch: the caller may draw the text, to use fallback fonts ──
+    /// [`Self::text_field_appearance`] with `show` writing the operators that
+    /// select the font and show a text.
+    pub(crate) fn text_field_appearance_showing(
+        &self,
+        rect: Rect,
+        text: &str,
+        font_name: &str,
+        font_size: f32,
+        text_color: (f32, f32, f32),
+        show: ShowText<'_>,
+    ) -> String {
+        // ── end pdf_manipulator patch ──
         let mut stream = String::new();
 
         let width = rect.width;
@@ -93,9 +109,8 @@ impl FormAppearanceGenerator {
 
             stream.push_str("BT\n");
             stream.push_str(&format!("{} {} {} rg\n", r, g, b));
-            stream.push_str(&format!("{} {} Tf\n", font_name, font_size));
             stream.push_str(&format!("{} {} Td\n", padding, y_pos));
-            stream.push_str(&format!("({}) Tj\n", escape_pdf_string(text)));
+            stream.push_str(&show(text, font_name, font_size));
             stream.push_str("ET\n");
         }
 
@@ -115,6 +130,23 @@ impl FormAppearanceGenerator {
         font_name: &str,
         font_size: f32,
         text_color: (f32, f32, f32),
+    ) -> String {
+        self.list_box_appearance_showing(
+            rect, options, selected, first, font_name, font_size, text_color, &show_win_ansi,
+        )
+    }
+
+    /// [`Self::list_box_appearance`] with `show` writing each option.
+    pub(crate) fn list_box_appearance_showing(
+        &self,
+        rect: Rect,
+        options: &[String],
+        selected: &[bool],
+        first: usize,
+        font_name: &str,
+        font_size: f32,
+        text_color: (f32, f32, f32),
+        show: ShowText<'_>,
     ) -> String {
         const PADDING: f32 = 2.0;
         const HIGHLIGHT: (f32, f32, f32) = (0.6, 0.75, 0.85);
@@ -137,13 +169,12 @@ impl FormAppearanceGenerator {
             }
             stream.push_str("BT\n");
             stream.push_str(&format!("{} {} {} rg\n", r, g, b));
-            stream.push_str(&format!("{} {} Tf\n", font_name, font_size));
             stream.push_str(&format!(
                 "{} {} Td\n",
                 2.0 * PADDING,
                 top - row + (row - font_size) / 2.0 + font_size * 0.2
             ));
-            stream.push_str(&format!("({}) Tj\n", escape_pdf_string(option)));
+            stream.push_str(&show(option, font_name, font_size));
             stream.push_str("ET\n");
         }
         stream
@@ -323,6 +354,19 @@ impl FormAppearanceGenerator {
         font_size: f32,
         text_color: (f32, f32, f32),
     ) -> String {
+        self.button_appearance_showing(rect, caption, font_name, font_size, text_color, &show_win_ansi)
+    }
+
+    /// [`Self::button_appearance`] with `show` writing the caption.
+    pub(crate) fn button_appearance_showing(
+        &self,
+        rect: Rect,
+        caption: &str,
+        font_name: &str,
+        font_size: f32,
+        text_color: (f32, f32, f32),
+        show: ShowText<'_>,
+    ) -> String {
         let mut stream = String::new();
 
         let width = rect.width;
@@ -358,17 +402,20 @@ impl FormAppearanceGenerator {
         // Caption (centered)
         if !caption.is_empty() {
             let (r, g, b) = text_color;
-            // Estimate text width (rough approximation)
-            let approx_char_width = font_size * 0.6;
-            let text_width = caption.len() as f32 * approx_char_width;
+            // Estimate text width (rough approximation): a full em for what
+            // only a fallback font draws, such as a CJK character.
+            let text_width: f32 = caption
+                .chars()
+                .map(|c| if win_ansi_byte(c).is_some() { 0.6 } else { 1.0 })
+                .sum::<f32>()
+                * font_size;
             let x_pos = (width - text_width) / 2.0;
             let y_pos = (height - font_size) / 2.0;
 
             stream.push_str("BT\n");
             stream.push_str(&format!("{} {} {} rg\n", r, g, b));
-            stream.push_str(&format!("{} {} Tf\n", font_name, font_size));
             stream.push_str(&format!("{} {} Td\n", x_pos.max(2.0), y_pos));
-            stream.push_str(&format!("({}) Tj\n", escape_pdf_string(caption)));
+            stream.push_str(&show(caption, font_name, font_size));
             stream.push_str("ET\n");
         }
 
@@ -412,6 +459,17 @@ fn circle_path(cx: f32, cy: f32, r: f32) -> String {
         cy // Back to start
     )
 }
+
+// ── pdf_manipulator patch: the operators that show one text of an appearance ──
+/// Writes the operators that select the font and show a text, given the text,
+/// the `/DA` font's name and the size.
+pub(crate) type ShowText<'a> = &'a dyn Fn(&str, &str, f32) -> String;
+
+/// [`ShowText`] in the `/DA` font alone.
+pub(crate) fn show_win_ansi(text: &str, font_name: &str, font_size: f32) -> String {
+    format!("{} {} Tf\n({}) Tj\n", font_name, font_size, escape_pdf_string(text))
+}
+// ── end pdf_manipulator patch ──
 
 // ── pdf_manipulator patch: encode to WinAnsi bytes, not UTF-8 ──
 /// Escape and encode text for a `(…) Tj` literal under a single-byte
