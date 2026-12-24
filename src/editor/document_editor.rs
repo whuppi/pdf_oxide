@@ -5495,6 +5495,11 @@ impl DocumentEditor {
         let reading = self.edit.take_reading();
         // ── end pdf_manipulator patch ──
 
+        // ── pdf_manipulator patch: a removed field's widgets leave before anything looks at a page ──
+        let removed_ids = self.removed_field_ids()?;
+        self.stage_without_widgets(&removed_ids)?;
+        // ── end pdf_manipulator patch ──
+
         // ── pdf_manipulator patch: the AcroForm is read once for every widget this save draws ──
         let acro_form = if self.flatten_forms_pages.is_empty() && self.flatten_annotations_pages.is_empty() {
             AcroForm::default()
@@ -5891,22 +5896,6 @@ impl DocumentEditor {
                 }
             }
 
-            // ── pdf_manipulator patch: drop removed fields from the saved
-            // AcroForm and their widgets from each page's /Annots (see
-            // `remove_deleted_form_fields_from_acroform`). Same guard as the
-            // #647 block above: the flatten branches rebuild the AcroForm
-            // their own way and must not be clobbered here.
-            if !self.remove_acroform && self.flatten_forms_pages.is_empty() {
-                if let Some(catalog_dict) = catalog_obj.as_dict() {
-                    if let Some(rebuilt) = self.remove_deleted_form_fields_from_acroform(catalog_dict)? {
-                        let mut new_catalog = catalog_dict.clone();
-                        new_catalog.insert("AcroForm".to_string(), rebuilt);
-                        catalog_obj = Object::Dictionary(new_catalog);
-                    }
-                }
-            }
-            // ── end pdf_manipulator patch ──
-
             // Only genuinely NEW fields need freshly-allocated objects plus
             // /Fields and /Annots entries. Existing fields keep their object
             // ids and their place in /Fields/Annots (updated in place above).
@@ -6189,6 +6178,16 @@ impl DocumentEditor {
         // ── pdf_manipulator patch: catalog entries for dropped pages removed (#261) ──
         if let Object::Dictionary(ref mut d) = catalog_obj {
             prune.tidy_catalog(d);
+        }
+        // ── end pdf_manipulator patch ──
+
+        // ── pdf_manipulator patch: a removed field leaves the form, whatever else this save does ──
+        if let Some(catalog_dict) = catalog_obj.as_dict() {
+            if let Some(rebuilt) = self.acroform_without_removed_fields(catalog_dict, &removed_ids)? {
+                let mut new_catalog = catalog_dict.clone();
+                new_catalog.insert("AcroForm".to_string(), rebuilt);
+                catalog_obj = Object::Dictionary(new_catalog);
+            }
         }
         // ── end pdf_manipulator patch ──
 
@@ -9816,7 +9815,11 @@ impl DocumentEditor {
         for page in pages {
             crate::cancel::poll()?;
             self.source.clear_object_cache();
-            let Ok(refs) = self.source.annotation_refs(page) else {
+            let Ok(refs) = self
+                .source
+                .get_page_ref(page)
+                .and_then(|page_ref| self.page_annotations(page_ref, &HashSet::new()))
+            else {
                 continue;
             };
             let scope = (!self.flatten_forms_pages.contains(&page))
@@ -9953,56 +9956,24 @@ impl DocumentEditor {
     // ── end pdf_manipulator patch ──
 
     // ── pdf_manipulator patch: `remove_form_field` must reach the saved file ──
-    // `deleted_form_fields` was consulted only by the in-memory query helpers
-    // (`has_form_field`, `get_form_fields`, `modify_form_field`); the save
-    // writer never dropped the field from `/AcroForm /Fields` nor its widget
-    // from the owning page's `/Annots`, so a "removed" field reappeared on
-    // reopen. Filters both, modelled on `rebuild_partial_acroform` above.
-    /// Rebuilds the AcroForm's `/Fields` array to drop every field named in
-    /// `self.deleted_form_fields`, and stages each owning page's `/Annots`
-    /// with that field's widget removed. Returns `None` when there is
-    /// nothing to remove (unchanged catalog).
-    fn remove_deleted_form_fields_from_acroform(
-        &mut self,
-        catalog_dict: &HashMap<String, Object>,
-    ) -> Result<Option<Object>> {
+    // Which widgets exist is one decision for the whole save: the widgets of
+    // removed fields leave the pages before any flatten looks at one, and the
+    // fields leave `/AcroForm /Fields` before a flatten decides what stays.
+    /// The object ids of every removed field and its descendants. A field's
+    /// kids are part of it: a radio group's widgets are in the pages'
+    /// `/Annots`, never the group itself.
+    fn removed_field_ids(&self) -> Result<HashSet<u32>> {
         use crate::extractors::forms::FormExtractor;
 
+        let mut deleted_ids: HashSet<u32> = HashSet::new();
         if self.deleted_form_fields.is_empty() {
-            return Ok(None);
+            return Ok(deleted_ids);
         }
-
-        let acroform_obj = match catalog_dict.get("AcroForm") {
-            Some(o) => o.clone(),
-            None => return Ok(None),
-        };
-        let acroform_dict: HashMap<String, Object> = match acroform_obj {
-            Object::Dictionary(d) => d,
-            Object::Reference(r) => match self.source.load_object(r)? {
-                Object::Dictionary(d) => d,
-                _ => return Ok(None),
-            },
-            _ => return Ok(None),
-        };
-        let fields_array = match acroform_dict.get("Fields") {
-            Some(Object::Array(arr)) => arr.clone(),
-            Some(Object::Reference(r)) => match self.source.load_object(*r) {
-                Ok(Object::Array(arr)) => arr,
-                _ => return Ok(None),
-            },
-            _ => return Ok(None),
-        };
-
-        // The object id of every deleted field — `remove_form_field` names the
-        // field the caller asked for, which is the terminal/root field itself.
-        // A field's kids are part of it: a radio group's widgets are in the
-        // pages' /Annots, never the group itself, so every descendant goes too.
         let mut pending: Vec<ObjectRef> = FormExtractor::extract_fields(&self.source)?
             .into_iter()
             .filter(|f| self.deleted_form_fields.contains(&f.full_name))
             .filter_map(|f| f.object_ref)
             .collect();
-        let mut deleted_ids: HashSet<u32> = HashSet::new();
         while let Some(field_ref) = pending.pop() {
             if !deleted_ids.insert(field_ref.id) {
                 continue;
@@ -10019,48 +9990,88 @@ impl DocumentEditor {
                 pending.extend(kids.iter().filter_map(|k| k.as_reference()));
             }
         }
-        if deleted_ids.is_empty() {
-            return Ok(None);
+        Ok(deleted_ids)
+    }
+
+    /// The annotations of the page `page_ref` as the save writes them: the
+    /// staged `/Annots`, without the widgets of the removed fields.
+    fn page_annotations(&self, page_ref: ObjectRef, removed: &HashSet<u32>) -> Result<Vec<ObjectRef>> {
+        let mut refs = match self.staged_object(page_ref)?.as_dict() {
+            Some(dict) => self.annotation_refs_of(dict)?,
+            None => Vec::new(),
+        };
+        refs.retain(|r| !removed.contains(&r.id));
+        Ok(refs)
+    }
+
+    /// Stages each page whose `/Annots` lists a removed widget, without it and
+    /// with whatever else the session staged there.
+    fn stage_without_widgets(&mut self, removed: &HashSet<u32>) -> Result<()> {
+        if removed.is_empty() {
+            return Ok(());
         }
-
-        let surviving: Vec<Object> = fields_array
-            .into_iter()
-            .filter(|entry| entry.as_reference().map(|r| !deleted_ids.contains(&r.id)).unwrap_or(true))
-            .collect();
-        let mut new_acroform = acroform_dict.clone();
-        new_acroform.insert("Fields".to_string(), Object::Array(surviving));
-
-        // Strip the deleted widgets from every page's /Annots (a merged
-        // field/widget appears there directly; the id set covers that case).
         for page_ref in self.source.all_page_refs().unwrap_or_default() {
-            let page_obj = match self.source.load_object(page_ref) {
-                Ok(o) => o,
-                Err(_) => continue,
+            let Ok(page_obj) = self.staged_object(page_ref) else {
+                continue;
             };
-            let page_dict = match page_obj.as_dict() {
-                Some(d) => d.clone(),
+            let Some(page_dict) = page_obj.as_dict() else {
+                continue;
+            };
+            let listed = self.annotation_refs_of(page_dict)?;
+            if !listed.iter().any(|r| removed.contains(&r.id)) {
+                continue;
+            }
+            let annots = match page_dict.get("Annots") {
+                Some(Object::Reference(r)) => self.staged_object(*r)?,
+                Some(other) => other.clone(),
                 None => continue,
             };
-            let annots = match page_dict.get("Annots") {
-                Some(Object::Array(arr)) => arr.clone(),
-                Some(Object::Reference(r)) => match self.source.load_object(*r) {
-                    Ok(Object::Array(arr)) => arr,
-                    _ => continue,
-                },
-                _ => continue,
-            };
-            let filtered: Vec<Object> = annots
-                .iter()
-                .filter(|a| a.as_reference().map(|r| !deleted_ids.contains(&r.id)).unwrap_or(true))
+            let kept: Vec<Object> = annots
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|a| a.as_reference().map_or(true, |r| !removed.contains(&r.id)))
                 .cloned()
                 .collect();
-            if filtered.len() != annots.len() {
-                let mut new_page = page_dict;
-                new_page.insert("Annots".to_string(), Object::Array(filtered));
-                self.modified_objects.insert(page_ref.id, Object::Dictionary(new_page));
-            }
+            let mut new_page = page_dict.clone();
+            new_page.insert("Annots".to_string(), Object::Array(kept));
+            self.modified_objects.insert(page_ref.id, Object::Dictionary(new_page));
         }
+        Ok(())
+    }
 
+    /// The catalog's `/AcroForm` without the removed fields in its `/Fields`.
+    /// `None` when there is nothing to remove (the catalog is unchanged).
+    fn acroform_without_removed_fields(
+        &self,
+        catalog_dict: &HashMap<String, Object>,
+        removed: &HashSet<u32>,
+    ) -> Result<Option<Object>> {
+        if removed.is_empty() {
+            return Ok(None);
+        }
+        let acroform_dict: HashMap<String, Object> = match catalog_dict.get("AcroForm") {
+            Some(Object::Dictionary(d)) => d.clone(),
+            Some(Object::Reference(r)) => match self.staged_object(*r)? {
+                Object::Dictionary(d) => d,
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let fields_array = match acroform_dict.get("Fields") {
+            Some(Object::Array(arr)) => arr.clone(),
+            Some(Object::Reference(r)) => match self.staged_object(*r) {
+                Ok(Object::Array(arr)) => arr,
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let surviving: Vec<Object> = fields_array
+            .into_iter()
+            .filter(|entry| entry.as_reference().map_or(true, |r| !removed.contains(&r.id)))
+            .collect();
+        let mut new_acroform = acroform_dict;
+        new_acroform.insert("Fields".to_string(), Object::Array(surviving));
         Ok(Some(Object::Dictionary(new_acroform)))
     }
     // ── end pdf_manipulator patch ──
@@ -11042,7 +11053,9 @@ impl DocumentEditor {
         use crate::annotation_types::AnnotationSubtype;
 
         // ── pdf_manipulator patch: one annotation is held at a time ──
-        let annotation_refs = self.source.annotation_refs(page)?;
+        // The save has staged the pages without the removed fields' widgets.
+        let page_ref = self.source.get_page_ref(page)?;
+        let annotation_refs = self.page_annotations(page_ref, &HashSet::new())?;
         let mut flat = Flattened::default();
 
         for (at, annotation_ref) in annotation_refs.into_iter().enumerate() {
@@ -11367,6 +11380,7 @@ impl DocumentEditor {
         let mut reading = FlattenReading::default();
         // One walk of the page tree: asking for each page's reference walks it again.
         let page_refs = self.source.all_page_refs()?;
+        let removed = self.removed_field_ids()?;
         for page in pages {
             crate::cancel::poll()?;
             if forms {
@@ -11378,10 +11392,7 @@ impl DocumentEditor {
             let Some(&page_ref) = page_refs.get(page) else {
                 continue;
             };
-            let Ok(refs) = self
-                .staged_object(page_ref)
-                .and_then(|object| object.as_dict().map_or_else(|| Ok(Vec::new()), |dict| self.annotation_refs_of(dict)))
-            else {
+            let Ok(refs) = self.page_annotations(page_ref, &removed) else {
                 continue;
             };
             for annotation_ref in refs {
@@ -12023,10 +12034,7 @@ impl DocumentEditor {
             return Ok(Flattened::default());
         };
         let page_ref = self.source.get_page_ref(page)?;
-        let annotation_refs = match self.staged_object(page_ref)?.as_dict() {
-            Some(dict) => self.annotation_refs_of(dict)?,
-            None => Vec::new(),
-        };
+        let annotation_refs = self.page_annotations(page_ref, &HashSet::new())?;
         let mut flat = Flattened::default();
         // Popups and the annotations they belong to
         let mut popups: Vec<(u32, Option<u32>)> = Vec::new();

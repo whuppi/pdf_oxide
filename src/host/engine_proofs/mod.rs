@@ -53,6 +53,7 @@ mod ext_gstate_lines;
 mod unembedded_faces;
 #[cfg(feature = "rendering")]
 mod caller_faces;
+mod removed_fields;
 mod pdfa_shown_fonts;
 mod filter_readers;
 #[cfg(all(feature = "rendering", feature = "pdfa"))]
