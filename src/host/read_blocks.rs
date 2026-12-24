@@ -390,7 +390,7 @@ mod tests {
     #[test]
     fn readers_dropped_on_another_thread_give_their_share_back() {
         assert_eq!(reserved(), 0);
-        let readers: Vec<Blocks> = (0..8).map(|_| Blocks::new(Plan::native(8))).collect();
+        let readers: Vec<Blocks> = (0..8).map(|_| Blocks::new(native(8))).collect();
         assert!(budget_left() < READ_WINDOW_BUDGET, "the readers reserved a share");
         std::thread::spawn(move || drop(readers)).join().unwrap();
         assert_eq!(reserved(), 0, "the readers' share is back");
@@ -406,7 +406,7 @@ mod tests {
         let (readers_out, readers_in) = channel::<Vec<Blocks>>();
         let (dropped_out, dropped_in) = channel::<()>();
         let maker = std::thread::spawn(move || {
-            let readers: Vec<Blocks> = (0..8).map(|_| Blocks::new(Plan::native(8))).collect();
+            let readers: Vec<Blocks> = (0..8).map(|_| Blocks::new(native(8))).collect();
             assert!(budget_left() < READ_WINDOW_BUDGET);
             readers_out.send(readers).unwrap();
             dropped_in.recv().unwrap();
@@ -437,7 +437,7 @@ mod tests {
     /// it was for the first.
     #[test]
     fn readers_made_and_dropped_across_threads_never_shrink_the_budget() {
-        let first = Plan::native(16);
+        let first = native(16);
         for _ in 0..300 {
             let mut readers: Vec<Blocks> = (0..16).map(|_| Blocks::new(first)).collect();
             let elsewhere = readers.split_off(8);
@@ -445,7 +445,7 @@ mod tests {
             drop(readers);
         }
         assert_eq!(reserved(), 0);
-        assert_eq!(Plan::native(16), first, "the plan of a job after three hundred jobs");
+        assert_eq!(native(16), first, "the plan of a job after three hundred jobs");
     }
 
     /// What a block asks for is the window or what is left, whichever is less,

@@ -197,18 +197,6 @@ pub(crate) fn style_of(name: &str) -> (bool, bool) {
     (bold, italic)
 }
 
-/// The face that draws a font called `name` when nothing else holds one: the
-/// index into the twelve of its class and style.
-pub(crate) fn index_for_name(name: &str) -> usize {
-    let class = match class_of(name) {
-        FaceClass::Sans => 0,
-        FaceClass::Serif => 4,
-        FaceClass::Mono => 8,
-    };
-    let (bold, italic) = style_of(name);
-    class + usize::from(bold) + 2 * usize::from(italic)
-}
-
 fn strip_subset_tag(name: &str) -> &str {
     match name.split_once('+') {
         Some((tag, rest)) if tag.len() == 6 && tag.bytes().all(|b| b.is_ascii_uppercase()) => rest,

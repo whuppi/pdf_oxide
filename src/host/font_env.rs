@@ -119,12 +119,12 @@ impl FontEnv {
     /// Extended text needs no fallback of its own.
     pub(crate) fn standard_sans(&self) -> Option<SansFace> {
         match &self.standard {
-            #[cfg(all(feature = "pdfa", feature = "rendering"))]
+            #[cfg(feature = "rendering")]
             StandardFaces::Bundled => {
                 let index = crate::host::font_embed::index_of("Helvetica")?;
                 crate::host::font_embed::shared(index).map(SansFace::Shared)
             },
-            #[cfg(not(all(feature = "pdfa", feature = "rendering")))]
+            #[cfg(not(feature = "rendering"))]
             StandardFaces::Bundled => None,
             StandardFaces::Custom { sans, .. } => sans.regular.clone().map(SansFace::Own),
             StandardFaces::None => None,
@@ -230,6 +230,7 @@ pub(crate) use database::FontDb;
 #[cfg(feature = "system-fonts")]
 mod database {
     use super::*;
+    use crate::host::font_embed::FaceClass;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     /// One face of the database.
@@ -252,6 +253,9 @@ mod database {
         serif: Vec<Entry>,
         mono: Vec<Entry>,
         fallbacks: Vec<fontdb::ID>,
+        /// The catalogue index of each bundled face of the database: its bytes
+        /// and parsed form are the process's, so a render takes them from there.
+        bundled: HashMap<fontdb::ID, usize>,
     }
 
     impl std::ops::Deref for FontDb {
@@ -271,11 +275,11 @@ mod database {
             .collect()
     }
 
-    fn load(db: &mut fontdb::Database, bytes: &[u8]) -> Vec<Entry> {
-        let before: std::collections::HashSet<fontdb::ID> = db.faces().map(|f| f.id).collect();
-        db.load_font_data(bytes.to_vec());
-        db.faces()
-            .filter(|f| !before.contains(&f.id))
+    /// Adds the faces of `bytes` to the database, which shares the caller's copy.
+    fn load(db: &mut fontdb::Database, bytes: &Arc<[u8]>) -> Vec<Entry> {
+        db.load_font_source(fontdb::Source::Binary(Arc::new(bytes.clone())))
+            .into_iter()
+            .filter_map(|id| db.face(id))
             .map(|f| Entry {
                 id: f.id,
                 bold: f.weight.0 >= 600,
@@ -309,44 +313,20 @@ mod database {
             .map(|e| e.id)
     }
 
-    /// The class of a font name: monospaced, serif or sans.
-    fn class_of(name: &str) -> Class {
-        let lower = name.to_lowercase();
-        let has = |words: &[&str]| words.iter().any(|w| lower.contains(w));
-        if has(&["courier", "mono", "consolas", "typewriter", "menlo", "fixed", "lucida console"]) {
-            Class::Mono
-        } else if has(&[
-            "times", "roman", "serif", "georgia", "garamond", "palatino", "palladio", "bookman",
-            "century", "minion", "cambria", "didot", "cmr", "cmbx", "cmti", "nimbusrom",
-        ]) && !has(&["sans"])
-        {
-            Class::Serif
-        } else {
-            Class::Sans
-        }
-    }
-
-    #[derive(Clone, Copy)]
-    enum Class {
-        Sans,
-        Serif,
-        Mono,
-    }
-
     impl FontDb {
         fn build(env: &FontEnv) -> Self {
             static SERIAL: AtomicU64 = AtomicU64::new(1);
             let mut db = fontdb::Database::new();
             let (mut sans, mut serif, mut mono) = (Vec::new(), Vec::new(), Vec::new());
+            #[cfg_attr(not(feature = "rendering"), allow(unused_mut))]
+            let mut bundled = HashMap::new();
             match &env.standard {
                 StandardFaces::Bundled => {
-                    // The faces ship with the build that embeds them
-                    // (`pdfa`); a render-only build draws no standard font.
-                    // The database holds the catalogue's rows, not the faces:
+                    // The faces ship with every build that renders
+                    // (`rendering`). The database holds the catalogue's rows, not the faces:
                     // a face is read when something first draws with it.
-                    #[cfg(all(feature = "pdfa", feature = "rendering"))]
+                    #[cfg(feature = "rendering")]
                     for (index, info) in crate::host::font_embed::CATALOGUE.iter().enumerate() {
-                        use crate::host::font_embed::FaceClass;
                         let id = db.push_face_info(fontdb::FaceInfo {
                             id: fontdb::ID::dummy(),
                             source: fontdb::Source::Binary(Arc::new(LazyFace::new(index))),
@@ -358,6 +338,7 @@ mod database {
                             stretch: fontdb::Stretch::Normal,
                             monospaced: info.class == FaceClass::Mono,
                         });
+                        bundled.insert(id, index);
                         let entry = Entry { id, bold: info.bold, italic: info.italic };
                         match info.class {
                             FaceClass::Sans => sans.push(entry),
@@ -383,7 +364,7 @@ mod database {
                 .flat_map(|face| load(&mut db, face))
                 .map(|e| e.id)
                 .collect();
-            Self { serial: SERIAL.fetch_add(1, Ordering::Relaxed), db, named, sans, serif, mono, fallbacks }
+            Self { serial: SERIAL.fetch_add(1, Ordering::Relaxed), db, named, sans, serif, mono, fallbacks, bundled }
         }
 
         /// The face that draws an unembedded font called `pdf_font_name`:
@@ -394,18 +375,16 @@ mod database {
                 Some((tag, rest)) if tag.len() == 6 && tag.bytes().all(|b| b.is_ascii_uppercase()) => rest,
                 _ => pdf_font_name,
             };
-            let lower = name.to_lowercase();
-            let bold = lower.contains("bold") || lower.contains("black") || lower.contains("heavy");
-            let italic = lower.contains("italic") || lower.contains("oblique");
+            let (bold, italic) = crate::host::font_embed::style_of(name);
             // The family part: before the style, `Arial-BoldMT` is `arial`.
             let family = key(name.split(['-', ',']).next().unwrap_or(name));
             if let Some(entries) = self.named.get(&family).or_else(|| self.named.get(&key(name))) {
                 return pick(entries, bold, italic);
             }
-            let entries = match class_of(name) {
-                Class::Sans => &self.sans,
-                Class::Serif => &self.serif,
-                Class::Mono => &self.mono,
+            let entries = match crate::host::font_embed::class_of(name) {
+                FaceClass::Sans => &self.sans,
+                FaceClass::Serif => &self.serif,
+                FaceClass::Mono => &self.mono,
             };
             pick(entries, bold, italic)
         }
@@ -437,6 +416,11 @@ mod database {
             pick(entries, bold, italic)
         }
 
+        /// The catalogue index of face `id` when it is a bundled face.
+        pub(crate) fn bundled_index(&self, id: fontdb::ID) -> Option<usize> {
+            self.bundled.get(&id).copied()
+        }
+
         /// The first fallback face the database holds that has a glyph for `c`.
         pub(crate) fn fallback_with_glyph(&self, c: char) -> Option<fontdb::ID> {
             self.fallbacks.iter().copied().find(|id| {
@@ -456,20 +440,20 @@ mod database {
     /// database holds this handle instead. An empty slice means the face could
     /// not be loaded (a web engine whose file is missing); nothing is
     /// remembered of that, so the next read tries again.
-    #[cfg(all(feature = "pdfa", feature = "rendering"))]
+    #[cfg(feature = "rendering")]
     struct LazyFace {
         index: usize,
         data: OnceLock<Arc<Vec<u8>>>,
     }
 
-    #[cfg(all(feature = "pdfa", feature = "rendering"))]
+    #[cfg(feature = "rendering")]
     impl LazyFace {
         fn new(index: usize) -> Self {
             Self { index, data: OnceLock::new() }
         }
     }
 
-    #[cfg(all(feature = "pdfa", feature = "rendering"))]
+    #[cfg(feature = "rendering")]
     impl AsRef<[u8]> for LazyFace {
         fn as_ref(&self) -> &[u8] {
             if let Some(face) = self.data.get() {

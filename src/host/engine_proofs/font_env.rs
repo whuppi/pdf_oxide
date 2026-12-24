@@ -46,8 +46,8 @@ fn an_unembedded_font_is_drawn_from_the_env_alone() {
         TextRasterizer::unembedded_face("Helvetica").is_none(),
         "an env with no standard face still gave Helvetica a face"
     );
-    // The renderer's last resort for a font with no face is a box a glyph.
-    assert_ne!(ink(), bundled, "an env with no standard face drew the face of the bundled one");
+    // A font with no face paints nothing.
+    assert_eq!(ink(), 0, "an env with no standard face drew something");
 
     let mono = FontSet { regular: Some(face("Courier")), ..FontSet::default() };
     font_env::install(FontEnv::new(
@@ -102,6 +102,9 @@ fn a_family_of_the_caller_answers_by_name_and_the_fallbacks_by_coverage() {
     let weight = |id| db.face(id).unwrap().weight.0;
     assert!(weight(db.resolve("BrandSans-Bold").expect("the family by name")) >= 600);
     assert!(weight(db.resolve("Brand Sans").expect("the family by name")) < 600);
+    // A style the caller did not give takes the nearest one it did.
+    assert!(weight(db.resolve("BrandSans-Italic").expect("the nearest style")) < 600);
+    assert!(weight(db.resolve("BrandSans-BoldItalic").expect("the nearest style")) >= 600);
     assert!(db.resolve_exact("Garamond").is_none(), "a name with other metrics got a stand-in");
     assert!(db.resolve_exact("Arial").is_some());
     assert!(db.resolve_exact("Brand Sans").is_some());

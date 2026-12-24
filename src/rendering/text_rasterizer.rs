@@ -7,7 +7,7 @@
 //! - Glyph positioning is explicit via TJ arrays
 //!
 //! This module provides a text rendering implementation that:
-//! - Uses system fonts as fallback when embedded fonts aren't available
+//! - Uses the faces of the executor's font env when a font is not embedded
 // ── pdf_manipulator patch: the glyphs a PDF names are drawn as named, never shaped ──
 //! - Renders text using tiny-skia for drawing glyph paths, one glyph per character code
 // ── end pdf_manipulator patch ──
@@ -125,7 +125,7 @@ fn env_fontdb() -> std::sync::Arc<crate::host::font_env::FontDb> {
 /// or Times New Roman) on every `render_text` call. A two-page text PDF can
 /// trigger hundreds of such clones per render pass. This cache reduces each
 /// subsequent access to a cheap `Arc::clone`.
-// ── pdf_manipulator patch: the cache holds a byte budget of the machine's fonts, evicting the least recently used ──
+// ── pdf_manipulator patch: the cache holds a byte budget of the env's fonts, evicting the least recently used ──
 static FONT_BYTES_CACHE: std::sync::OnceLock<
     std::sync::Mutex<crate::host::font_budget::ByteCache<(u64, fontdb::ID), (Arc<Vec<u8>>, u32)>>,
 > = std::sync::OnceLock::new();
@@ -725,7 +725,7 @@ impl TextRasterizer {
                         Some((None, Arc::clone(embedded), 0, true))
                     } else {
                         log::debug!(
-                            "Embedded font '{}' lacks usable cmap, falling back to system font",
+                            "Embedded font '{}' lacks usable cmap, falling back to the env's face",
                             info.base_font
                         );
                         self.load_font_data(&info.base_font)
@@ -758,9 +758,9 @@ impl TextRasterizer {
                 ) {
                     Ok(advance) => return Ok(advance),
                     Err(e) => {
-                        // Fall back to system font if embedded parsing fails
+                        // Fall back to the env's face if embedded parsing fails
                         log::warn!(
-                            "Direct CID/CFF rendering failed: {}, falling back to system font",
+                            "Direct CID/CFF rendering failed: {}, falling back to the env's face",
                             e
                         );
                         let base_font = font_info.as_deref().map_or(pdf_font_name, |i| &i.base_font);
@@ -807,11 +807,9 @@ impl TextRasterizer {
                 .map(|i| i.base_font.as_str())
                 .unwrap_or("unknown");
             log::warn!(
-                "No font found for '{}', text may render incorrectly. \
-                 Install common fonts (e.g., liberation-fonts, dejavu-fonts, or noto-fonts).",
-                font_name
+                "The font env holds no face for '{font_name}': its text paints nothing. \
+                 Add one in PdfConfig.fonts."
             );
-            // Fallback to simple rendering if font not found
             Ok(self.render_text_fallback(
                 pixmap,
                 &unicode_text,
@@ -998,7 +996,15 @@ impl TextRasterizer {
             crate::host::caches::with(|e| e.note_font(name, None));
             return None;
         };
-        let Some((data, index)) = cached_font_bytes(id, &self.fontdb) else {
+        // A bundled face is held once, by the process, bytes and parsed form
+        // alike; a caller's face is cached by the env and its id.
+        let held = match self.fontdb.bundled_index(id) {
+            Some(bundled) => crate::host::font_embed::shared(bundled)
+                .map(|data| (FaceKey::Bundled(bundled), data, 0)),
+            None => cached_font_bytes(id, &self.fontdb)
+                .map(|(data, index)| (FaceKey::Env(id), data, index)),
+        };
+        let Some((key, data, index)) = held else {
             // The face is in the env but its bytes could not be had.
             log::warn!("The face for '{}' could not be loaded", name);
             crate::host::caches::with(|e| e.note_font(name, None));
@@ -1006,7 +1012,7 @@ impl TextRasterizer {
         };
         let family = self.fontdb.face(id).and_then(|f| f.families.first().map(|(n, _)| n.as_str()));
         crate::host::caches::with(|e| e.note_font(name, family));
-        Some((FaceKey::Env(id), data, index))
+        Some((key, data, index))
     }
     // ── end pdf_manipulator patch ──
 
@@ -1106,7 +1112,7 @@ impl TextRasterizer {
 
         // ── pdf_manipulator patch: the face is parsed once for outlines and cmap; no shaper is built ──
         // Storage for locally-created faces when there is no cache entry
-        // (embedded fonts, first-ever render of a system font).
+        // (embedded fonts, the first render of an env's face).
         let _local_ttf: Option<ttf_parser::Face<'_>>;
 
         let ttf_face_ref: &ttf_parser::Face<'_>;
@@ -1121,7 +1127,7 @@ impl TextRasterizer {
             _local_ttf = ttf_parser::Face::parse(&font_data, index).ok();
             if _local_ttf.is_none() {
                 if allow_fallback {
-                    log::warn!("Failed to parse font data for '{}', falling back to system font", pdf_font_name);
+                    log::warn!("Failed to parse font data for '{}', falling back to the env's face", pdf_font_name);
         // ── end pdf_manipulator patch ──
                     let base_font = font_info.map_or(pdf_font_name, |i| &i.base_font);
                     if let Some((fb_id, fallback_data, fallback_index)) =
