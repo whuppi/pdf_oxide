@@ -12900,7 +12900,7 @@ impl DocumentEditor {
     /// made on the composed matrix and mapped back through the enclosing
     /// transform, so an image drawn under `q 1 0 0 1 56 700 cm` moves to the
     /// position asked for and not 56 past it. Any error reaches the caller.
-    fn write_image_mods_content(
+    pub(crate) fn write_image_mods_content(
         source: &PdfDocument,
         page_index: usize,
         mods: &HashMap<String, ImageModification>,
