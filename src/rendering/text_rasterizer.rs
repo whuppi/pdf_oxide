@@ -232,13 +232,13 @@ fn count_parse() {
 enum FaceKey {
     /// A face of the env's font database: a caller's.
     Env(fontdb::ID),
-    /// The bundled face at this index of the twelve.
+    /// The bundled face at this index of the catalogue.
     Bundled(usize),
 }
 
 /// The bundled faces parsed, each once for the process on its first draw.
-static BUNDLED_FACES: [std::sync::OnceLock<Arc<CachedFace>>; 12] =
-    [const { std::sync::OnceLock::new() }; 12];
+static BUNDLED_FACES: [std::sync::OnceLock<Arc<CachedFace>>; crate::host::font_embed::CATALOGUE.len()] =
+    [const { std::sync::OnceLock::new() }; crate::host::font_embed::CATALOGUE.len()];
 
 fn bundled_face(index: usize, data: Arc<Vec<u8>>) -> Option<Arc<CachedFace>> {
     if let Some(face) = BUNDLED_FACES[index].get() {

@@ -1,8 +1,9 @@
 //! The faces a non-embedded standard text font is drawn with, and the
 //! catalogue that names them.
 //!
-//! The twelve Liberation faces are stored brotli-compressed: a TrueType file
-//! takes 4.4 MB, its compressed form 1.9 MB. The catalogue says, without
+//! The faces are stored brotli-compressed: the twelve Liberation TrueType files
+//! take 4.4 MB, their compressed forms 1.9 MB; the ZapfDingbats face takes
+//! 38 KB, 23 KB compressed. The catalogue says, without
 //! loading a face, which face stands for a name (family, weight, style), the
 //! file it is kept in and the SHA-256 of that file.
 //!
@@ -27,6 +28,8 @@ pub(crate) enum FaceClass {
     Serif,
     /// Liberation Mono, the metrics of Courier.
     Mono,
+    /// PdfManipulator Dingbats, for ZapfDingbats alone; no other name falls into it.
+    Dingbats,
 }
 
 /// One shipped face, as the catalogue knows it before it is loaded.
@@ -62,11 +65,11 @@ const fn face(
     FaceInfo { name, file, family, class, bold, italic, sha256, stored_bytes }
 }
 
-/// The twelve standard text fonts and the Liberation face that stands in for
-/// each. Helvetica, Times and Courier have the metrics of Liberation Sans,
-/// Serif and Mono, so a line keeps its width. The test below proves every row
-/// against the file it names.
-pub(crate) const CATALOGUE: [FaceInfo; 12] = [
+/// The standard fonts with a bundled face, twelve text fonts and ZapfDingbats.
+/// The Liberation face that stands in for each text font: Helvetica, Times and Courier have the metrics of Liberation Sans,
+/// Serif and Mono, so a line keeps its width. ZapfDingbats has its own face,
+/// built to its advances. The test below proves every row against its file.
+pub(crate) const CATALOGUE: [FaceInfo; 13] = [
     face("Helvetica", "LiberationSans-Regular.ttf.br", "Liberation Sans", FaceClass::Sans, (false, false), 169061, "085d296741389387c1c384832082d2496f13ff693dc6e0dfd56508bd9f07dc37"),
     face("Helvetica-Bold", "LiberationSans-Bold.ttf.br", "Liberation Sans", FaceClass::Sans, (true, false), 170316, "8d97bd03eb3bdca6c17ac608f29bd3c2fcdb02fd0f040241b815f910d8203cfb"),
     face("Helvetica-Oblique", "LiberationSans-Italic.ttf.br", "Liberation Sans", FaceClass::Sans, (false, true), 176566, "9b228f0a1567282ec76daad35e5740541d1c2eae056f9669a5136eade1ef517c"),
@@ -79,12 +82,13 @@ pub(crate) const CATALOGUE: [FaceInfo; 12] = [
     face("Courier-Bold", "LiberationMono-Bold.ttf.br", "Liberation Mono", FaceClass::Mono, (true, false), 144696, "c396ad2f46a248f3010acc94ae1d5cc99a5a263f52eab3e4e05e54a84c2d1c5f"),
     face("Courier-Oblique", "LiberationMono-Italic.ttf.br", "Liberation Mono", FaceClass::Mono, (false, true), 137044, "303f9584c503e795fce6611fdae0d052710f927840cd8d0adf52a348d8d9dcb5"),
     face("Courier-BoldOblique", "LiberationMono-BoldItalic.ttf.br", "Liberation Mono", FaceClass::Mono, (true, true), 139423, "3d8b370b3cd2bcbd09b2ae4231ebec9f9973ee3321be392b5e02b767da3bd02b"),
+    face("ZapfDingbats", "PdfManipulatorDingbats-Regular.ttf.br", "PdfManipulator Dingbats", FaceClass::Dingbats, (false, false), 22764, "c21ee96e3a0a9732324ba65cc3fa787e192478c39fc98080650679df49d95b3d"),
 ];
 
 /// The stored files of an engine outside the browser, in catalogue order. The
 /// browser engine (`wasm32-unknown-unknown`) has its files beside the worker.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-const STORED: [&[u8]; 12] = [
+const STORED: [&[u8]; 13] = [
     include_bytes!("../../compliance/fonts/LiberationSans-Regular.ttf.br"),
     include_bytes!("../../compliance/fonts/LiberationSans-Bold.ttf.br"),
     include_bytes!("../../compliance/fonts/LiberationSans-Italic.ttf.br"),
@@ -97,11 +101,12 @@ const STORED: [&[u8]; 12] = [
     include_bytes!("../../compliance/fonts/LiberationMono-Bold.ttf.br"),
     include_bytes!("../../compliance/fonts/LiberationMono-Italic.ttf.br"),
     include_bytes!("../../compliance/fonts/LiberationMono-BoldItalic.ttf.br"),
+    include_bytes!("../../compliance/fonts/PdfManipulatorDingbats-Regular.ttf.br"),
 ];
 
 /// The catalogue index of the standard text font `base_font` (a subset tag,
-/// six capital letters and `+`, is ignored). Symbol, ZapfDingbats and every
-/// other name have none.
+/// six capital letters and `+`, is ignored). Symbol and every other name have
+/// none.
 pub(crate) fn index_of(base_font: &str) -> Option<usize> {
     let name = strip_subset_tag(base_font);
     CATALOGUE.iter().position(|face| face.name == name)
@@ -137,9 +142,9 @@ fn decode(index: usize) -> Option<Vec<u8>> {
     Some(face)
 }
 
-/// The face that stands in for a standard text font, by its `/BaseFont`
+/// The bundled face of a standard font, by its `/BaseFont`
 /// (a subset tag, six capital letters and `+`, is ignored): the TrueType file,
-/// decoded. Symbol, ZapfDingbats and every other name have no stand-in here.
+/// decoded. Symbol and every other name have no stand-in here.
 #[cfg(any(feature = "pdfa", test))]
 pub(crate) fn standard_text_face(base_font: &str) -> Option<Vec<u8>> {
     decode(index_of(base_font)?)
@@ -150,7 +155,8 @@ pub(crate) fn standard_text_face(base_font: &str) -> Option<Vec<u8>> {
 /// it serves every lane. `None` when it cannot be loaded; a later call tries
 /// again.
 pub(crate) fn shared(index: usize) -> Option<Arc<Vec<u8>>> {
-    static DECODED: [OnceLock<Arc<Vec<u8>>>; 12] = [const { OnceLock::new() }; 12];
+    static DECODED: [OnceLock<Arc<Vec<u8>>>; CATALOGUE.len()] =
+        [const { OnceLock::new() }; CATALOGUE.len()];
     if let Some(face) = DECODED[index].get() {
         return Some(face.clone());
     }
@@ -205,10 +211,11 @@ fn strip_subset_tag(name: &str) -> &str {
     }
 }
 
-/// The face each name stands for, by the SHA-256 of the TrueType file of
-/// the Liberation 2.1.5 release it was compressed from.
+/// The face each name stands for, by the SHA-256 of the TrueType file it was
+/// compressed from: of the Liberation 2.1.5 release, and the one the fork's
+/// `tools/dingbats_face.py` builds.
 #[cfg(test)]
-pub(crate) const TWELVE: [(&str, &str); 12] = [
+pub(crate) const BUNDLED: [(&str, &str); 13] = [
     ("Helvetica", "76d04c18ea243f426b7de1f3ad208e927008f961dc5945e5aad352d0dfde8ee8"),
     ("Helvetica-Bold", "788abee4c806d660e8aee46689dd8540cd4bb98da03dcc9d171ce3efd99a9173"),
     ("Helvetica-Oblique", "e5bae5c4cde31f22142753855f4f8fb86da6ff39955ed3c0a11248b0d16948b0"),
@@ -221,6 +228,7 @@ pub(crate) const TWELVE: [(&str, &str); 12] = [
     ("Courier-Bold", "bd62a0672d0b9b6710b01df434c80ad54fa5f0835207eb7b17b7a761463067bb"),
     ("Courier-Oblique", "605c01c711b44480a7508d349dfbf3264e81fa43d69e61cfa7d10b86e764c4d1"),
     ("Courier-BoldOblique", "79451f3c09fe25116098853b7a2ca6e2436220ccc11af022979adbcf195be130"),
+    ("ZapfDingbats", "96daf40f112898cfeabde02d0f8eab78ea4c083bdfc0796f8649ef5e719d3acc"),
 ];
 
 #[cfg(test)]
@@ -233,9 +241,9 @@ mod tests {
     }
 
     #[test]
-    fn the_twelve_names_and_their_subset_forms_resolve() {
+    fn the_bundled_names_and_their_subset_forms_resolve() {
         let mut faces = Vec::new();
-        for (name, _) in TWELVE {
+        for (name, _) in BUNDLED {
             let face = standard_text_face(name).unwrap_or_else(|| panic!("{name}"));
             let tagged = standard_text_face(&format!("ABCDEF+{name}")).unwrap();
             assert_eq!(face, tagged, "{name}");
@@ -244,15 +252,14 @@ mod tests {
         }
         faces.sort();
         faces.dedup();
-        assert_eq!(faces.len(), 12, "each name has a face of its own");
+        assert_eq!(faces.len(), 13, "each name has a face of its own");
     }
 
-    /// Each compressed face decodes to the exact file of the Liberation
-    /// release the licence notice names. No Dart battery can observe this: a
+    /// Each compressed face decodes to the exact file the licence notice names. No Dart battery can observe this: a
     /// face that decoded to other bytes would still embed and validate.
     #[test]
     fn every_face_decodes_to_the_liberation_file_it_was_made_from() {
-        for (name, digest) in TWELVE {
+        for (name, digest) in BUNDLED {
             let face = standard_text_face(name).unwrap();
             assert_eq!(hex(&Sha256::digest(&face)), digest, "{name}");
         }
@@ -265,8 +272,8 @@ mod tests {
     #[test]
     fn every_catalogue_row_is_true_of_its_file() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/compliance/fonts");
-        assert_eq!(CATALOGUE.len(), TWELVE.len());
-        for (info, (name, _)) in CATALOGUE.iter().zip(TWELVE) {
+        assert_eq!(CATALOGUE.len(), BUNDLED.len());
+        for (info, (name, _)) in CATALOGUE.iter().zip(BUNDLED) {
             assert_eq!(info.name, name);
             let stored = std::fs::read(dir.join(info.file)).unwrap_or_else(|e| panic!("{}: {e}", info.file));
             assert_eq!(stored.len(), info.stored_bytes, "{}: size", info.file);
@@ -288,6 +295,8 @@ mod tests {
                 FaceClass::Sans
             } else if info.family.ends_with("Serif") {
                 FaceClass::Serif
+            } else if info.family.ends_with("Dingbats") {
+                FaceClass::Dingbats
             } else {
                 FaceClass::Mono
             };
@@ -295,7 +304,7 @@ mod tests {
         }
     }
 
-    /// The directory holds the twelve stored files and nothing else the web
+    /// The directory holds the stored files and nothing else the web
     /// build would have to ship or forget.
     #[test]
     fn the_catalogue_names_every_stored_file() {
@@ -312,10 +321,9 @@ mod tests {
     }
 
     #[test]
-    fn symbol_zapf_and_other_names_do_not() {
+    fn symbol_and_other_names_do_not() {
         for name in [
             "Symbol",
-            "ZapfDingbats",
             "Arial",
             "Helvetica-Light",
             "ABCDE+Helvetica",
@@ -327,8 +335,8 @@ mod tests {
         }
     }
 
-    /// The twelve faces take under 2.1 MB of the binary, 2.4 MB less than the
-    /// TrueType files they stand for. The binary of a native engine carries
+    /// The faces take under 2.1 MB of the binary, 2.4 MB less than the TrueType
+    /// files they stand for. The binary of a native engine carries
     /// what is compiled in here; a web engine carries none of it.
     /// No Dart battery can observe this: the embedded fonts are the same
     /// bytes either way, and only the engine's own table knows what it holds.

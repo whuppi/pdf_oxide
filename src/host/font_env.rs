@@ -252,6 +252,9 @@ mod database {
         sans: Vec<Entry>,
         serif: Vec<Entry>,
         mono: Vec<Entry>,
+        /// The bundled ZapfDingbats face, when the standard faces are the
+        /// bundled ones.
+        dingbats: Option<fontdb::ID>,
         fallbacks: Vec<fontdb::ID>,
         /// The catalogue index of each bundled face of the database: its bytes
         /// and parsed form are the process's, so a render takes them from there.
@@ -320,6 +323,8 @@ mod database {
             let (mut sans, mut serif, mut mono) = (Vec::new(), Vec::new(), Vec::new());
             #[cfg_attr(not(feature = "rendering"), allow(unused_mut))]
             let mut bundled = HashMap::new();
+            #[cfg_attr(not(feature = "rendering"), allow(unused_mut))]
+            let mut dingbats = None;
             match &env.standard {
                 StandardFaces::Bundled => {
                     // The faces ship with every build that renders
@@ -344,6 +349,7 @@ mod database {
                             FaceClass::Sans => sans.push(entry),
                             FaceClass::Serif => serif.push(entry),
                             FaceClass::Mono => mono.push(entry),
+                            FaceClass::Dingbats => dingbats = Some(id),
                         }
                     }
                 },
@@ -364,12 +370,13 @@ mod database {
                 .flat_map(|face| load(&mut db, face))
                 .map(|e| e.id)
                 .collect();
-            Self { serial: SERIAL.fetch_add(1, Ordering::Relaxed), db, named, sans, serif, mono, fallbacks, bundled }
+            Self { serial: SERIAL.fetch_add(1, Ordering::Relaxed), db, named, sans, serif, mono, dingbats, fallbacks, bundled }
         }
 
         /// The face that draws an unembedded font called `pdf_font_name`:
-        /// a family of the caller's by name, else the standard face of the
-        /// name's class; None when the env holds neither.
+        /// a family of the caller's by name, else the bundled Dingbats face for
+        /// ZapfDingbats, else the standard face of the name's class; None when
+        /// the env holds none of them.
         pub(crate) fn resolve(&self, pdf_font_name: &str) -> Option<fontdb::ID> {
             let name = match pdf_font_name.split_once('+') {
                 Some((tag, rest)) if tag.len() == 6 && tag.bytes().all(|b| b.is_ascii_uppercase()) => rest,
@@ -381,8 +388,11 @@ mod database {
             if let Some(entries) = self.named.get(&family).or_else(|| self.named.get(&key(name))) {
                 return pick(entries, bold, italic);
             }
+            if let Some(id) = self.dingbats.filter(|_| crate::fonts::font_dict::is_zapf_dingbats(name)) {
+                return Some(id);
+            }
             let entries = match crate::host::font_embed::class_of(name) {
-                FaceClass::Sans => &self.sans,
+                FaceClass::Sans | FaceClass::Dingbats => &self.sans,
                 FaceClass::Serif => &self.serif,
                 FaceClass::Mono => &self.mono,
             };
