@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 
+use crate::form_regen::AcroForm;
 use crate::annotation_types::WidgetFieldType;
 use crate::cancel::CancelCheck;
 use crate::editor::DocumentEditor;
@@ -52,6 +53,7 @@ pub(crate) fn fill_missing_appearances(
     let mut fonts = Fonts::new();
     // One walk of the page tree: asking for each page's reference walks it again.
     let references = editor.source().all_page_refs_cancellable(cancel)?;
+    let acro_form = editor.source().acro_form();
     for page_ref in references {
         cancel.check()?;
         let page_object = editor.source().load_object(page_ref)?;
@@ -75,7 +77,7 @@ pub(crate) fn fill_missing_appearances(
                 Object::Reference(r) => Some(*r),
                 _ => None,
             };
-            match appearance_of(editor, annot_ref, &annotation, size, &mut fonts) {
+            match appearance_of(editor, annot_ref, &annotation, size, &acro_form, &mut fonts) {
                 Ok(normal) => {
                     let mut updated = annotation;
                     let mut ap = match updated.get("AP").and_then(|ap| resolved(editor, ap)) {
@@ -143,6 +145,7 @@ fn appearance_of(
     annot_ref: Option<ObjectRef>,
     annotation: &HashMap<String, Object>,
     (width, height): (f64, f64),
+    acro_form: &AcroForm,
     fonts: &mut Fonts,
 ) -> std::result::Result<Object, String> {
     let is_widget = annotation.get("Subtype").and_then(Object::as_name) == Some("Widget");
@@ -173,7 +176,7 @@ fn appearance_of(
         }
         let generated = editor
             .source()
-            .regenerate_widget_appearance(&parsed)
+            .regenerate_widget_appearance(&parsed, acro_form)
             .map_err(|e| format!("A widget's appearance cannot be drawn ({e})"))?;
         if let Some(generated) = generated {
             content = generated.content;

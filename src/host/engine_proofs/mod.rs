@@ -42,6 +42,7 @@ mod editor_objstm;
 mod editor_orphans;
 mod editor_packed;
 mod editor_page_sets;
+mod flatten_scaling;
 mod editor_trailer;
 mod incremental_wall;
 #[cfg(feature = "rendering")]

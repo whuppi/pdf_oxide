@@ -7,6 +7,7 @@ use crate::editor::form_fields::FormFieldWrapper;
 use crate::editor::resource_manager::ResourceManager;
 use crate::elements::{ContentElement, StructureElement};
 use crate::error::{Error, Result};
+use crate::form_regen::AcroForm;
 use crate::extractors::HierarchicalExtractor;
 use crate::geometry::Rect;
 // ── pdf_manipulator patch: an image's redaction copy comes from the row writers ──
@@ -5476,6 +5477,14 @@ impl DocumentEditor {
             generate_file_id, Algorithm, EncryptDictBuilder, EncryptionWriteHandler,
         };
 
+        // ── pdf_manipulator patch: the AcroForm is read once for every widget this save draws ──
+        let acro_form = if self.flatten_forms_pages.is_empty() && self.flatten_annotations_pages.is_empty() {
+            AcroForm::default()
+        } else {
+            self.source.acro_form()
+        };
+        // ── end pdf_manipulator patch ──
+
         // ── pdf_manipulator patch: the Flate level of this save ──
         if options.deflate_level > crate::host::deflate::MAX_LEVEL {
             return Err(Error::InvalidOperation(format!(
@@ -6381,12 +6390,12 @@ impl DocumentEditor {
                                 let annotation_flat = if flat_redacted {
                                     Flattened::default()
                                 } else {
-                                    self.get_annotation_appearances(source_page_index)?
+                                    self.get_annotation_appearances(source_page_index, &acro_form)?
                                 };
                                 let form_flat = if !flat_redacted
                                     && self.flatten_forms_pages.contains(&source_page_index)
                                 {
-                                    self.get_widget_appearances(source_page_index)?
+                                    self.get_widget_appearances(source_page_index, &acro_form)?
                                 } else {
                                     Flattened::default()
                                 };
@@ -10994,7 +11003,7 @@ impl DocumentEditor {
     ///
     /// Returns appearance data for Widget annotations only.
     /// Generates appearance streams for widgets that don't have them.
-    fn get_widget_appearances(&mut self, page: usize) -> Result<Flattened> {
+    fn get_widget_appearances(&mut self, page: usize, form: &AcroForm) -> Result<Flattened> {
         use crate::annotation_types::AnnotationSubtype;
 
         // ── pdf_manipulator patch: one annotation is held at a time ──
@@ -11027,7 +11036,7 @@ impl DocumentEditor {
                 None => continue,
             };
 
-            if let Some(drawn) = self.widget_appearance(page, &annotation, &raw_dict.clone())? {
+            if let Some(drawn) = self.widget_appearance(page, &annotation, &raw_dict.clone(), form)? {
                 flat.appearances.push(drawn);
             }
             flat.removed.insert(annotation_ref.id);
@@ -11043,6 +11052,7 @@ impl DocumentEditor {
         page: usize,
         annotation: &crate::annotations::Annotation,
         raw_dict: &HashMap<String, Object>,
+        form: &AcroForm,
     ) -> Result<Option<AnnotationAppearance>> {
             // ── pdf_manipulator patch: modified buttons flatten in their new
             // state (#215) ──
@@ -11072,7 +11082,7 @@ impl DocumentEditor {
                     return Ok(Some(app));
                 }
                 // Off with no /Off stream draws nothing — correct, not a warning.
-                return self.generate_widget_appearance(&updated);
+                return self.generate_widget_appearance(&updated, form);
             }
             // ── end pdf_manipulator patch ──
 
@@ -11088,7 +11098,7 @@ impl DocumentEditor {
             ) {
                 use crate::editor::form_fields::FormFieldValue;
                 let modified = self.modified_choice_value(&annotation);
-                let stored_list = self.source.acroform_needs_appearances()
+                let stored_list = form.needs_appearances
                     && matches!(
                         crate::host::form_choice::inherited(&self.source, &raw_dict.clone(), "V"),
                         Some(Object::Array(_))
@@ -11117,7 +11127,7 @@ impl DocumentEditor {
                                 selected: None,
                             });
                     }
-                    if let Some(generated) = self.generate_widget_appearance(&updated)? {
+                    if let Some(generated) = self.generate_widget_appearance(&updated, form)? {
                         return Ok(Some(generated));
                     }
                 }
@@ -11155,7 +11165,7 @@ impl DocumentEditor {
                 None
             } else {
                 self.modified_widget_text(annotation).or_else(|| {
-                    if self.source.acroform_needs_appearances() {
+                    if form.needs_appearances {
                         annotation.field_value.clone().filter(|s| !s.is_empty())
                     } else {
                         None
@@ -11167,7 +11177,7 @@ impl DocumentEditor {
                 // Values with CJK/emoji glyphs the /DA font cannot render are
                 // regenerated with an embedded fallback font; pure-Latin values
                 // return None here and fall through to the plain /DA path.
-                if let Some(app) = self.regenerate_text_appearance_embedded(annotation, &text)? {
+                if let Some(app) = self.regenerate_text_appearance_embedded(annotation, &text, form)? {
                     return Ok(Some(app));
                 }
                 let mut updated = annotation.clone();
@@ -11193,7 +11203,7 @@ impl DocumentEditor {
                         updated.field_value = Some(text);
                     },
                 }
-                if let Some(generated) = self.generate_widget_appearance(&updated)? {
+                if let Some(generated) = self.generate_widget_appearance(&updated, form)? {
                     return Ok(Some(generated));
                 }
             }
@@ -11205,7 +11215,7 @@ impl DocumentEditor {
                 Ok(Some(appearance)) => return Ok(Some(appearance)),
                 Ok(None) => {
                     // No appearance stream - try to generate one
-                    if let Some(generated) = self.generate_widget_appearance(annotation)? {
+                    if let Some(generated) = self.generate_widget_appearance(annotation, form)? {
                         return Ok(Some(generated));
                     } else {
                         // Widget has neither /AP nor a generatable appearance — flattening
@@ -11230,7 +11240,7 @@ impl DocumentEditor {
                     }
                 },
                 // An appearance that cannot be read is made again from the value.
-                Err(_) => return self.generate_widget_appearance(annotation),
+                Err(_) => return self.generate_widget_appearance(annotation, form),
             }
             Ok(None)
     }
@@ -11254,7 +11264,7 @@ impl DocumentEditor {
             self.flatten_annotations_pages.keys().copied().collect()
         };
         pages.sort_unstable();
-        let needs_appearances = self.source.acroform_needs_appearances();
+        let form = self.source.acro_form();
         let warnings = self.flatten_warnings.len();
         for page in pages {
             crate::cancel::poll()?;
@@ -11282,11 +11292,11 @@ impl DocumentEditor {
                 let Some(raw_dict) = annotation.raw_dict.clone() else {
                     continue;
                 };
-                let rebuilt = needs_appearances
+                let rebuilt = form.needs_appearances
                     || !raw_dict.contains_key("AP")
                     || self.widget_value_staged(&annotation)?;
                 if rebuilt {
-                    self.widget_appearance(page, &annotation, &raw_dict)
+                    self.widget_appearance(page, &annotation, &raw_dict, &form)
                         .map_err(|error| match error {
                             Error::FontMissing { font_name, bold, italic, sample_text, .. } => {
                                 Error::FontMissing { op: op.to_string(), font_name, bold, italic, sample_text }
@@ -11615,6 +11625,7 @@ impl DocumentEditor {
         &mut self,
         annotation: &crate::annotations::Annotation,
         text: &str,
+        form: &AcroForm,
     ) -> Result<Option<AnnotationAppearance>> {
         use crate::annotation_types::WidgetFieldType;
         use crate::fonts::form_fallback;
@@ -11641,7 +11652,7 @@ impl DocumentEditor {
         // (registered font first, compiled-in asset second), not a compile-time
         // cfg — the missing-font warning moved into
         // embed_fallback_text_appearance where the per-kind lookup happens. ──
-        self.embed_fallback_text_appearance(annotation, text)
+        self.embed_fallback_text_appearance(annotation, text, form)
         // ── end pdf_manipulator patch ──
     }
 
@@ -11650,6 +11661,7 @@ impl DocumentEditor {
         &mut self,
         annotation: &crate::annotations::Annotation,
         text: &str,
+        form: &AcroForm,
     ) -> Result<Option<AnnotationAppearance>> {
         let rect = match annotation.rect {
             Some(r) => r,
@@ -11660,7 +11672,7 @@ impl DocumentEditor {
 
         // ── pdf_manipulator patch: parse_da/effective_da moved to form_regen.rs ──
         let (da_font, da_size, da_color) =
-            PdfDocument::parse_da(&self.source.effective_da(annotation).unwrap_or_default());
+            PdfDocument::parse_da(&PdfDocument::effective_da(annotation, form).unwrap_or_default());
         // ── end pdf_manipulator patch ──
         let font_size = if da_size > 0.0 {
             da_size
@@ -11671,7 +11683,7 @@ impl DocumentEditor {
         // Resource dict seeded with the /DA font (used for any Latin runs).
         let mut font_res: HashMap<String, Object> = HashMap::new();
         // ── pdf_manipulator patch: build_text_appearance_resources moved to form_regen.rs ──
-        if let Object::Dictionary(res) = self.source.build_text_appearance_resources(&da_font) {
+        if let Object::Dictionary(res) = self.source.build_text_appearance_resources(&da_font, form) {
             // ── end pdf_manipulator patch ──
             if let Some(Object::Dictionary(f)) = res.get("Font") {
                 font_res = f.clone();
@@ -11728,8 +11740,9 @@ impl DocumentEditor {
     fn generate_widget_appearance(
         &mut self,
         annotation: &crate::annotations::Annotation,
+        form: &AcroForm,
     ) -> Result<Option<AnnotationAppearance>> {
-        let (texts, font_name) = self.source.widget_texts(annotation);
+        let (texts, font_name) = self.source.widget_texts(annotation, form);
         let runs = self.fallback_runs(&texts)?;
         if !runs.missing.is_empty() {
             let lower = font_name.to_lowercase();
@@ -11743,6 +11756,7 @@ impl DocumentEditor {
         }
         let generated = match self.source.regenerate_widget_appearance_showing(
             annotation,
+            form,
             &|text, da_font, size| runs.show(text, da_font, size),
         )? {
             Some(g) => g,
@@ -11875,7 +11889,7 @@ impl DocumentEditor {
     ///
     /// Returns a list of (content_bytes, bbox, resources) for each annotation
     /// that has an appearance stream.
-    fn get_annotation_appearances(&mut self, page: usize) -> Result<Flattened> {
+    fn get_annotation_appearances(&mut self, page: usize, form: &AcroForm) -> Result<Flattened> {
         // ── pdf_manipulator patch: one annotation is held at a time ──
         let Some(scope) = self.flatten_annotations_pages.get(&page).cloned() else {
             return Ok(Flattened::default());
@@ -11914,7 +11928,7 @@ impl DocumentEditor {
                 FlattenFate::Drawn => {},
             }
             if annotation.subtype_enum == crate::annotation_types::AnnotationSubtype::Widget {
-                if let Some(drawn) = self.widget_appearance(page, &annotation, &raw_dict.clone())? {
+                if let Some(drawn) = self.widget_appearance(page, &annotation, &raw_dict.clone(), form)? {
                     flat.appearances.push(drawn);
                 }
                 flat.removed.insert(annotation_ref.id);

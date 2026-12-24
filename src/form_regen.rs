@@ -21,6 +21,17 @@ use crate::error::Result;
 use crate::host::form_choice::{self, ChoiceOption};
 use crate::object::{decode_pdf_text_string, Object};
 
+/// The `/AcroForm` facts a widget's appearance is drawn with.
+#[derive(Default)]
+pub(crate) struct AcroForm {
+    /// `/NeedAppearances true`: a present `/AP` may be a stale placeholder the
+    /// form writer never refreshed, so appearances are made again from `/V`
+    /// and `/DA`. Our save sets it whenever a field value is written.
+    pub(crate) needs_appearances: bool,
+    default_appearance: Option<String>,
+    default_resources: Option<Object>,
+}
+
 /// A regenerated widget appearance: the content-stream bytes, its bounding box
 /// (`[0 0 w h]`), and the `/Resources` needed to draw it. Both the flattener
 /// (which wraps it into an `AnnotationAppearance`) and the renderer (which draws
@@ -32,47 +43,39 @@ pub(crate) struct GeneratedAppearance {
 }
 
 impl PdfDocument {
-    /// Whether the document-wide AcroForm has `/NeedAppearances true`. When set,
-    /// a present `/AP` may be a stale placeholder the form writer never
-    /// refreshed; appearances must be regenerated from `/V`+`/DA` rather than
-    /// trusted. Our save path sets this flag whenever a field value is written,
-    /// so it is present after a save+reopen.
-    pub(crate) fn acroform_needs_appearances(&self) -> bool {
-        let cat = match self.catalog() {
-            Ok(c) => c,
-            Err(_) => return false,
+    /// What the document's `/AcroForm` says about drawing a widget. Ask once
+    /// and hand it on: reading it copies the catalog and every field's ref.
+    pub(crate) fn acro_form(&self) -> AcroForm {
+        let Ok(catalog) = self.catalog() else {
+            return AcroForm::default();
         };
-        let af_ref = match cat.as_dict().and_then(|d| d.get("AcroForm")) {
-            Some(o) => o,
-            None => return false,
+        let Some(Ok(form)) = catalog
+            .as_dict()
+            .and_then(|d| d.get("AcroForm"))
+            .map(|o| self.resolve_object(o))
+        else {
+            return AcroForm::default();
         };
-        let af = self.resolve_object(af_ref).unwrap_or(Object::Null);
-        matches!(
-            af.as_dict().and_then(|d| d.get("NeedAppearances")),
-            Some(Object::Boolean(true))
-        )
-    }
-
-    /// The interactive form's default resource dictionary (`/DR`), resolved.
-    fn acroform_default_resources(&self) -> Option<Object> {
-        let cat = self.catalog().ok()?;
-        let af = self.resolve_object(cat.as_dict()?.get("AcroForm")?).ok()?;
-        let dr = af.as_dict()?.get("DR")?.clone();
-        self.resolve_object(&dr).ok()
+        let Some(form) = form.as_dict() else {
+            return AcroForm::default();
+        };
+        AcroForm {
+            needs_appearances: matches!(form.get("NeedAppearances"), Some(Object::Boolean(true))),
+            default_appearance: match form.get("DA") {
+                Some(Object::String(s)) => Some(String::from_utf8_lossy(s).into_owned()),
+                _ => None,
+            },
+            default_resources: form.get("DR").and_then(|dr| self.resolve_object(dr).ok()),
+        }
     }
 
     /// The field's effective default-appearance string: the widget's own `/DA`,
     /// else the document-wide AcroForm `/DA` (ISO 32000-1 §12.7.3.3, inheritable).
-    pub(crate) fn effective_da(&self, annotation: &Annotation) -> Option<String> {
+    pub(crate) fn effective_da(annotation: &Annotation, form: &AcroForm) -> Option<String> {
         if let Some(Object::String(s)) = annotation.raw_dict.as_ref().and_then(|d| d.get("DA")) {
             return Some(String::from_utf8_lossy(s).into_owned());
         }
-        let cat = self.catalog().ok()?;
-        let af = self.resolve_object(cat.as_dict()?.get("AcroForm")?).ok()?;
-        match af.as_dict()?.get("DA") {
-            Some(Object::String(s)) => Some(String::from_utf8_lossy(s).into_owned()),
-            _ => None,
-        }
+        form.default_appearance.clone()
     }
 
     /// Parse a `/DA` string into `(font resource name incl. '/', size, rgb)`.
@@ -131,11 +134,12 @@ impl PdfDocument {
     /// when it is a standard-14 Type1 (no embedded program), otherwise a
     /// Helvetica stand-in. Non-Latin fonts that need an embedded program are
     /// handled by the flattener's fallback-embedding path.
-    pub(crate) fn build_text_appearance_resources(&self, da_font_name: &str) -> Object {
+    pub(crate) fn build_text_appearance_resources(&self, da_font_name: &str, form: &AcroForm) -> Object {
         let name = da_font_name.trim_start_matches('/').to_string();
 
-        let font_dict = self
-            .acroform_default_resources()
+        let font_dict = form
+            .default_resources
+            .as_ref()
             .and_then(|dr| {
                 dr.as_dict()?
                     .get("Font")
@@ -182,8 +186,9 @@ impl PdfDocument {
     pub(crate) fn regenerate_widget_appearance(
         &self,
         annotation: &Annotation,
+        form: &AcroForm,
     ) -> Result<Option<GeneratedAppearance>> {
-        self.regenerate_widget_appearance_showing(annotation, &crate::writer::form_fields::show_win_ansi)
+        self.regenerate_widget_appearance_showing(annotation, form, &crate::writer::form_fields::show_win_ansi)
     }
 
     /// [`Self::regenerate_widget_appearance`] with `show` writing every text,
@@ -191,6 +196,7 @@ impl PdfDocument {
     pub(crate) fn regenerate_widget_appearance_showing(
         &self,
         annotation: &Annotation,
+        form: &AcroForm,
         show: crate::writer::form_fields::ShowText<'_>,
     ) -> Result<Option<GeneratedAppearance>> {
         use crate::annotation_types::WidgetFieldType;
@@ -212,7 +218,7 @@ impl PdfDocument {
         let text_generator = FormAppearanceGenerator::new();
 
         let (da_font, da_size, da_color) =
-            Self::parse_da(&self.effective_da(annotation).unwrap_or_default());
+            Self::parse_da(&Self::effective_da(annotation, form).unwrap_or_default());
         // Auto-size (/DA size 0) → fit the annotation height with padding.
         let font_size = if da_size > 0.0 {
             da_size
@@ -224,7 +230,7 @@ impl PdfDocument {
         let content_str = match field_type {
             Some(WidgetFieldType::Text) => {
                 let text = annotation.field_value.as_deref().unwrap_or("");
-                text_resources = Some(self.build_text_appearance_resources(&da_font));
+                text_resources = Some(self.build_text_appearance_resources(&da_font, form));
                 text_generator.text_field_appearance_showing(geom_rect, text, &da_font, font_size, da_color, show)
             },
             Some(WidgetFieldType::Checkbox { checked }) => {
@@ -243,11 +249,11 @@ impl PdfDocument {
             },
             Some(WidgetFieldType::Button) => {
                 let caption = annotation.field_value.as_deref().unwrap_or("");
-                text_resources = Some(self.build_text_appearance_resources(&da_font));
+                text_resources = Some(self.build_text_appearance_resources(&da_font, form));
                 text_generator.button_appearance_showing(geom_rect, caption, &da_font, font_size, da_color, show)
             },
             Some(WidgetFieldType::Choice { selected, .. }) => {
-                text_resources = Some(self.build_text_appearance_resources(&da_font));
+                text_resources = Some(self.build_text_appearance_resources(&da_font, form));
                 let view = self.choice_view(annotation, selected.as_deref());
                 if view.combo || view.options.is_empty() {
                     // The one line a combo box shows: the selected option's
@@ -294,7 +300,7 @@ impl PdfDocument {
 impl PdfDocument {
     /// The texts [`Self::regenerate_widget_appearance`] draws for
     /// `annotation`, and its `/DA` font's name.
-    pub(crate) fn widget_texts(&self, annotation: &Annotation) -> (Vec<String>, String) {
+    pub(crate) fn widget_texts(&self, annotation: &Annotation, form: &AcroForm) -> (Vec<String>, String) {
         use crate::annotation_types::WidgetFieldType;
 
         let texts: Vec<String> = match annotation.field_type.as_ref() {
@@ -320,7 +326,7 @@ impl PdfDocument {
             },
             _ => Vec::new(),
         };
-        let (da_font, _, _) = Self::parse_da(&self.effective_da(annotation).unwrap_or_default());
+        let (da_font, _, _) = Self::parse_da(&Self::effective_da(annotation, form).unwrap_or_default());
         (texts, da_font)
     }
 }

@@ -9364,7 +9364,7 @@ impl PageRenderer {
         // ── pdf_manipulator patch: when the AcroForm has /NeedAppearances true,
         // a reopened filled form's /AP is a stale placeholder — regenerate each
         // widget's appearance from /V rather than rasterizing the blank. ──
-        let needs_appearances = doc.acroform_needs_appearances();
+        let acro_form = doc.acro_form();
         // ── end pdf_manipulator patch ──
         for annot in annotations {
             // ── pdf_manipulator patch: a cancel stops the annotations within one annotation ──
@@ -9398,10 +9398,10 @@ impl PageRenderer {
             // Shares the flattener's generator (form_regen.rs). When the form
             // asked for regeneration, draw the value from /V and skip the stale
             // /AP /N below. Non-widgets and value-less fields fall through.
-            if needs_appearances
+            if acro_form.needs_appearances
                 && annot.subtype_enum == crate::annotation_types::AnnotationSubtype::Widget
             {
-                if let Some(generated) = doc.regenerate_widget_appearance(&annot)? {
+                if let Some(generated) = doc.regenerate_widget_appearance(&annot, &acro_form)? {
                     if let Some(rect) = annot.rect {
                         let annot_transform =
                             base_transform.pre_translate(rect[0] as f32, rect[1] as f32);

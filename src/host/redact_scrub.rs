@@ -910,6 +910,7 @@ impl DocumentEditor {
     pub(super) fn prepare_flat_redactions(&mut self) -> Result<()> {
         let mut pages: Vec<usize> = self.redacted_pages.keys().copied().collect();
         pages.sort();
+        let acro_form = self.source().acro_form();
         for src in pages {
             crate::cancel::poll()?;
             let annots = self.flatten_annotations_pages.contains_key(&src);
@@ -925,13 +926,13 @@ impl DocumentEditor {
                 added: Default::default(),
             };
             if annots {
-                let drawn = self.get_annotation_appearances(src)?;
+                let drawn = self.get_annotation_appearances(src, &acro_form)?;
                 flat.removed.extend(drawn.removed);
                 flat.added.extend(drawn.added);
                 self.push_flat_set(&mut flat, drawn.appearances, "FlatAnnot");
             }
             if widgets {
-                let drawn = self.get_widget_appearances(src)?;
+                let drawn = self.get_widget_appearances(src, &acro_form)?;
                 flat.removed.extend(drawn.removed);
                 self.push_flat_set(&mut flat, drawn.appearances, "FlatForm");
             }

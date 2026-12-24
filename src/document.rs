@@ -571,6 +571,9 @@ pub struct PdfDocument {
     page_tree_index: Mutex<Option<Arc<PageTreeIndex>>>,
     /// Pages found by single-page traversal; the bulk walk starts at a threshold.
     page_walks: AtomicUsize,
+    /// Catalogs read, for the proofs: each read copies the whole catalog.
+    #[cfg(test)]
+    pub(crate) catalog_reads: AtomicUsize,
     // ── end pdf_manipulator patch ──
     /// Whether the bulk page tree walk has been attempted (successful or not).
     /// Prevents re-walking the tree on every cache miss for malformed PDFs.
@@ -1192,6 +1195,8 @@ impl PdfDocument {
             xref_repaired: _,
             // Counters, the caller's own edits and the warnings to report.
             page_walks: _,
+            #[cfg(test)]
+                catalog_reads: _,
             objstm_inflations: _,
             erase_regions: _,
             accumulated_warnings: _,
@@ -1500,6 +1505,8 @@ impl PdfDocument {
             // ── end pdf_manipulator patch ──
             page_tree_index: Mutex::new(None),
             page_walks: AtomicUsize::new(0),
+            #[cfg(test)]
+            catalog_reads: AtomicUsize::new(0),
             page_cache_populated: AtomicBool::new(false),
             scanned_object_offsets: Mutex::new(prepopulated_scan),
             objstm_recovery_done: Mutex::new(false),
@@ -4696,6 +4703,10 @@ impl PdfDocument {
     /// # Ok::<(), pdf_oxide::error::Error>(())
     /// ```
     pub fn catalog(&self) -> Result<Object> {
+        // ── pdf_manipulator patch: the proofs count the copies ──
+        #[cfg(test)]
+        self.catalog_reads.fetch_add(1, Ordering::Relaxed);
+        // ── end pdf_manipulator patch ──
         let trailer_dict = self
             .trailer
             .as_dict()
