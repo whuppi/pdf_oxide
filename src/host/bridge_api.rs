@@ -385,6 +385,10 @@ mod wasm_entry {
 
     /// Execute one job against this executor's state.
     ///
+    /// The export's name says what it takes: a host that does not know the
+    /// held count finds no export to call, instead of passing another number
+    /// in its place.
+    ///
     /// source_lengths and held_count: see [`own_sources`].
     /// sink_count: how many output sinks exist.
     /// Sinks get indexed writers (0, 1, 2, ...).
@@ -393,7 +397,7 @@ mod wasm_entry {
     /// the raw pointer is sound: no other code can hold a reference
     /// while this runs.
     #[wasm_bindgen]
-    pub fn execute(
+    pub fn execute_own_sources(
         state_ptr: u32,
         request_bytes: &[u8],
         source_lengths: &[u8],
