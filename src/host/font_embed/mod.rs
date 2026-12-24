@@ -20,7 +20,7 @@ mod sfnt;
 #[cfg(feature = "pdfa")]
 mod usage;
 
-#[cfg(feature = "pdfa")]
+#[cfg(any(feature = "pdfa", test))]
 pub(crate) use faces::standard_text_face;
 pub(crate) use faces::{class_of, index_of, shared, style_of, FaceClass, CATALOGUE};
 #[cfg(test)]
