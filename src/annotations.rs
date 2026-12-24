@@ -234,8 +234,13 @@ impl PdfDocument {
     // ── pdf_manipulator patch: the annotations are read from their references ──
     pub(crate) fn parse_annotation(&self, annot_ref: crate::object::ObjectRef) -> Result<Annotation> {
         // ── end pdf_manipulator patch ──
-        let annot_obj = self.load_object(annot_ref)?;
+        self.parse_annotation_object(&self.load_object(annot_ref)?)
+    }
 
+    // ── pdf_manipulator patch: an annotation staged by an editor is parsed like a read one ──
+    /// Parse the annotation that `annot_obj` is.
+    pub(crate) fn parse_annotation_object(&self, annot_obj: &Object) -> Result<Annotation> {
+        // ── end pdf_manipulator patch ──
         let dict = annot_obj.as_dict().ok_or_else(|| {
             crate::error::Error::InvalidPdf("Annotation is not a dictionary".to_string())
         })?;
