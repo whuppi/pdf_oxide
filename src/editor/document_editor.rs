@@ -18,6 +18,7 @@ use crate::object::{Object, ObjectRef};
 use crate::object::StreamBody;
 // ── end pdf_manipulator patch ──
 use crate::writer::{hoist_appearance_streams, ContentStreamBuilder, ObjectSerializer};
+use crate::host::journal::{Journal, JournalMap, JournalSet, Step};
 use std::collections::{HashMap, HashSet};
 // ── pdf_manipulator patch: only the path saves open a file, and wasm has none ──
 #[cfg(not(target_arch = "wasm32"))]
@@ -531,6 +532,7 @@ pub trait EditableDocument {
 
 // ── pdf_manipulator patch: a page a destructive redaction rewrites on save ──
 /// A page a destructive redaction rewrites on save.
+#[derive(Clone)]
 struct RedactedPage {
     regions: crate::redaction::RegionSet,
     opts: crate::redaction::RedactionOptions,
@@ -550,6 +552,7 @@ struct RedactedPage {
 /// The flattened appearances of a redacted page: each is a Form XObject the
 /// page's overlay draws, so the pass sees it as any other form and the
 /// redaction removes what lies under a box.
+#[derive(Clone)]
 struct FlatPage {
     sets: Vec<FlatSet>,
     /// The overlay operators of every set, in order.
@@ -558,6 +561,7 @@ struct FlatPage {
 
 /// The appearances of one kind of flattening, with the id and resource name
 /// each Form XObject is written under.
+#[derive(Clone)]
 struct FlatSet {
     appearances: Vec<AnnotationAppearance>,
     xobjects: Vec<(u32, String)>,
@@ -800,7 +804,7 @@ pub struct DocumentEditor {
     /// Path to the source file
     source_path: String,
     /// Modified objects (object ID -> new object)
-    modified_objects: HashMap<u32, Object>,
+    modified_objects: JournalMap<u32, Object>,
     /// New objects to add (will be assigned new IDs)
     new_objects: Vec<Object>,
     /// Next object ID to use for new objects
@@ -818,52 +822,52 @@ pub struct DocumentEditor {
     /// Track if document has been modified
     is_modified: bool,
     /// Modified page content (page_index → new structure, full replacement)
-    modified_content: HashMap<usize, StructureElement>,
+    modified_content: JournalMap<usize, StructureElement>,
     /// Overlay additions for source-loaded pages (source_page_index → new elements).
     /// These are appended to the original content stream rather than replacing it.
-    overlay_additions: HashMap<usize, Vec<ContentElement>>,
+    overlay_additions: JournalMap<usize, Vec<ContentElement>>,
     /// Resource manager for fonts/images
     resource_manager: ResourceManager,
     /// Track if structure tree needs rebuilding
     structure_modified: bool,
     /// Modified page annotations (page_index → annotations)
-    modified_annotations: HashMap<usize, Vec<crate::editor::dom::AnnotationWrapper>>,
+    modified_annotations: JournalMap<usize, Vec<crate::editor::dom::AnnotationWrapper>>,
     /// Modified page properties (rotation, boxes)
-    modified_page_props: HashMap<usize, ModifiedPageProps>,
+    modified_page_props: JournalMap<usize, ModifiedPageProps>,
     /// Erase regions per page (whiteout overlays)
-    erase_regions: HashMap<usize, Vec<[f32; 4]>>,
+    erase_regions: JournalMap<usize, Vec<[f32; 4]>>,
     /// Pages where annotations should be flattened
-    flatten_annotations_pages: std::collections::HashSet<usize>,
+    flatten_annotations_pages: JournalSet<usize>,
     /// Pages where redactions should be applied
-    apply_redactions_pages: std::collections::HashSet<usize>,
+    apply_redactions_pages: JournalSet<usize>,
     /// Programmatic redaction regions queued per source page index
     /// (in addition to any `/Redact` annotations), used by destructive
     /// redaction (#231).
-    redaction_regions: HashMap<usize, Vec<crate::redaction::RedactionRegion>>,
+    redaction_regions: JournalMap<usize, Vec<crate::redaction::RedactionRegion>>,
     // ── pdf_manipulator patch: the redacted pages, recorded at apply ──
     /// Destructively redacted pages per source page index, recorded by
     /// `apply_redactions_destructive` and written by the save path as the
     /// page's single new `/Contents` stream. Nothing of the content is held
     /// here: the save streams the rewrite from the source.
-    redacted_pages: HashMap<usize, RedactedPage>,
+    redacted_pages: JournalMap<usize, RedactedPage>,
     // ── end pdf_manipulator patch ──
     /// Object ids of the *original* `/Contents` streams of redacted
     /// pages. These hold the pre-redaction (secret) bytes and must NEVER
     /// be emitted, independent of GC reachability — the hard G6 guarantee
     /// (#231; reachability alone is insufficient because the page is only
     /// repointed transiently during the write).
-    redacted_orphan_ids: std::collections::HashSet<u32>,
+    redacted_orphan_ids: JournalSet<u32>,
     // ── pdf_manipulator patch: the sources redaction overwrote or dropped ──
     /// The source image XObjects redaction overwrote or dropped: an original
     /// is written only when something else still references it (a page the
     /// redaction did not touch, resources another kept page shares), with
     /// garbage collection on and off.
-    redacted_image_originals: std::collections::HashSet<u32>,
+    redacted_image_originals: JournalSet<u32>,
     // ── end pdf_manipulator patch ──
     /// Image modifications per page: page_index -> (image_name -> modification)
-    image_modifications: HashMap<usize, HashMap<String, ImageModification>>,
+    image_modifications: JournalMap<usize, HashMap<String, ImageModification>>,
     /// Pages where form fields should be flattened
-    flatten_forms_pages: std::collections::HashSet<usize>,
+    flatten_forms_pages: JournalSet<usize>,
     /// Flag to remove AcroForm from catalog after form flattening
     remove_acroform: bool,
     // ── pdf_manipulator patch: a save that keeps the source's bytes cannot carry the edits ──
@@ -879,9 +883,9 @@ pub struct DocumentEditor {
     /// Embedded files to add to the document
     embedded_files: Vec<crate::writer::EmbeddedFile>,
     /// Modified or new form fields (field name → wrapper)
-    modified_form_fields: HashMap<String, FormFieldWrapper>,
+    modified_form_fields: JournalMap<String, FormFieldWrapper>,
     /// Deleted form field names
-    deleted_form_fields: HashSet<String>,
+    deleted_form_fields: JournalSet<String>,
     /// Flag indicating AcroForm dictionary needs rebuilding on save
     acroform_modified: bool,
     // ── pdf_manipulator patch: a merge keeps its source open and records ids only ──
@@ -890,7 +894,7 @@ pub struct DocumentEditor {
     merged_sources: Vec<MergedSource>,
     /// Rotation and boxes of merged pages, by merged page index (the
     /// position among all merged pages, in import order).
-    merged_page_props: HashMap<usize, ModifiedPageProps>,
+    merged_page_props: JournalMap<usize, ModifiedPageProps>,
     // ── end pdf_manipulator patch ──
     // ── pdf_manipulator patch: a merge carries the source's AcroForm ──
     /// Root field references imported by a merge, already renumbered into
@@ -912,14 +916,28 @@ pub struct DocumentEditor {
 }
 
 // ── pdf_manipulator patch: an operation that replaces the source can be undone ──
-/// What an undoable operation restores: the staged state the editor had when
-/// it began, and the source the operation replaced, which a commit or a
-/// source replacement would otherwise drop.
+/// What an undoable operation restores: the edit state the editor had when it
+/// began (see [`DocumentEditor::checkpoint_step`]), and the source the
+/// operation replaced, which a commit or a source replacement would otherwise
+/// drop.
 struct Checkpoint {
-    modified_objects: HashMap<u32, Object>,
     new_objects: Vec<Object>,
     next_object_id: u32,
+    modified_info: Option<DocumentInfo>,
+    page_order: Vec<PageSlot>,
     is_modified: bool,
+    resource_manager: ResourceManager,
+    structure_modified: bool,
+    remove_acroform: bool,
+    rewrite_required: Option<&'static str>,
+    classic_layout: bool,
+    flatten_warnings: usize,
+    embedded_files: usize,
+    acroform_modified: bool,
+    merged_sources: usize,
+    merged_form_fields: usize,
+    merged_acroform_dr: Option<(usize, Object)>,
+    merged_acroform_da: Option<Object>,
     source_page_refs: Option<std::sync::Arc<[ObjectRef]>>,
     /// The first source the operation replaced; `None` until it replaces one.
     source: Option<PdfDocument>,
@@ -1320,32 +1338,32 @@ impl DocumentEditor {
         Ok(Self {
             source,
             source_path: path_str,
-            modified_objects: HashMap::new(),
+            modified_objects: JournalMap::new(),
             new_objects: Vec::new(),
             next_object_id: next_id,
             modified_info: None,
             page_order,
             original_page_count: page_count,
             is_modified: false,
-            modified_content: HashMap::new(),
-            overlay_additions: HashMap::new(),
+            modified_content: JournalMap::new(),
+            overlay_additions: JournalMap::new(),
             resource_manager: ResourceManager::new(),
             structure_modified: false,
-            modified_annotations: HashMap::new(),
-            modified_page_props: HashMap::new(),
-            erase_regions: HashMap::new(),
-            flatten_annotations_pages: std::collections::HashSet::new(),
-            apply_redactions_pages: std::collections::HashSet::new(),
-            redaction_regions: HashMap::new(),
+            modified_annotations: JournalMap::new(),
+            modified_page_props: JournalMap::new(),
+            erase_regions: JournalMap::new(),
+            flatten_annotations_pages: JournalSet::new(),
+            apply_redactions_pages: JournalSet::new(),
+            redaction_regions: JournalMap::new(),
             // ── pdf_manipulator patch: the redacted pages, recorded at apply ──
-            redacted_pages: HashMap::new(),
+            redacted_pages: JournalMap::new(),
             // ── end pdf_manipulator patch ──
-            redacted_orphan_ids: std::collections::HashSet::new(),
+            redacted_orphan_ids: JournalSet::new(),
             // ── pdf_manipulator patch: the sources redaction overwrote or dropped ──
-            redacted_image_originals: std::collections::HashSet::new(),
+            redacted_image_originals: JournalSet::new(),
             // ── end pdf_manipulator patch ──
-            image_modifications: HashMap::new(),
-            flatten_forms_pages: std::collections::HashSet::new(),
+            image_modifications: JournalMap::new(),
+            flatten_forms_pages: JournalSet::new(),
             remove_acroform: false,
             // ── pdf_manipulator patch: a save that keeps the source's bytes cannot carry the edits ──
             rewrite_required: None,
@@ -1353,12 +1371,12 @@ impl DocumentEditor {
             // ── end pdf_manipulator patch ──
             flatten_warnings: Vec::new(),
             embedded_files: Vec::new(),
-            modified_form_fields: HashMap::new(),
-            deleted_form_fields: HashSet::new(),
+            modified_form_fields: JournalMap::new(),
+            deleted_form_fields: JournalSet::new(),
             acroform_modified: false,
             // ── pdf_manipulator patch: a merge keeps its source open and records ids only ──
             merged_sources: Vec::new(),
-            merged_page_props: HashMap::new(),
+            merged_page_props: JournalMap::new(),
             // ── end pdf_manipulator patch ──
             // ── pdf_manipulator patch: a merge carries the source's AcroForm ──
             merged_form_fields: Vec::new(),
@@ -1381,32 +1399,32 @@ impl DocumentEditor {
         Ok(Self {
             source,
             source_path: String::new(),
-            modified_objects: HashMap::new(),
+            modified_objects: JournalMap::new(),
             new_objects: Vec::new(),
             next_object_id: next_id,
             modified_info: None,
             page_order,
             original_page_count: page_count,
             is_modified: false,
-            modified_content: HashMap::new(),
-            overlay_additions: HashMap::new(),
+            modified_content: JournalMap::new(),
+            overlay_additions: JournalMap::new(),
             resource_manager: ResourceManager::new(),
             structure_modified: false,
-            modified_annotations: HashMap::new(),
-            modified_page_props: HashMap::new(),
-            erase_regions: HashMap::new(),
-            flatten_annotations_pages: std::collections::HashSet::new(),
-            apply_redactions_pages: std::collections::HashSet::new(),
-            redaction_regions: HashMap::new(),
+            modified_annotations: JournalMap::new(),
+            modified_page_props: JournalMap::new(),
+            erase_regions: JournalMap::new(),
+            flatten_annotations_pages: JournalSet::new(),
+            apply_redactions_pages: JournalSet::new(),
+            redaction_regions: JournalMap::new(),
             // ── pdf_manipulator patch: the redacted pages, recorded at apply ──
-            redacted_pages: HashMap::new(),
+            redacted_pages: JournalMap::new(),
             // ── end pdf_manipulator patch ──
-            redacted_orphan_ids: std::collections::HashSet::new(),
+            redacted_orphan_ids: JournalSet::new(),
             // ── pdf_manipulator patch: the sources redaction overwrote or dropped ──
-            redacted_image_originals: std::collections::HashSet::new(),
+            redacted_image_originals: JournalSet::new(),
             // ── end pdf_manipulator patch ──
-            image_modifications: HashMap::new(),
-            flatten_forms_pages: std::collections::HashSet::new(),
+            image_modifications: JournalMap::new(),
+            flatten_forms_pages: JournalSet::new(),
             remove_acroform: false,
             // ── pdf_manipulator patch: a save that keeps the source's bytes cannot carry the edits ──
             rewrite_required: None,
@@ -1414,12 +1432,12 @@ impl DocumentEditor {
             // ── end pdf_manipulator patch ──
             flatten_warnings: Vec::new(),
             embedded_files: Vec::new(),
-            modified_form_fields: HashMap::new(),
-            deleted_form_fields: HashSet::new(),
+            modified_form_fields: JournalMap::new(),
+            deleted_form_fields: JournalSet::new(),
             acroform_modified: false,
             // ── pdf_manipulator patch: a merge keeps its source open and records ids only ──
             merged_sources: Vec::new(),
-            merged_page_props: HashMap::new(),
+            merged_page_props: JournalMap::new(),
             // ── end pdf_manipulator patch ──
             // ── pdf_manipulator patch: a merge carries the source's AcroForm ──
             merged_form_fields: Vec::new(),
@@ -1446,32 +1464,32 @@ impl DocumentEditor {
         Ok(Self {
             source,
             source_path: String::new(),
-            modified_objects: HashMap::new(),
+            modified_objects: JournalMap::new(),
             new_objects: Vec::new(),
             next_object_id: next_id,
             modified_info: None,
             page_order,
             original_page_count: page_count,
             is_modified: false,
-            modified_content: HashMap::new(),
-            overlay_additions: HashMap::new(),
+            modified_content: JournalMap::new(),
+            overlay_additions: JournalMap::new(),
             resource_manager: ResourceManager::new(),
             structure_modified: false,
-            modified_annotations: HashMap::new(),
-            modified_page_props: HashMap::new(),
-            erase_regions: HashMap::new(),
-            flatten_annotations_pages: std::collections::HashSet::new(),
-            apply_redactions_pages: std::collections::HashSet::new(),
-            redaction_regions: HashMap::new(),
+            modified_annotations: JournalMap::new(),
+            modified_page_props: JournalMap::new(),
+            erase_regions: JournalMap::new(),
+            flatten_annotations_pages: JournalSet::new(),
+            apply_redactions_pages: JournalSet::new(),
+            redaction_regions: JournalMap::new(),
             // ── pdf_manipulator patch: the redacted pages, recorded at apply ──
-            redacted_pages: HashMap::new(),
+            redacted_pages: JournalMap::new(),
             // ── end pdf_manipulator patch ──
-            redacted_orphan_ids: std::collections::HashSet::new(),
+            redacted_orphan_ids: JournalSet::new(),
             // ── pdf_manipulator patch: the sources redaction overwrote or dropped ──
-            redacted_image_originals: std::collections::HashSet::new(),
+            redacted_image_originals: JournalSet::new(),
             // ── end pdf_manipulator patch ──
-            image_modifications: HashMap::new(),
-            flatten_forms_pages: std::collections::HashSet::new(),
+            image_modifications: JournalMap::new(),
+            flatten_forms_pages: JournalSet::new(),
             remove_acroform: false,
             // ── pdf_manipulator patch: a save that keeps the source's bytes cannot carry the edits ──
             rewrite_required: None,
@@ -1479,12 +1497,12 @@ impl DocumentEditor {
             // ── end pdf_manipulator patch ──
             flatten_warnings: Vec::new(),
             embedded_files: Vec::new(),
-            modified_form_fields: HashMap::new(),
-            deleted_form_fields: HashSet::new(),
+            modified_form_fields: JournalMap::new(),
+            deleted_form_fields: JournalSet::new(),
             acroform_modified: false,
             // ── pdf_manipulator patch: a merge keeps its source open and records ids only ──
             merged_sources: Vec::new(),
-            merged_page_props: HashMap::new(),
+            merged_page_props: JournalMap::new(),
             // ── end pdf_manipulator patch ──
             // ── pdf_manipulator patch: a merge carries the source's AcroForm ──
             merged_form_fields: Vec::new(),
@@ -1606,36 +1624,145 @@ impl DocumentEditor {
 
     /// Runs `operation` on the editor all or nothing: when it returns an
     /// error, whatever it staged and any source it committed or replaced are
-    /// undone, so the editor is exactly as it was before the call. Operations
-    /// do not nest.
+    /// undone, so the editor is exactly as it was before the call. A call
+    /// inside a running operation is part of it: the outermost one undoes.
     pub(crate) fn undoable<T>(
         &mut self,
         operation: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
-        debug_assert!(self.checkpoint.is_none(), "undoable operations do not nest");
-        self.checkpoint = Some(Checkpoint {
-            modified_objects: self.modified_objects.clone(),
-            new_objects: self.new_objects.clone(),
-            next_object_id: self.next_object_id,
-            is_modified: self.is_modified,
-            source_page_refs: self.source_page_refs.clone(),
-            source: None,
-        });
+        if self.checkpoint.is_some() {
+            return operation(self);
+        }
+        self.checkpoint = self.checkpoint_step(Step::Begin);
         let outcome = operation(self);
         let checkpoint = self.checkpoint.take();
-        if outcome.is_err() {
-            if let Some(checkpoint) = checkpoint {
-                self.modified_objects = checkpoint.modified_objects;
-                self.new_objects = checkpoint.new_objects;
-                self.next_object_id = checkpoint.next_object_id;
-                self.is_modified = checkpoint.is_modified;
-                self.source_page_refs = checkpoint.source_page_refs;
-                if let Some(source) = checkpoint.source {
-                    self.source = source;
-                }
-            }
+        match checkpoint {
+            Some(checkpoint) if outcome.is_err() => self.restore(checkpoint),
+            _ => {
+                self.checkpoint_step(Step::Commit);
+            },
         }
         outcome
+    }
+
+    /// Takes one step of an undoable operation. The pattern names every field
+    /// and has no `..`, so a field added to the editor does not compile until
+    /// it is journaled here, copied here or listed as not part of an edit.
+    /// `Begin` opens the journals and returns the copy of the rest.
+    ///
+    /// A map or set of staged edits is journaled, so an edit costs what it
+    /// touches. What is copied is a value, a list bounded by the pages or a
+    /// map nothing grows, and what only grows at its end keeps its length.
+    fn checkpoint_step(&mut self, step: Step) -> Option<Checkpoint> {
+        let DocumentEditor {
+            // Not an edit: the opened document (kept by `replace_source`
+            // when an operation replaces it), where it came from, its page
+            // count at open and this mechanism itself.
+            source: _,
+            source_path: _,
+            original_page_count: _,
+            checkpoint: _,
+            modified_objects,
+            new_objects,
+            next_object_id,
+            modified_info,
+            page_order,
+            is_modified,
+            modified_content,
+            overlay_additions,
+            resource_manager,
+            structure_modified,
+            modified_annotations,
+            modified_page_props,
+            erase_regions,
+            flatten_annotations_pages,
+            apply_redactions_pages,
+            redaction_regions,
+            redacted_pages,
+            redacted_orphan_ids,
+            redacted_image_originals,
+            image_modifications,
+            flatten_forms_pages,
+            remove_acroform,
+            rewrite_required,
+            classic_layout,
+            flatten_warnings,
+            embedded_files,
+            modified_form_fields,
+            deleted_form_fields,
+            acroform_modified,
+            merged_sources,
+            merged_page_props,
+            merged_form_fields,
+            merged_acroform_dr,
+            merged_acroform_da,
+            source_page_refs,
+        } = self;
+        modified_objects.step(step);
+        modified_content.step(step);
+        overlay_additions.step(step);
+        modified_annotations.step(step);
+        modified_page_props.step(step);
+        erase_regions.step(step);
+        redaction_regions.step(step);
+        redacted_pages.step(step);
+        image_modifications.step(step);
+        modified_form_fields.step(step);
+        merged_page_props.step(step);
+        flatten_annotations_pages.step(step);
+        apply_redactions_pages.step(step);
+        redacted_orphan_ids.step(step);
+        redacted_image_originals.step(step);
+        flatten_forms_pages.step(step);
+        deleted_form_fields.step(step);
+        (step == Step::Begin).then(|| Checkpoint {
+            new_objects: new_objects.clone(),
+            next_object_id: *next_object_id,
+            modified_info: modified_info.clone(),
+            page_order: page_order.clone(),
+            is_modified: *is_modified,
+            resource_manager: resource_manager.clone(),
+            structure_modified: *structure_modified,
+            remove_acroform: *remove_acroform,
+            rewrite_required: *rewrite_required,
+            classic_layout: *classic_layout,
+            flatten_warnings: flatten_warnings.len(),
+            // An edit only appends to these, so their length undoes it
+            // without a copy of an attachment or of a merged document.
+            embedded_files: embedded_files.len(),
+            acroform_modified: *acroform_modified,
+            merged_sources: merged_sources.len(),
+            merged_form_fields: merged_form_fields.len(),
+            merged_acroform_dr: merged_acroform_dr.clone(),
+            merged_acroform_da: merged_acroform_da.clone(),
+            source_page_refs: source_page_refs.clone(),
+            source: None,
+        })
+    }
+
+    fn restore(&mut self, checkpoint: Checkpoint) {
+        self.checkpoint_step(Step::Rollback);
+        self.new_objects = checkpoint.new_objects;
+        self.next_object_id = checkpoint.next_object_id;
+        self.modified_info = checkpoint.modified_info;
+        self.page_order = checkpoint.page_order;
+        self.is_modified = checkpoint.is_modified;
+        self.resource_manager = checkpoint.resource_manager;
+        self.structure_modified = checkpoint.structure_modified;
+        self.remove_acroform = checkpoint.remove_acroform;
+        self.rewrite_required = checkpoint.rewrite_required;
+        self.classic_layout = checkpoint.classic_layout;
+        self.flatten_warnings.truncate(checkpoint.flatten_warnings);
+        self.embedded_files.truncate(checkpoint.embedded_files);
+        self.acroform_modified = checkpoint.acroform_modified;
+        self.merged_sources.truncate(checkpoint.merged_sources);
+        self.merged_form_fields.truncate(checkpoint.merged_form_fields);
+        self.merged_acroform_dr = checkpoint.merged_acroform_dr;
+        self.merged_acroform_da = checkpoint.merged_acroform_da;
+        self.source_page_refs = checkpoint.source_page_refs;
+        if let Some(source) = checkpoint.source {
+            self.source = source;
+        }
     }
     // ── end pdf_manipulator patch ──
 
@@ -1761,7 +1888,7 @@ impl DocumentEditor {
         self.is_modified = saved_is_modified;
         Ok(result)
     }
-    pub fn modified_objects_mut(&mut self) -> &mut HashMap<u32, Object> { &mut self.modified_objects }
+    pub(crate) fn modified_objects_mut(&mut self) -> &mut JournalMap<u32, Object> { &mut self.modified_objects }
 
     /// Makes the full rewrite skip source object `id`, as a destructive redaction does.
     #[cfg(test)]

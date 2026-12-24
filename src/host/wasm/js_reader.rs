@@ -95,6 +95,7 @@ impl Read for JsCallbackReader {
             if n == crate::host::constants::HOST_IO_CANCELLED {
                 // Deliberately NOT ErrorKind::Interrupted — std combinators
                 // retry that kind, which would spin forever on a cancel.
+                crate::host::bridge_api::note_cancelled_read();
                 return Err(io::Error::other("operation cancelled"));
             }
             if n < 0 {

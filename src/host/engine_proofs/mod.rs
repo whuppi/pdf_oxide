@@ -27,6 +27,10 @@ mod shared_state;
 mod machine_font_caches;
 #[cfg(feature = "native-bridge")]
 mod executor_boundary;
+#[cfg(feature = "native-bridge")]
+mod edit_cost;
+#[cfg(feature = "native-bridge")]
+mod failed_jobs;
 mod document_pages;
 mod editor_deflate;
 mod editor_encrypted_compress;

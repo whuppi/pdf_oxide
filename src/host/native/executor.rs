@@ -512,6 +512,30 @@ fn outcome(result: std::thread::Result<Vec<u8>>, cancelled: bool) -> (Vec<u8>, b
     }
 }
 
+/// A source reader that records when the engine drops it.
+struct WatchedReader {
+    reader: CallbackReader,
+    gone: Arc<AtomicBool>,
+}
+
+impl std::io::Read for WatchedReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        self.reader.read(out)
+    }
+}
+
+impl std::io::Seek for WatchedReader {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.reader.seek(pos)
+    }
+}
+
+impl Drop for WatchedReader {
+    fn drop(&mut self) {
+        self.gone.store(true, Ordering::SeqCst);
+    }
+}
+
 /// Execute one job against the executor's state and post the result. Returns
 /// false when the engine panicked and the executor must stop serving.
 fn run_job(state: &mut EngineState, controller: &ExecutorController, job: Job) -> bool {
@@ -539,6 +563,9 @@ fn run_job(state: &mut EngineState, controller: &ExecutorController, job: Job) -
 
     let token = CancelFlags::new(controller.cancel.clone(), job.cancel.clone());
 
+    // Set when the engine drops its reader of the source at that index.
+    let gone: Vec<Arc<AtomicBool>> = job.sources.iter().map(|_| Arc::default()).collect();
+
     // Engine ops return Result for every expected failure; a panic
     // here is a bug in the engine. Catching it keeps the executor (and
     // every other handle on it) alive, at the cost of this one job.
@@ -547,7 +574,7 @@ fn run_job(state: &mut EngineState, controller: &ExecutorController, job: Job) -
         // An empty source stays in the list: dropping it would shift every
         // later source's index, and the op must see the empty input to
         // refuse it as a corrupt file.
-        for s in &job.sources {
+        for (s, gone) in job.sources.iter().zip(&gone) {
             if s.buf != 0 && s.notify.is_some() {
                 let reader = unsafe {
                     CallbackReader::new(
@@ -557,7 +584,7 @@ fn run_job(state: &mut EngineState, controller: &ExecutorController, job: Job) -
                         token.clone(),
                     )
                 };
-                sources.push(BoxedReader(Box::new(reader)));
+                sources.push(BoxedReader(Box::new(WatchedReader { reader, gone: gone.clone() })));
             }
         }
 
@@ -586,6 +613,14 @@ fn run_job(state: &mut EngineState, controller: &ExecutorController, job: Job) -
         || job.cancel.load(Ordering::SeqCst);
 
     let (bytes, survives) = outcome(result, was_cancelled);
+
+    // Tells the host which kept channels nothing reads any more, so it can
+    // release them although the job failed. Written before the post.
+    for (s, gone) in job.sources.iter().zip(&gone) {
+        if s.keep && s.buf != 0 && survives && gone.load(Ordering::SeqCst) {
+            sb::mark_reader_gone(s.buf as *mut u8);
+        }
+    }
     if !survives {
         controller.dead.store(true, Ordering::SeqCst);
     }

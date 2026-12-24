@@ -1170,6 +1170,95 @@ impl PdfDocument {
         Ok(doc)
     }
 
+    // ── end pdf_manipulator patch ──
+
+    // ── pdf_manipulator patch: a job whose reads failed keeps nothing it read ──
+    /// Drops everything derived from the source's bytes. After a failed or a
+    /// cancelled read the engine may have cached a Null for an object it
+    /// could not read, or a font or a page built without it, which would
+    /// answer every later op.
+    pub(crate) fn forget_reads(&self) {
+        // No `..`: a field added to the document does not compile until it is
+        // either forgotten here or listed as holding nothing read by a job.
+        let PdfDocument {
+            // What the open read, which the job did not.
+            source: _,
+            load_lock: _,
+            version: _,
+            xref: _,
+            trailer: _,
+            options: _,
+            header_offset: _,
+            xref_repaired: _,
+            // Counters, the caller's own edits and the warnings to report.
+            page_walks: _,
+            objstm_inflations: _,
+            erase_regions: _,
+            accumulated_warnings: _,
+            warning_sink: _,
+            // A scan that could not read stores no offsets, and a rebuilt
+            // file's pinned objects depend on the ones it stored.
+            scanned_object_offsets: _,
+            objstm_recovery_done: _,
+            // Cleared by `clear_object_cache` below.
+            object_cache: _,
+            objstm_memo: _,
+            font_cache,
+            font_set_cache,
+            font_fingerprint_cache,
+            font_name_set_cache,
+            font_identity_cache,
+            font_id_hash_cache,
+            structure_tree_cache,
+            structure_page_cache,
+            actualtext_index_cache,
+            mc_actualtext_mcids,
+            page_cache,
+            page_tree_index,
+            page_cache_populated,
+            image_xobject_cache,
+            xobject_text_free_cache,
+            content_cache,
+            xobject_spans_cache,
+            form_xobject_images_cache,
+            page_content_cache,
+            page_spans_cache,
+            search_index,
+            page_chars_cache,
+            running_artifact_signatures,
+            article_threads_cache,
+            output_intent_cmyk_profile_cache,
+        } = self;
+        self.clear_object_cache();
+        font_cache.lock_or_recover().clear();
+        font_set_cache.lock_or_recover().clear();
+        font_fingerprint_cache.lock_or_recover().clear();
+        font_name_set_cache.lock_or_recover().clear();
+        font_identity_cache.lock_or_recover().clear();
+        font_id_hash_cache.lock_or_recover().clear();
+        *structure_tree_cache.lock_or_recover() = None;
+        *structure_page_cache.lock_or_recover() = None;
+        *actualtext_index_cache.lock_or_recover() = None;
+        mc_actualtext_mcids.lock_or_recover().clear();
+        page_cache.lock_or_recover().clear();
+        *page_tree_index.lock_or_recover() = None;
+        page_cache_populated.store(false, Ordering::SeqCst);
+        image_xobject_cache.lock_or_recover().clear();
+        xobject_text_free_cache.lock_or_recover().clear();
+        *content_cache.lock_or_recover() = Default::default();
+        xobject_spans_cache.lock_or_recover().clear();
+        form_xobject_images_cache.lock_or_recover().clear();
+        page_content_cache.lock_or_recover().clear();
+        page_spans_cache.lock_or_recover().clear();
+        search_index.lock_or_recover().clear();
+        page_chars_cache.lock_or_recover().clear();
+        *running_artifact_signatures.lock_or_recover() = None;
+        *article_threads_cache.lock_or_recover() = None;
+        *output_intent_cmyk_profile_cache.lock_or_recover() = None;
+    }
+    // ── end pdf_manipulator patch ──
+
+    // ── pdf_manipulator patch: the object cache of a document read once per object is emptied between pieces ──
     /// Drops every cached object and the decoded object stream memo and
     /// frees the cache's memory, keeping its budget. A document read once per object calls this between
     /// pieces of work so a full cache does not sit beside the work.
@@ -5616,22 +5705,8 @@ impl PdfDocument {
             return Ok(cached);
         }
 
-        // Defer bulk page tree walk until enough pages are accessed.
-        const LAZY_THRESHOLD: usize = 64;
-
         // ── pdf_manipulator patch: pages come back from the index, not a full-document cache ──
-        if !self.page_cache_populated.load(Ordering::Acquire)
-            && self.page_walks.load(Ordering::Acquire) >= LAZY_THRESHOLD
-        {
-            self.page_cache_populated.store(true, Ordering::Release);
-            if let Err(e) = self.populate_page_cache() {
-                log::warn!(
-                    "Bulk page tree walk failed ({}), falling back to per-page traversal",
-                    e
-                );
-            }
-        }
-        let index = self.page_tree_index.lock_or_recover().clone();
+        let index = self.index_of_pages();
         if let Some(index) = index {
             if let Some(page) = self.page_from_index(&index, page_index) {
                 self.page_cache
@@ -5696,6 +5771,25 @@ impl PdfDocument {
     }
 
     // ── pdf_manipulator patch: pages come back from the index, not a full-document cache ──
+    /// The page tree index, built by one walk of the whole tree once enough
+    /// pages were found by walking to each. It is of the source's own tree,
+    /// which no edit changes: an editor keeps its page order beside it and
+    /// opens a new document when it replaces the source.
+    fn index_of_pages(&self) -> Option<Arc<PageTreeIndex>> {
+        // Defer the bulk walk until enough pages are accessed.
+        const LAZY_THRESHOLD: usize = 64;
+
+        if !self.page_cache_populated.load(Ordering::Acquire)
+            && self.page_walks.load(Ordering::Acquire) >= LAZY_THRESHOLD
+        {
+            self.page_cache_populated.store(true, Ordering::Release);
+            if let Err(e) = self.populate_page_cache() {
+                log::warn!("Bulk page tree walk failed ({}), falling back to per-page traversal", e);
+            }
+        }
+        self.page_tree_index.lock_or_recover().clone()
+    }
+
     /// Rebuild page `page_index` from the index: the leaf dictionary with each
     /// inheritable attribute it lacks taken from its nearest ancestor that has
     /// one. `None` when the index has no such page or a node fails to load, so
@@ -6215,6 +6309,14 @@ impl PdfDocument {
     ///
     /// This is used by outline and annotations to find page references.
     pub(crate) fn get_page_ref(&self, page_index: usize) -> Result<ObjectRef> {
+        // ── pdf_manipulator patch: a ref comes from the index, not a walk per call ──
+        // Walking to each page reads every page before it, so finding each
+        // page of a long document in turn was quadratic.
+        if let Some(&(page_ref, _)) = self.index_of_pages().as_ref().and_then(|index| index.pages.get(page_index)) {
+            return Ok(page_ref);
+        }
+        self.page_walks.fetch_add(1, Ordering::AcqRel);
+        // ── end pdf_manipulator patch ──
         let catalog = self.catalog()?;
         let catalog_dict = catalog.as_dict().ok_or_else(|| Error::InvalidObjectType {
             expected: "Dictionary".to_string(),

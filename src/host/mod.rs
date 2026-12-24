@@ -17,6 +17,7 @@ pub(crate) mod deflate;
 pub mod dispatch;
 pub(crate) mod duplicates;
 pub(crate) mod form_choice;
+pub(crate) mod journal;
 #[cfg(test)]
 mod engine_proofs;
 #[cfg(test)]

@@ -200,6 +200,34 @@ fn handle_editor_merge_from(
     let Some(editor) = state.editors.get_mut(&req_handle(req)) else {
         return ResponseWriter::error("editor not found");
     };
+    commit_or_undo(editor, |editor| merge_into(editor, req, merge_reader, pages, cancel))
+}
+
+/// Runs an edit of a live editor all or nothing. It commits only when the edit
+/// answers ok and every read of the job can be trusted: after a failed or a
+/// cancelled read the engine may have skipped what it could not read, and the
+/// request door turns that answer into an error.
+fn commit_or_undo(editor: &mut DocumentEditor, edit: impl FnOnce(&mut DocumentEditor) -> Vec<u8>) -> Vec<u8> {
+    let mut answer = Vec::new();
+    // The error only undoes: the edit's own answer is the op's answer.
+    let _ = editor.undoable(|editor| {
+        answer = edit(editor);
+        if ResponseWriter::is_ok(&answer) && !crate::host::bridge_api::interrupted() {
+            Ok(())
+        } else {
+            Err(crate::error::Error::InvalidOperation("undone".into()))
+        }
+    });
+    answer
+}
+
+fn merge_into(
+    editor: &mut DocumentEditor,
+    req: &Request<'_>,
+    merge_reader: Option<BoxedReader>,
+    pages: Option<Vec<usize>>,
+    cancel: &crate::cancel::CancelCheck,
+) -> Vec<u8> {
     let result = if let Some(reader) = merge_reader {
         let source = match DocumentEditor::open_merge_source(reader.0) {
             Ok(doc) => doc,
@@ -237,10 +265,10 @@ fn handle_editor_mutate(
         None => return ResponseWriter::error("editor not found"),
     };
 
-    match do_editor_mutate(editor, edit_op, req, data_reader, cancel) {
+    commit_or_undo(editor, |editor| match do_editor_mutate(editor, edit_op, req, data_reader, cancel) {
         Ok(bytes) => bytes,
         Err(e) => ResponseWriter::error_of(&e),
-    }
+    })
 }
 
 /// The rotation the request's `rotation` field names, in degrees.

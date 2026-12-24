@@ -65,6 +65,24 @@ fn take_source_failure() -> Option<String> {
     SOURCE_FAILURE.with(|failure| failure.borrow_mut().take())
 }
 
+thread_local! {
+    /// Whether a source reader of the running op answered that the op was
+    /// cancelled. A cancel the engine swallowed there leaves a result with
+    /// parts missing, so it counts like a failed read.
+    static CANCELLED_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Records that a source reader answered a read with the cancelled error.
+pub(crate) fn note_cancelled_read() {
+    CANCELLED_READ.with(|seen| seen.set(true));
+}
+
+/// Whether a read of the running op failed or was cancelled. From then on the
+/// engine works from incomplete data: an edit does not commit.
+pub(crate) fn interrupted() -> bool {
+    SOURCE_FAILURE.with(|failure| failure.borrow().is_some()) || CANCELLED_READ.with(std::cell::Cell::get)
+}
+
 /// A sink writer that buffers: it holds bytes back until `flush`, and
 /// `discard` drops what it holds. Neither writes on drop.
 pub(crate) trait BufferedSink: std::io::Write + Send {
@@ -190,6 +208,7 @@ pub(crate) fn handle_request(
     );
     let _job = crate::cancel::enter(cancel);
     take_source_failure();
+    CANCELLED_READ.with(|seen| seen.set(false));
     let req = match Request::parse(bytes) {
         Ok(r) => r,
         Err(e) => return ResponseWriter::error(&format!("parse error: {e}")),
@@ -217,15 +236,35 @@ pub(crate) fn handle_request(
     };
     // A source that failed a read ends the op, whatever the engine made of
     // the error on its way up: a parser that took it for damage, a loop that
-    // skipped the object it was reading, a rebuild that read on. A cancel
-    // stays a cancel, and a handle the op made is dropped with the op.
-    if let Some(message) = take_source_failure() {
-        if response != ResponseWriter::cancelled() {
+    // skipped the object it was reading, a rebuild that read on. So does a
+    // read that answered cancelled. A cancel stays a cancel, and a handle the
+    // op made is dropped with the op.
+    let cancelled_read = CANCELLED_READ.with(|seen| seen.replace(false));
+    let failure = take_source_failure();
+    if cancelled_read || failure.is_some() {
+        if cancelled_read {
+            response = ResponseWriter::cancelled();
+        } else if response != ResponseWriter::cancelled() {
+            let message = failure.unwrap_or_default();
             response = ResponseWriter::error_of(&crate::Error::Io(std::io::Error::other(message)));
-            ctx.state.documents.retain(|id, _| Some(*id) <= documents_before);
-            ctx.state.editors.retain(|id, _| Some(*id) <= editors_before);
-            ctx.state.builders.retain(|id, _| Some(*id) <= builders_before);
         }
+        ctx.state.documents.retain(|id, _| Some(*id) <= documents_before);
+        ctx.state.editors.retain(|id, _| Some(*id) <= editors_before);
+        ctx.state.builders.retain(|id, _| Some(*id) <= builders_before);
+        // The handle the job ran on forgets what it read, and so do the
+        // executor's parsed fonts and CMaps: later ops read them again. Other
+        // handles read their own sources, which this job did not touch.
+        if let Some(handle) = req.get_i32("handleId") {
+            let handle = handle as u32;
+            if let Some(document) = ctx.state.documents.get(&handle) {
+                document.forget_reads();
+            }
+            if let Some(editor) = ctx.state.editors.get_mut(&handle) {
+                editor.source_mut().forget_reads();
+            }
+        }
+        ctx.state.caches().clear_fonts();
+        ctx.state.caches().clear_cmaps();
     }
     // The op's last bytes are written here, by an explicit flush, never by a
     // writer's drop: a drop cannot report that the write failed. An op that

@@ -69,7 +69,9 @@ pub const REQUEST_SEQ_MASK: u32 = u32::MAX >> RESPONSE_SEQ_SHIFT;
 // 28      cancel             4      Rust-written word: FLAG_CANCELLED
 // 32      sync_ptr           8      *mut SyncPair (Rust-side only, Dart never reads)
 // 40      request            4      Rust-written word: request number
-// 44      (reserved)         116
+// 44      reader_gone        4      Rust-written word: the engine dropped the
+//                                   reader of a channel the job was to keep
+// 48      (reserved)         112
 // 160     data               64KB   response byte payload
 
 /// Byte layout constants for the read (source) channel.
@@ -91,6 +93,8 @@ pub mod read_channel {
     pub const OFFSET_SYNC_PTR: usize = 32;
     /// Offset of the request-number word (u32), written only by Rust.
     pub const OFFSET_REQUEST_SEQ: usize = 40;
+    /// Offset of the reader-gone word (u32), written only by Rust.
+    pub const OFFSET_READER_GONE: usize = 44;
     /// Offset where the payload data begins.
     pub const OFFSET_DATA: usize = 160;
 
@@ -179,6 +183,14 @@ pub fn load_cancel(base: *const u8, cancel_offset: usize) -> u32 {
 /// Check whether the channel's cancel word holds FLAG_CANCELLED.
 pub fn is_cancelled(base: *const u8, cancel_offset: usize) -> bool {
     load_cancel(base, cancel_offset) & FLAG_CANCELLED != 0
+}
+
+#[inline]
+/// Records that the engine dropped its reader of the read channel, so the
+/// host may release it although the job failed. The host reads it after the
+/// job's post.
+pub fn mark_reader_gone(base: *mut u8) {
+    unsafe { flags_ref(base, read_channel::OFFSET_READER_GONE).store(1, Ordering::Release) };
 }
 
 #[inline]

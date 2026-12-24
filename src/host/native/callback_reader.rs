@@ -80,7 +80,7 @@ impl Read for CallbackReader {
             return Ok(0);
         }
         if self.is_cancelled() {
-            return Err(crate::host::native::cancel::cancelled());
+            return Err(cancelled_read());
         }
 
         // A read the host failed ends the op: the engine reads on only to be
@@ -129,7 +129,7 @@ impl Read for CallbackReader {
         // sticky, so both an executor terminate and a buffer-flag cancel are
         // caught here — before notify_fn could ring a dead callback.
         if self.is_cancelled() {
-            return Err(crate::host::native::cancel::cancelled());
+            return Err(cancelled_read());
         }
 
         unsafe { (self.notify_fn)(); }
@@ -142,7 +142,8 @@ impl Read for CallbackReader {
             rc::OFFSET_CANCEL,
             request,
             &self.token,
-        )?;
+        )
+        .inspect_err(|_| crate::host::bridge_api::note_cancelled_read())?;
 
         if flags & sb::FLAG_READY != 0 {
             let got = unsafe { sb::read_i64(self.buf, rc::OFFSET_RESPONSE_LENGTH) as usize };
@@ -161,8 +162,15 @@ impl Read for CallbackReader {
             return Err(crate::host::bridge_api::fail_source("host read failed"));
         }
 
-        Err(crate::host::native::cancel::cancelled())
+        Err(cancelled_read())
     }
+}
+
+/// The error of a read that the op's cancel ends, noted so that the op cannot
+/// answer success if the engine swallows it.
+fn cancelled_read() -> io::Error {
+    crate::host::bridge_api::note_cancelled_read();
+    crate::host::native::cancel::cancelled()
 }
 
 impl Seek for CallbackReader {

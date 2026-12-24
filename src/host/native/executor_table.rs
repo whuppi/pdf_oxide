@@ -723,6 +723,35 @@ mod tests {
         }
     }
 
+    static REFUSING: std::sync::atomic::AtomicPtr<u8> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+    /// A host whose source fails every read.
+    unsafe extern "C" fn refuse_the_read() {
+        sb::host_respond(
+            REFUSING.load(Ordering::SeqCst),
+            sb::read_channel::OFFSET_REQUEST_SEQ,
+            sb::read_channel::OFFSET_RESPONSE,
+            sb::FLAG_ERROR,
+        );
+    }
+
+    #[test]
+    fn a_failed_job_says_which_kept_reader_the_engine_dropped() {
+        let (key, lease) = spawn_leased();
+        let controller = controller_for(key).unwrap();
+        let mut source = ParkedSource::new();
+        REFUSING.store(source.buf.as_mut_ptr(), Ordering::SeqCst);
+        let mut job = kept_job(1, &mut source);
+        job.sources[0].notify = Some(refuse_the_read);
+
+        submit(key, lease, job);
+        assert!(wait_until(Duration::from_secs(5), || tickets_empty(&controller)));
+
+        let gone = sb::load_request(source.buf.as_ptr(), sb::read_channel::OFFSET_READER_GONE);
+        assert_eq!(gone, 1, "the failed open kept no reader of its source");
+        terminate(key);
+    }
+
     #[test]
     fn a_stale_submit_and_a_stale_cancel_never_reach_the_current_lease() {
         let (key, stale) = spawn_leased();

@@ -15,6 +15,7 @@ use std::sync::Arc;
 /// the redactor's geometry cannot diverge from extraction (DRY; feature
 /// plan §9 risk 1). An unknown font, or any composite/Type0 font, is
 /// reported non-simple so the engine refuses rather than under-redacts.
+#[derive(Clone)]
 pub struct FontInfoMetrics {
     fonts: HashMap<String, Arc<FontInfo>>,
 }

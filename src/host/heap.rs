@@ -63,7 +63,22 @@ std::thread_local! {
 pub(crate) static PROCESS_LIVE: AtomicUsize = AtomicUsize::new(0);
 pub(crate) static PROCESS_PEAK: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(test)]
+std::thread_local! {
+    /// The allocations the current thread has made, for the proofs that bound
+    /// what an op does in counts.
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The allocations the current thread has made since it began.
+#[cfg(test)]
+pub fn allocations() -> usize {
+    ALLOCATIONS.with(Cell::get)
+}
+
 fn grow(bytes: usize) {
+    #[cfg(test)]
+    ALLOCATIONS.with(|n| n.set(n.get() + 1));
     let now = PROCESS_LIVE.fetch_add(bytes, Ordering::Relaxed) + bytes;
     PROCESS_PEAK.fetch_max(now, Ordering::Relaxed);
     move_mine(bytes as isize);
