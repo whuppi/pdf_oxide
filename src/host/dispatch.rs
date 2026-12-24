@@ -796,7 +796,7 @@ pub fn edit_page_info(
     cancel: &crate::cancel::CancelCheck,
 ) -> Result<Vec<PageInfo>> {
     use crate::extractors::page_labels::PageLabelExtractor;
-    let ranges = PageLabelExtractor::extract(editor.source_mut()).unwrap_or_default();
+    let ranges = PageLabelExtractor::extract(editor.source()).unwrap_or_default();
     let mut out = Vec::with_capacity(pages.len());
     for &i in pages {
         cancel.check()?;
@@ -891,8 +891,7 @@ pub fn edit_page_images(
 ) -> Result<Vec<crate::editor::ImageInfo>> {
     // Upstream records every `Do` (forms included); the contract is images.
     let placed = editor.get_page_images(page)?;
-    let source_page = editor.source_page_index(page)?;
-    let page_ref = editor.source().get_page_ref(source_page)?;
+    let (_, page_ref) = editor.source_page(page, "reading images")?;
     let image_names =
         crate::host::images::inventory::page_image_xobject_names(editor.source(), page_ref)?;
     Ok(placed
@@ -2140,7 +2139,7 @@ fn plan_page_font(
 ) -> Result<PageFontPlan> {
     use crate::object::Object;
 
-    let page_ref = editor.source_mut().get_page_ref(page)?;
+    let (_, page_ref) = editor.source_page(page, "drawing under its content")?;
     // Staged-preferred: an earlier edit on this editor may already have
     // replaced the page dict; loading from source would drop that work.
     let page_obj = if let Some(staged) =
@@ -2148,7 +2147,7 @@ fn plan_page_font(
     {
         staged.clone()
     } else {
-        editor.source_mut().load_object(page_ref)?
+        editor.source().load_object(page_ref)?
     };
     let page_dict = match page_obj.as_dict() {
         Some(d) => d.clone(),
@@ -2170,7 +2169,7 @@ fn plan_page_font(
                 {
                     staged.clone()
                 } else {
-                    editor.source_mut().load_object(r)?
+                    editor.source().load_object(r)?
                 };
                 Ok(match obj {
                     Object::Dictionary(d) => d,
@@ -2194,7 +2193,7 @@ fn plan_page_font(
                 {
                     staged.clone()
                 } else {
-                    match editor.source_mut().load_object(r) {
+                    match editor.source().load_object(r) {
                         Ok(o) => o,
                         Err(_) => continue, // unreadable entry: skip, register fresh
                     }
@@ -2278,7 +2277,7 @@ fn prepend_to_page_content(
 ) -> Result<()> {
     use crate::object::{Object, ObjectRef};
 
-    let page_ref = editor.source_mut().get_page_ref(page)?;
+    let (_, page_ref) = editor.source_page(page, "drawing under its content")?;
     // Staged-preferred: ensure_page_font (and any earlier prepend) stages
     // an updated page dict; loading from source would drop that work and
     // re-resolve a stale Contents value.
@@ -2287,7 +2286,7 @@ fn prepend_to_page_content(
     {
         staged.clone()
     } else {
-        editor.source_mut().load_object(page_ref)?
+        editor.source().load_object(page_ref)?
     };
     let page_dict = page_obj.as_dict()
         .ok_or_else(|| Error::InvalidPdf("page not a dict".into()))?;
@@ -2481,11 +2480,10 @@ fn stage_image_stamps(
         // Add annotation ref to the page's /Annots array. The page is the
         // source page the output index names, and its dictionary is the one
         // an earlier edit staged, if any.
-        let source_page = editor.source_page_index(page)?;
-        let page_ref = editor.source_mut().get_page_ref(source_page)?;
+        let (_, page_ref) = editor.source_page(page, "stamping")?;
         let page_obj = match editor.modified_objects_mut().get(&page_ref.id) {
             Some(staged) => staged.clone(),
-            None => editor.source_mut().load_object(page_ref)?,
+            None => editor.source().load_object(page_ref)?,
         };
         let mut page_dict = page_obj.as_dict()
             .ok_or_else(|| Error::InvalidPdf("page not a dict".into()))?
@@ -2500,7 +2498,7 @@ fn stage_image_stamps(
         let mut annots = match annots_obj {
             Some(Object::Array(items)) => items,
             Some(Object::Reference(reference)) => editor
-                .source_mut()
+                .source()
                 .load_object(reference)
                 .ok()
                 .and_then(|o| o.as_array().cloned())

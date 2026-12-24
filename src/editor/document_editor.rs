@@ -2064,6 +2064,16 @@ impl DocumentEditor {
         }
     }
 
+    /// The source page that the page at `output` shows: its index in the
+    /// source and its reference there. A lookup of the source for a page the
+    /// caller names goes through here, since a page's place in the output is
+    /// not its place in the source once pages were deleted, moved or merged.
+    /// A merged page has no source page and `op` is refused.
+    pub(crate) fn source_page(&self, output: usize, op: &str) -> Result<(usize, ObjectRef)> {
+        let index = self.source_page_for(output, op)?;
+        Ok((index, self.source.get_page_ref(index)?))
+    }
+
     /// The merged page at merged index `index` and the document it came from.
     fn merged_page(&self, index: usize) -> Option<(&MergedSource, &MergedPageImport)> {
         let mut rest = index;
@@ -8685,7 +8695,10 @@ impl DocumentEditor {
     /// `Ok(None)` if no structure is available,
     /// `Err` if an error occurs during extraction
     pub fn get_page_content(&mut self, page_index: usize) -> Result<Option<StructureElement>> {
-        HierarchicalExtractor::extract_page(&self.source, page_index)
+        // ── pdf_manipulator patch: a page is named by its place in the output ──
+        let source_page = self.source_page_for(page_index, "reading page content")?;
+        HierarchicalExtractor::extract_page(&self.source, source_page)
+        // ── end pdf_manipulator patch ──
     }
 
     /// Replace the content of a page with a new structure.
@@ -8766,7 +8779,7 @@ impl DocumentEditor {
     /// of page content with a DOM-like API.
     pub fn get_page(&mut self, page_index: usize) -> Result<crate::editor::dom::PdfPage> {
         // ── pdf_manipulator patch: a merged page is refused before anything reads it as a source page ──
-        self.source_page_for(page_index, "editing page content")?;
+        let source_page = self.source_page_for(page_index, "editing page content")?;
         // ── end pdf_manipulator patch ──
         // Get the page info first
         let page_info = self.get_page_info(page_index)?;
@@ -8776,7 +8789,9 @@ impl DocumentEditor {
             structure
         } else {
             // If no modified content, try to extract from original
-            match HierarchicalExtractor::extract_page(&self.source, page_index)? {
+            // ── pdf_manipulator patch: the source page the output page shows ──
+            match HierarchicalExtractor::extract_page(&self.source, source_page)? {
+            // ── end pdf_manipulator patch ──
                 Some(structure) => structure,
                 None => {
                     // Create empty structure if extraction fails
@@ -8805,13 +8820,12 @@ impl DocumentEditor {
         // a stale set, and the eventual save_page would REPLACE the
         // pending entry with it, silently erasing earlier edits
         // (e.g. a stamp wiping out a watermark added before it).
-        let source_page = self.source_page_for(page_index, "editing page content")?;
         let annotations: Vec<crate::editor::dom::AnnotationWrapper> =
             if let Some(pending) = self.modified_annotations.get(&source_page) {
                 pending.clone()
             } else {
                 self.source
-                    .get_annotations(page_index)
+                    .get_annotations(source_page)
                     .unwrap_or_default()
                     .into_iter()
                     .map(crate::editor::dom::AnnotationWrapper::from_read)
@@ -12962,9 +12976,12 @@ impl EditableDocument for DocumentEditor {
             });
         }
         // ── end pdf_manipulator patch ──
+        // ── pdf_manipulator patch: a page is named by its place in the output ──
+        let source_page = self.source_page_for(index, "reading page information")?;
+        // ── end pdf_manipulator patch ──
         let page_refs = self.get_page_refs()?;
 
-        if index >= page_refs.len() {
+        if source_page >= page_refs.len() {
             return Err(Error::InvalidPdf(format!(
                 "Page index {} out of range (document has {} pages)",
                 index,
@@ -12972,7 +12989,7 @@ impl EditableDocument for DocumentEditor {
             )));
         }
 
-        let page_ref = page_refs[index];
+        let page_ref = page_refs[source_page];
         let page_obj = self.source.load_object(page_ref)?;
         let page_dict = page_obj
             .as_dict()

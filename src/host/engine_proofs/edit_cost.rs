@@ -152,6 +152,11 @@ fn an_edit_costs_what_it_touches_not_what_is_staged() {
             println!("COST {kind:36} after {count:5} edits: {calls:7} allocations, {bytes:9} bytes");
         }
         let (first, last) = (measured[0], measured[measured.len() - 1]);
+        // Drawing under a page's content reads that page. Reading the whole
+        // page tree for it, on each call, is many times this bound.
+        if kind.starts_with("background watermark") && last.1 > 5_000 {
+            wrong.push(format!("{kind}: {} allocations for one page of {PAGES}", last.1));
+        }
         // The margin covers a staged map doubling on the measured edit and the
         // page-bounded copies, not a copy of what is staged.
         if last.1 > first.1 + 200 {
