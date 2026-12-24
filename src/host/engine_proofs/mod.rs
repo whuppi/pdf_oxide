@@ -197,4 +197,6 @@ mod form_audit_findings;
 #[cfg(feature = "rendering")]
 mod widget_text;
 #[cfg(feature = "rendering")]
+mod zapf_dingbats;
+#[cfg(feature = "rendering")]
 mod editor_redact_overlay;

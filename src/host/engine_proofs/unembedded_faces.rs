@@ -1,5 +1,5 @@
 //! Which face draws a font the PDF does not embed when the env holds no font
-//! of the caller's: the bundled Liberation face of the name's class and style,
+//! of the caller's: the bundled face of the name (Liberation by class and style, or Dingbats),
 //! decoded once and held once. Pixels cannot settle this, since a text set in
 //! any face ends where the PDF's widths put it, so the proof names the face by
 //! its bytes.
@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use super::own_process::alone;
 use crate::content::GraphicsState;
-use crate::host::font_embed::{decodes_by_this_thread, shared, TWELVE};
+use crate::host::font_embed::{decodes_by_this_thread, shared, BUNDLED};
 use crate::rendering::TextRasterizer;
 
 /// The standard font whose face `rasterizer` draws `name` with.
@@ -22,11 +22,11 @@ fn face_of(rasterizer: &TextRasterizer, name: &str) -> &'static str {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    TWELVE
+    BUNDLED
         .iter()
         .find(|(_, sha256)| *sha256 == digest)
         .map(|(standard, _)| *standard)
-        .unwrap_or_else(|| panic!("{name}: the face is none of the twelve"))
+        .unwrap_or_else(|| panic!("{name}: the face is none of the bundled ones"))
 }
 
 /// No Dart battery can observe which face drew a line: a text set in any face
@@ -34,7 +34,7 @@ fn face_of(rasterizer: &TextRasterizer, name: &str) -> &'static str {
 #[test]
 fn each_standard_name_draws_with_its_own_face() {
     let rasterizer = TextRasterizer::new();
-    for (name, _) in TWELVE {
+    for (name, _) in BUNDLED {
         assert_eq!(face_of(&rasterizer, name), name);
     }
 }

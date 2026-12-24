@@ -24,7 +24,7 @@ mod usage;
 pub(crate) use faces::standard_text_face;
 pub(crate) use faces::{class_of, index_of, shared, style_of, FaceClass, CATALOGUE};
 #[cfg(test)]
-pub(crate) use faces::{decodes_by_this_thread, TWELVE};
+pub(crate) use faces::{decodes_by_this_thread, BUNDLED};
 #[cfg(feature = "pdfa")]
 pub(crate) use retrofit::{codes_from, retrofit, Codes, Retrofit};
 #[cfg(feature = "pdfa")]

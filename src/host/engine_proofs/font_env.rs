@@ -60,16 +60,16 @@ fn an_unembedded_font_is_drawn_from_the_env_alone() {
     assert_ne!(custom, bundled, "the custom face drew the same page as the bundled one");
 }
 
-/// The bundled database holds the twelve Liberation faces and nothing the
-/// machine has; names resolve by family and style.
+/// The bundled database holds the twelve Liberation faces, the Dingbats face
+/// and nothing the machine has; names resolve by family and style.
 #[test]
-fn the_bundled_database_holds_the_twelve_liberation_faces_and_resolves_names_by_class() {
+fn the_bundled_database_holds_the_bundled_faces_and_resolves_names_by_class() {
     let _lane = EngineState::new();
     let env = font_env::current();
     let db = env.db();
-    assert_eq!(db.faces().count(), 12, "the database holds more than the bundled faces");
+    assert_eq!(db.faces().count(), 13, "the database holds more than the bundled faces");
     assert!(
-        db.faces().all(|f| f.families.iter().any(|(name, _)| name.starts_with("Liberation"))),
+        db.faces().all(|f| f.families.iter().any(|(name, _)| name.starts_with("Liberation") || name == "PdfManipulator Dingbats")),
         "a face of the database is not a bundled one"
     );
     let family = |name: &str| {
@@ -81,6 +81,10 @@ fn the_bundled_database_holds_the_twelve_liberation_faces_and_resolves_names_by_
     assert_eq!(family("TimesNewRomanPSMT"), "Liberation Serif");
     assert_eq!(family("Courier-Oblique"), "Liberation Mono");
     assert_eq!(family("Consolas"), "Liberation Mono");
+    assert_eq!(family("ZapfDingbats"), "PdfManipulator Dingbats");
+    assert_eq!(family("ABCDEF+ZapfDingbats"), "PdfManipulator Dingbats");
+    // Only the standard font's own name: another symbol font keeps the face of its class.
+    assert_eq!(family("MonotypeSorts"), "Liberation Sans");
     let bold = db.resolve("Helvetica-Bold").unwrap();
     assert!(db.face(bold).unwrap().weight.0 >= 600);
 }
@@ -200,7 +204,7 @@ fn a_face_names_its_family() {
 
 /// The bundled database is built from the catalogue and reads no face: a
 /// face is decoded when something first draws with it. An eager database
-/// would decode all twelve, and on the web fetch all twelve files, for one
+/// would decode all of them, and on the web fetch every file, for one
 /// line of Helvetica.
 #[test]
 fn the_bundled_database_reads_a_face_only_when_something_draws_with_it() {
@@ -208,7 +212,7 @@ fn the_bundled_database_reads_a_face_only_when_something_draws_with_it() {
     let _lane = EngineState::new();
     let before = decodes_by_this_thread();
     let db = font_env::current().db();
-    assert_eq!(db.faces().count(), 12);
+    assert_eq!(db.faces().count(), 13);
     assert_eq!(decodes_by_this_thread(), before, "building the database decoded a face");
     let drawn = ink();
     assert!(drawn > 500, "the bundled sans drew {drawn} pixels");

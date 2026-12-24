@@ -3065,6 +3065,10 @@ impl FontInfo {
                 }
             }
         }
+        if is_zapf_dingbats(&self.base_font) {
+            let at = usize::from(char_code).checked_sub(0x20)?;
+            return ZAPF_DINGBATS_WIDTHS.get(at).filter(|&&w| w != 0).map(|&w| f32::from(w));
+        }
         // The name classification below is a pure function of `base_font`, but
         // this runs once per glyph — so it is resolved once and memoized.
         let std14 = (*self.std14_memo.get_or_init(|| self.classify_std14()))?;
@@ -5802,145 +5806,80 @@ fn symbol_encoding_lookup(code: u8) -> Option<char> {
     }
 }
 
-/// Look up a character in the Adobe ZapfDingbats font encoding.
-///
-/// This function implements a subset of the ZapfDingbats font encoding table
-/// as defined in PDF Specification Appendix D.5 (ISO 32000-1:2008, page 998).
-///
-/// ZapfDingbats font is used for ornamental symbols, arrows, and decorative characters.
-///
-/// # Arguments
-///
-/// * `code` - The character code (0-255)
-///
-/// # Returns
-///
-/// The corresponding Unicode character, or None if not in the encoding.
-///
-/// # References
-///
-/// - PDF 32000-1:2008, Appendix D.5 - ZapfDingbats Encoding
-fn zapf_dingbats_encoding_lookup(code: u8) -> Option<char> {
-    match code {
-        0x20 => Some(' '), // space
-        0x21 => Some('✁'), // scissors
-        0x22 => Some('✂'), // scissors (filled)
-        0x23 => Some('✃'), // scissors (outline)
-        0x24 => Some('✄'), // scissors (small)
-        0x25 => Some('☎'), // telephone
-        0x26 => Some('✆'), // telephone (filled)
-        0x27 => Some('✇'), // tape drive
-        0x28 => Some('✈'), // airplane
-        0x29 => Some('✉'), // envelope
-        0x2A => Some('☛'), // hand pointing right
-        0x2B => Some('☞'), // hand pointing right (filled)
-        0x2C => Some('✌'), // victory hand
-        0x2D => Some('✍'), // writing hand
-        0x2E => Some('✎'), // pencil
-        0x2F => Some('✏'), // pencil (filled)
-
-        0x30 => Some('✐'), // pen nib
-        0x31 => Some('✑'), // pen nib (filled)
-        0x32 => Some('✒'), // pen nib (outline)
-        0x33 => Some('✓'), // checkmark
-        0x34 => Some('✔'), // checkmark (bold)
-        0x35 => Some('✕'), // multiplication X
-        0x36 => Some('✖'), // multiplication X (heavy)
-        0x37 => Some('✗'), // ballot X
-        0x38 => Some('✘'), // ballot X (heavy)
-        0x39 => Some('✙'), // outlined Greek cross
-        0x3A => Some('✚'), // heavy Greek cross
-        0x3B => Some('✛'), // open center cross
-        0x3C => Some('✜'), // heavy open center cross
-        0x3D => Some('✝'), // Latin cross
-        0x3E => Some('✞'), // Latin cross (shadowed)
-        0x3F => Some('✟'), // Latin cross (outline)
-
-        // Common symbols
-        0x40 => Some('✠'), // Maltese cross
-        0x41 => Some('✡'), // Star of David
-        0x42 => Some('✢'), // four teardrop-spoked asterisk
-        0x43 => Some('✣'), // four balloon-spoked asterisk
-        0x44 => Some('✤'), // heavy four balloon-spoked asterisk
-        0x45 => Some('✥'), // four club-spoked asterisk
-        0x46 => Some('✦'), // black four pointed star
-        0x47 => Some('✧'), // white four pointed star
-        0x48 => Some('★'), // black star
-        0x49 => Some('✩'), // outlined black star
-        0x4A => Some('✪'), // circled white star
-        0x4B => Some('✫'), // circled black star
-        0x4C => Some('✬'), // shadowed white star
-        0x4D => Some('✭'), // heavy asterisk
-        0x4E => Some('✮'), // eight spoke asterisk
-        0x4F => Some('✯'), // eight pointed black star
-
-        // More ornaments
-        0x50 => Some('✰'), // eight pointed pinwheel star
-        0x51 => Some('✱'), // heavy eight pointed pinwheel star
-        0x52 => Some('✲'), // eight pointed star
-        0x53 => Some('✳'), // eight pointed star (outlined)
-        0x54 => Some('✴'), // eight pointed star (heavy)
-        0x55 => Some('✵'), // six pointed black star
-        0x56 => Some('✶'), // six pointed star
-        0x57 => Some('✷'), // eight pointed star (black)
-        0x58 => Some('✸'), // heavy eight pointed star
-        0x59 => Some('✹'), // twelve pointed black star
-        0x5A => Some('✺'), // sixteen pointed star
-        0x5B => Some('✻'), // teardrop-spoked asterisk
-        0x5C => Some('✼'), // open center teardrop-spoked asterisk
-        0x5D => Some('✽'), // heavy teardrop-spoked asterisk
-        0x5E => Some('✾'), // six petalled black and white florette
-        0x5F => Some('✿'), // black florette
-
-        // Geometric shapes
-        0x60 => Some('❀'), // white florette
-        0x61 => Some('❁'), // eight petalled outlined black florette
-        0x62 => Some('❂'), // circled open center eight pointed star
-        0x63 => Some('❃'), // heavy teardrop-spoked pinwheel asterisk
-        0x64 => Some('❄'), // snowflake
-        0x65 => Some('❅'), // tight trifoliate snowflake
-        0x66 => Some('❆'), // heavy chevron snowflake
-        0x67 => Some('❇'), // sparkle
-        0x68 => Some('❈'), // heavy sparkle
-        0x69 => Some('❉'), // balloon-spoked asterisk
-        0x6A => Some('❊'), // eight teardrop-spoked propeller asterisk
-        0x6B => Some('❋'), // heavy eight teardrop-spoked propeller asterisk
-
-        // Arrows
-        0x6C => Some('●'), // black circle
-        0x6D => Some('○'), // white circle
-        0x6E => Some('❍'), // shadowed white circle
-        0x6F => Some('■'), // black square
-        0x70 => Some('□'), // white square
-        0x71 => Some('▢'), // white square with rounded corners
-        0x72 => Some('▣'), // white square containing black small square
-        0x73 => Some('▤'), // square with horizontal fill
-        0x74 => Some('▥'), // square with vertical fill
-        0x75 => Some('▦'), // square with orthogonal crosshatch fill
-        0x76 => Some('▧'), // square with upper left to lower right fill
-        0x77 => Some('▨'), // square with upper right to lower left fill
-        0x78 => Some('▩'), // square with diagonal crosshatch fill
-        0x79 => Some('▪'), // black small square
-        0x7A => Some('▫'), // white small square
-
-        // Circled digits (Annex D.6, octal 254–323), previously dropped. Codes
-        // are the spec's octal CODE in hex; each range is contiguous in Unicode.
-        0xAC..=0xB5 => char::from_u32(0x2460 + (code as u32 - 0xAC)), // ① ⑩  a120 a129
-        0xB6..=0xBF => char::from_u32(0x2776 + (code as u32 - 0xB6)), // ❶ ❿  a130 a139
-        0xC0..=0xC9 => char::from_u32(0x2780 + (code as u32 - 0xC0)), // ➀ ➉  a140 a149
-        0xCA..=0xD3 => char::from_u32(0x278A + (code as u32 - 0xCA)), // ➊ ➓  a150 a159
-
-        // Arrows (Annex D.6, octal 324–376): four singletons, then two runs.
-        0xD4 => Some('\u{2794}'), // ➔ a160  heavy wide-headed rightwards arrow
-        0xD5 => Some('\u{2192}'), // → a161  rightwards arrow
-        0xD6 => Some('\u{2194}'), // ↔ a163  left right arrow
-        0xD7 => Some('\u{2195}'), // ↕ a164  up down arrow
-        0xD8..=0xEF => char::from_u32(0x2798 + (code as u32 - 0xD8)), // ➘ ➯  a196…a182
-        0xF1..=0xFE => char::from_u32(0x27B1 + (code as u32 - 0xF1)), // ➱ ➾  a201…a191
-
-        _ => None,
+/// Whether `base_font` names ZapfDingbats (a subset tag, six capital letters and
+/// `+`, is ignored).
+pub(crate) fn is_zapf_dingbats(base_font: &str) -> bool {
+    match base_font.split_once('+') {
+        Some((tag, rest)) if tag.len() == 6 && tag.bytes().all(|b| b.is_ascii_uppercase()) => {
+            rest == "ZapfDingbats"
+        },
+        _ => base_font == "ZapfDingbats",
     }
 }
+
+/// Look up a character in the built-in encoding of ZapfDingbats (ISO
+/// 32000-2, Table D.6). `None` for a code the encoding leaves empty.
+fn zapf_dingbats_encoding_lookup(code: u8) -> Option<char> {
+    let code = u32::from(code);
+    // Runs of codes whose characters are consecutive: (first, last, character of first).
+    const RUNS: [(u32, u32, u32); 32] = [
+        (0x20, 0x20, 0x0020),
+        (0x21, 0x24, 0x2701),
+        (0x25, 0x25, 0x260E),
+        (0x26, 0x29, 0x2706),
+        (0x2A, 0x2A, 0x261B),
+        (0x2B, 0x2B, 0x261E),
+        (0x2C, 0x47, 0x270C),
+        (0x48, 0x48, 0x2605),
+        (0x49, 0x6B, 0x2729),
+        (0x6C, 0x6C, 0x25CF),
+        (0x6D, 0x6D, 0x274D),
+        (0x6E, 0x6E, 0x25A0),
+        (0x6F, 0x72, 0x274F),
+        (0x73, 0x73, 0x25B2),
+        (0x74, 0x74, 0x25BC),
+        (0x75, 0x75, 0x25C6),
+        (0x76, 0x76, 0x2756),
+        (0x77, 0x77, 0x25D7),
+        (0x78, 0x7E, 0x2758),
+        (0x80, 0x8D, 0x2768),
+        (0xA1, 0xA7, 0x2761),
+        (0xA8, 0xA8, 0x2663),
+        (0xA9, 0xA9, 0x2666),
+        (0xAA, 0xAA, 0x2665),
+        (0xAB, 0xAB, 0x2660),
+        (0xAC, 0xB5, 0x2460),
+        (0xB6, 0xD3, 0x2776),
+        (0xD4, 0xD4, 0x2794),
+        (0xD5, 0xD5, 0x2192),
+        (0xD6, 0xD7, 0x2194),
+        (0xD8, 0xEF, 0x2798),
+        (0xF1, 0xFE, 0x27B1),
+    ];
+    let (first, _, start) = RUNS.iter().find(|(first, last, _)| (*first..=*last).contains(&code))?;
+    char::from_u32(start + code - first)
+}
+
+/// The advances of ZapfDingbats by code from 0x20, in 1000ths of the em
+/// (Adobe's Core 14 metrics); 0 where the encoding leaves a code empty. A file
+/// that names the font may leave `/Widths` out.
+#[rustfmt::skip]
+const ZAPF_DINGBATS_WIDTHS: [u16; 224] = [
+    278, 974, 961, 974, 980, 719, 789, 790, 791, 690, 960, 939, 549, 855, 911, 933, // 0x20
+    911, 945, 974, 755, 846, 762, 761, 571, 677, 763, 760, 759, 754, 494, 552, 537, // 0x30
+    577, 692, 786, 788, 788, 790, 793, 794, 816, 823, 789, 841, 823, 833, 816, 831, // 0x40
+    923, 744, 723, 749, 790, 792, 695, 776, 768, 792, 759, 707, 708, 682, 701, 826, // 0x50
+    815, 789, 789, 707, 687, 696, 689, 786, 787, 713, 791, 785, 791, 873, 761, 762, // 0x60
+    762, 759, 759, 892, 892, 788, 784, 438, 138, 277, 415, 392, 392, 668, 668, 0, // 0x70
+    390, 390, 317, 317, 276, 276, 509, 509, 410, 410, 234, 234, 334, 334, 0, 0, // 0x80
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0x90
+    0, 732, 544, 544, 910, 667, 760, 760, 776, 595, 694, 626, 788, 788, 788, 788, // 0xa0
+    788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, // 0xb0
+    788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, // 0xc0
+    788, 788, 788, 788, 894, 838, 1016, 458, 748, 924, 748, 918, 927, 928, 928, 834, // 0xd0
+    873, 828, 924, 924, 917, 930, 931, 463, 883, 836, 836, 867, 867, 696, 696, 874, // 0xe0
+    0, 874, 760, 946, 771, 865, 771, 888, 967, 888, 831, 873, 927, 970, 918, 0, // 0xf0
+];
 
 // ── pdf_manipulator patch: PDFDocEncoding is the one table in host::text_string ──
 /// Look up a character in PDFDocEncoding (ISO 32000-1 Annex D.3, Table D.2);
@@ -9536,7 +9475,21 @@ mod tests {
     #[test]
     fn test_zapf_dingbats_geometric() {
         assert_eq!(zapf_dingbats_encoding_lookup(0x6C), Some('●')); // black circle
-        assert_eq!(zapf_dingbats_encoding_lookup(0x6F), Some('■')); // black square
+        assert_eq!(zapf_dingbats_encoding_lookup(0x6E), Some('■')); // black square
+        assert_eq!(zapf_dingbats_encoding_lookup(0x6F), Some('\u{274F}')); // ❏
+        assert_eq!(zapf_dingbats_encoding_lookup(0x75), Some('◆')); // diamond
+        assert_eq!(zapf_dingbats_encoding_lookup(0x80), Some('\u{2768}')); // ornamental bracket
+        assert_eq!(zapf_dingbats_encoding_lookup(0xA1), Some('\u{2761}')); // ❡
+    }
+
+    /// Without `/Widths`, a ZapfDingbats code advances by the font's standard
+    /// metrics.
+    #[test]
+    fn test_zapf_dingbats_standard_widths() {
+        let f = make_font(|f| f.base_font = "ABCDEF+ZapfDingbats".to_string());
+        assert_eq!(f.get_glyph_width(0x34), 846.0);
+        assert_eq!(f.get_glyph_width(0x6C), 791.0);
+        assert_eq!(f.get_glyph_width(0x20), 278.0);
     }
 
     /// ZapfDingbats circled-digit ranges (Annex D.6); codes in hex of the
