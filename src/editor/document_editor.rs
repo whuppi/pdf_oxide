@@ -562,6 +562,10 @@ struct FlatPage {
     sets: Vec<FlatSet>,
     /// The overlay operators of every set, in order.
     overlay: Vec<u8>,
+    /// The `/Annots` entries the sets drew, which leave the page.
+    removed: std::collections::HashSet<u32>,
+    /// The positions of the added annotations the sets drew.
+    added: std::collections::HashSet<usize>,
 }
 
 /// The appearances of one kind of flattening, with the id and resource name
@@ -570,8 +574,68 @@ struct FlatPage {
 struct FlatSet {
     appearances: Vec<AnnotationAppearance>,
     xobjects: Vec<(u32, String)>,
-    /// Whether the set flattens widgets: the page keeps no widget after it.
-    widgets: bool,
+}
+
+/// What one flatten of one page draws and takes off the page.
+#[derive(Default)]
+struct Flattened {
+    appearances: Vec<AnnotationAppearance>,
+    /// The object ids of the `/Annots` entries that leave the page
+    removed: std::collections::HashSet<u32>,
+    /// The positions, among the page's added annotations, of the ones drawn
+    added: std::collections::HashSet<usize>,
+}
+
+/// What a flatten does with one annotation.
+enum FlattenFate {
+    /// Drawn into the page content and removed. A widget leaves even when it
+    /// shows nothing; another annotation stays when it cannot be drawn.
+    Drawn,
+    /// Stays exactly as it was.
+    Kept,
+    /// Removed, never drawn, when the annotation it belongs to is.
+    FollowsParent,
+}
+
+/// What a flatten does with `annotation`: it draws what a viewer shows on the
+/// page, so what acts or carries data, what the flags keep off the screen, a
+/// pending redaction mark and a signature stay.
+fn flatten_fate(doc: &PdfDocument, annotation: &crate::annotations::Annotation) -> FlattenFate {
+    use crate::annotation_types::{AnnotationFlags, AnnotationSubtype, WidgetFieldType};
+
+    if annotation.flags.contains(AnnotationFlags::HIDDEN)
+        || annotation.flags.contains(AnnotationFlags::NO_VIEW)
+        || annotation.rect.is_none()
+    {
+        return FlattenFate::Kept;
+    }
+    match annotation.subtype_enum {
+        AnnotationSubtype::Link
+        | AnnotationSubtype::Redact
+        | AnnotationSubtype::FileAttachment
+        | AnnotationSubtype::Sound
+        | AnnotationSubtype::Movie
+        | AnnotationSubtype::Screen
+        | AnnotationSubtype::ThreeD
+        | AnnotationSubtype::RichMedia => FlattenFate::Kept,
+        AnnotationSubtype::Popup => FlattenFate::FollowsParent,
+        AnnotationSubtype::Widget => {
+            let Some(raw_dict) = annotation.raw_dict.as_ref() else {
+                return FlattenFate::Kept;
+            };
+            let signature = matches!(
+                crate::host::form_choice::inherited(doc, raw_dict, "FT"),
+                Some(Object::Name(ref name)) if name == "Sig"
+            );
+            let unknown = matches!(annotation.field_type, None | Some(WidgetFieldType::Unknown));
+            if signature || (unknown && !raw_dict.contains_key("AP")) {
+                FlattenFate::Kept
+            } else {
+                FlattenFate::Drawn
+            }
+        },
+        _ => FlattenFate::Drawn,
+    }
 }
 
 impl FlatPage {
@@ -5723,25 +5787,14 @@ impl DocumentEditor {
             .cloned()
             .unwrap_or(catalog);
 
-        // Remove or rebuild AcroForm after form flattening
-        if self.remove_acroform {
-            // All pages flattened — drop the entire AcroForm
-            if let Some(catalog_dict) = catalog_obj.as_dict() {
-                let mut new_catalog = catalog_dict.clone();
-                new_catalog.remove("AcroForm");
-                catalog_obj = Object::Dictionary(new_catalog);
-            }
-        } else if !self.flatten_forms_pages.is_empty() {
-            // Partial flatten — rebuild AcroForm keeping only fields whose widgets
-            // remain on non-flattened pages (ISO 32000-1 §12.7.2).
-            if let Some(catalog_dict) = catalog_obj.as_dict() {
-                if let Some(rebuilt) = self.rebuild_partial_acroform(catalog_dict)? {
-                    let mut new_catalog = catalog_dict.clone();
-                    new_catalog.insert("AcroForm".to_string(), rebuilt);
-                    catalog_obj = Object::Dictionary(new_catalog);
-                }
+        // ── pdf_manipulator patch: a field a flatten leaves keeps the value set on it ──
+        if self.acroform_modified && self.remove_acroform {
+            self.flush_form_fields_to_modified_objects()?;
+            if let Some(patched) = self.modified_objects.get(&catalog_ref.id) {
+                catalog_obj = patched.clone();
             }
         }
+        // ── end pdf_manipulator patch ──
 
         // Pre-allocate form field IDs and build AcroForm if we have form field changes
         // Stores: (page_index, object_id, wrapper, is_root_field)
@@ -6079,6 +6132,19 @@ impl DocumentEditor {
         }
         // ── end pdf_manipulator patch ──
 
+        // ── pdf_manipulator patch: the AcroForm keeps the fields a flatten leaves ──
+        if let Some(catalog_dict) = catalog_obj.as_dict() {
+            if let Some(acroform) = self.acroform_after_flatten(catalog_dict)? {
+                let mut new_catalog = catalog_dict.clone();
+                match acroform {
+                    Some(acroform) => new_catalog.insert("AcroForm".to_string(), acroform),
+                    None => new_catalog.remove("AcroForm"),
+                };
+                catalog_obj = Object::Dictionary(new_catalog);
+            }
+        }
+        // ── end pdf_manipulator patch ──
+
         let offset = writer.position();
         // ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
         write_obj(&mut *writer, &serializer, catalog_ref.id, 0, &catalog_obj, &encryption_handler)?;
@@ -6272,18 +6338,46 @@ impl DocumentEditor {
                                     None
                                 };
 
-                                // Check if we have new annotations to add for this page
-                                // Added annotations a flatten covers are drawn, not written.
-                                let flattened_added = self
-                                    .flatten_annotations_pages
+                                // ── pdf_manipulator patch: a redacted page's appearances are drawn by its redacted content ──
+                                let flat_redacted = self
+                                    .redacted_pages
                                     .get(&source_page_index)
-                                    .map_or(0, |scope| scope.pending);
+                                    .is_some_and(|page| page.flat.is_some());
+                                // ── end pdf_manipulator patch ──
+                                // ── pdf_manipulator patch: a flatten removes only what it drew ──
+                                let annotation_flat = if flat_redacted {
+                                    Flattened::default()
+                                } else {
+                                    self.get_annotation_appearances(source_page_index)?
+                                };
+                                let form_flat = if !flat_redacted
+                                    && self.flatten_forms_pages.contains(&source_page_index)
+                                {
+                                    self.get_widget_appearances(source_page_index)?
+                                } else {
+                                    Flattened::default()
+                                };
+                                let mut removed: HashSet<u32> =
+                                    annotation_flat.removed.union(&form_flat.removed).copied().collect();
+                                let mut drawn_added = annotation_flat.added;
+                                if let Some(flat) = self
+                                    .redacted_pages
+                                    .get(&source_page_index)
+                                    .and_then(|page| page.flat.as_ref())
+                                {
+                                    removed.extend(&flat.removed);
+                                    drawn_added.extend(&flat.added);
+                                }
+                                // ── end pdf_manipulator patch ──
+
+                                // Check if we have new annotations to add for this page
+                                // Added annotations a flatten drew are not written.
                                 let new_annotation_count = self
                                     .modified_annotations
                                     .get(&source_page_index)
                                     .map(|anns| anns.iter().filter(|a| a.is_new()).count())
                                     .unwrap_or(0)
-                                    .saturating_sub(flattened_added);
+                                    .saturating_sub(drawn_added.len());
                                 let new_annotation_ids: Vec<u32> = (0..new_annotation_count)
                                     .map(|_| self.allocate_object_id())
                                     .collect();
@@ -6304,43 +6398,26 @@ impl DocumentEditor {
                                 let new_form_field_wrappers: Vec<FormFieldWrapper> =
                                     page_form_fields.iter().map(|(_, w)| w.clone()).collect();
 
-                                // ── pdf_manipulator patch: a redacted page's appearances are drawn by its redacted content ──
-                                let flat_redacted = self
-                                    .redacted_pages
-                                    .get(&source_page_index)
-                                    .is_some_and(|page| page.flat.is_some());
-                                // ── end pdf_manipulator patch ──
-                                // Check if we need to flatten annotations for this page
-                                // ── pdf_manipulator patch: a redacted page's appearances are drawn by its redacted content ──
-                                let should_flatten = !flat_redacted
-                                    && self.flatten_annotations_pages.contains_key(&source_page_index);
-                                // ── end pdf_manipulator patch ──
                                 let flatten_data: Option<(
                                     Vec<AnnotationAppearance>,
                                     u32,
                                     Vec<(u32, String)>,
-                                )> = if should_flatten {
-                                    // Get annotation appearances
-                                    let appearances =
-                                        self.get_annotation_appearances(source_page_index)?;
-                                    if !appearances.is_empty() {
-                                        // Allocate object IDs for each XObject and one for the overlay
-                                        let overlay_id = self.allocate_object_id();
-                                        let xobj_ids: Vec<(u32, String)> = appearances
-                                            .iter()
-                                            .enumerate()
-                                            .map(|(i, _)| {
-                                                let id = self.allocate_object_id();
-                                                let name = format!("FlatAnnot{}", i);
-                                                (id, name)
-                                            })
-                                            .collect();
-                                        Some((appearances, overlay_id, xobj_ids))
-                                    } else {
-                                        None
-                                    }
-                                } else {
+                                )> = if annotation_flat.appearances.is_empty() {
                                     None
+                                } else {
+                                    let appearances = annotation_flat.appearances;
+                                    // Allocate object IDs for each XObject and one for the overlay
+                                    let overlay_id = self.allocate_object_id();
+                                    let xobj_ids: Vec<(u32, String)> = appearances
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, _)| {
+                                            let id = self.allocate_object_id();
+                                            let name = format!("FlatAnnot{}", i);
+                                            (id, name)
+                                        })
+                                        .collect();
+                                    Some((appearances, overlay_id, xobj_ids))
                                 };
 
                                 // ── pdf_manipulator patch: the redacted content and the marks, per page ──
@@ -6401,35 +6478,26 @@ impl DocumentEditor {
                                     };
                                 // ── end pdf_manipulator patch ──
 
-                                // Check if we need to flatten form fields for this page
-                                // ── pdf_manipulator patch: a redacted page's appearances are drawn by its redacted content ──
-                                let should_flatten_forms = !flat_redacted
-                                    && self.flatten_forms_pages.contains(&source_page_index);
-                                // ── end pdf_manipulator patch ──
+                                // The form fields a form flatten draws on this page
                                 let form_flatten_data: Option<(
                                     Vec<AnnotationAppearance>,
                                     u32,
                                     Vec<(u32, String)>,
-                                )> = if should_flatten_forms {
-                                    let appearances =
-                                        self.get_widget_appearances(source_page_index)?;
-                                    if !appearances.is_empty() {
-                                        let overlay_id = self.allocate_object_id();
-                                        let xobj_ids: Vec<(u32, String)> = appearances
-                                            .iter()
-                                            .enumerate()
-                                            .map(|(i, _)| {
-                                                let id = self.allocate_object_id();
-                                                let name = format!("FlatForm{}", i);
-                                                (id, name)
-                                            })
-                                            .collect();
-                                        Some((appearances, overlay_id, xobj_ids))
-                                    } else {
-                                        None
-                                    }
-                                } else {
+                                )> = if form_flat.appearances.is_empty() {
                                     None
+                                } else {
+                                    let appearances = form_flat.appearances;
+                                    let overlay_id = self.allocate_object_id();
+                                    let xobj_ids: Vec<(u32, String)> = appearances
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, _)| {
+                                            let id = self.allocate_object_id();
+                                            let name = format!("FlatForm{}", i);
+                                            (id, name)
+                                        })
+                                        .collect();
+                                    Some((appearances, overlay_id, xobj_ids))
                                 };
 
                                 // Check if we have modified content for this page
@@ -6803,17 +6871,6 @@ impl DocumentEditor {
                                         Object::Dictionary(resources_dict),
                                     );
 
-                                    // Remove the flattened entries; later ones stay
-                                    let flattened = self
-                                        .flatten_annotations_pages
-                                        .get(&source_page_index)
-                                        .map(|scope| scope.ids.clone())
-                                        .unwrap_or_default();
-                                    match self.annots_without(&new_dict, &flattened) {
-                                        Some(annots) => new_dict.insert("Annots".to_string(), annots),
-                                        None => new_dict.remove("Annots"),
-                                    };
-
                                     final_page_obj = Object::Dictionary(new_dict);
                                 }
 
@@ -6899,44 +6956,6 @@ impl DocumentEditor {
                                         Some(annots) => new_dict.insert("Annots".to_string(), annots),
                                         None => new_dict.remove("Annots"),
                                     };
-                                    // The flattened annotations and widgets left the page.
-                                    for set in redacted.flat.iter().flat_map(|flat| &flat.sets) {
-                                        let kept: Vec<Object> = match new_dict.get("Annots") {
-                                            Some(Object::Array(list)) if set.widgets => list
-                                                .iter()
-                                                .filter(|annot| {
-                                                    !annot
-                                                        .as_reference()
-                                                        .and_then(|r| self.load_source_object(r).ok())
-                                                        .and_then(|a| {
-                                                            a.as_dict()
-                                                                .and_then(|d| d.get("Subtype"))
-                                                                .and_then(|s| s.as_name().map(str::to_string))
-                                                        })
-                                                        .is_some_and(|subtype| subtype == "Widget")
-                                                })
-                                                .cloned()
-                                                .collect(),
-                                            // Annotations added after the flatten stay.
-                                            Some(Object::Array(list)) => list
-                                                .iter()
-                                                .filter(|annot| {
-                                                    !annot.as_reference().is_some_and(|r| {
-                                                        self.flatten_annotations_pages
-                                                            .get(&source_page_index)
-                                                            .is_some_and(|scope| scope.ids.contains(&r.id))
-                                                    })
-                                                })
-                                                .cloned()
-                                                .collect(),
-                                            _ => Vec::new(),
-                                        };
-                                        if kept.is_empty() {
-                                            new_dict.remove("Annots");
-                                        } else {
-                                            new_dict.insert("Annots".to_string(), Object::Array(kept));
-                                        }
-                                    }
                                     // ── end pdf_manipulator patch ──
                                     final_page_obj = Object::Dictionary(new_dict);
                                 }
@@ -7022,58 +7041,21 @@ impl DocumentEditor {
                                         Object::Dictionary(resources_dict),
                                     );
 
-                                    // Remove Widget annotations from /Annots array, preserving others
-                                    if let Some(annots) = new_dict.get("Annots").cloned() {
-                                        let annots_array = match annots {
-                                            Object::Array(arr) => arr,
-                                            Object::Reference(annots_ref) => {
-                                                match self.load_source_object(annots_ref) {
-                                                    Ok(Object::Array(arr)) => arr,
-                                                    _ => vec![],
-                                                }
-                                            },
-                                            _ => vec![],
-                                        };
-
-                                        // Filter out Widget annotations
-                                        let mut filtered_annots = Vec::new();
-                                        for (at, annot_ref) in annots_array.into_iter().enumerate() {
-                                            // ── pdf_manipulator patch: each annotation is read once ──
-                                            if at % 256 == 255 {
-                                                self.source.clear_object_cache();
-                                            }
-                                            // ── end pdf_manipulator patch ──
-                                            if let Some(ref_obj) = annot_ref.as_reference() {
-                                                if let Ok(annot_obj) =
-                                                    self.load_source_object(ref_obj)
-                                                {
-                                                    if let Some(annot_dict) = annot_obj.as_dict() {
-                                                        let subtype = annot_dict
-                                                            .get("Subtype")
-                                                            .and_then(|s| s.as_name());
-                                                        if subtype != Some("Widget") {
-                                                            // Keep non-Widget annotations
-                                                            filtered_annots.push(annot_ref);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-
-                                        if filtered_annots.is_empty() {
-                                            // All annotations were widgets, remove Annots entirely
-                                            new_dict.remove("Annots");
-                                        } else {
-                                            // Keep remaining annotations
-                                            new_dict.insert(
-                                                "Annots".to_string(),
-                                                Object::Array(filtered_annots),
-                                            );
-                                        }
-                                    }
-
                                     final_page_obj = Object::Dictionary(new_dict);
                                 }
+
+                                // ── pdf_manipulator patch: what a flatten drew leaves /Annots ──
+                                if !removed.is_empty() {
+                                    if let Some(page_dict) = final_page_obj.as_dict() {
+                                        let mut new_dict = page_dict.clone();
+                                        match self.annots_without(&new_dict, &removed) {
+                                            Some(annots) => new_dict.insert("Annots".to_string(), annots),
+                                            None => new_dict.remove("Annots"),
+                                        };
+                                        final_page_obj = Object::Dictionary(new_dict);
+                                    }
+                                }
+                                // ── end pdf_manipulator patch ──
 
                                 // Add new annotations and form fields to the page's /Annots array
                                 if !new_annotation_ids.is_empty() || !new_form_field_ids.is_empty()
@@ -7699,7 +7681,14 @@ impl DocumentEditor {
                                         {
                                             new_annotation_ids
                                                 .iter()
-                                                .zip(annotations.iter().filter(|a| a.is_new()).skip(flattened_added))
+                                                .zip(
+                                                    annotations
+                                                        .iter()
+                                                        .filter(|a| a.is_new())
+                                                        .enumerate()
+                                                        .filter(|(at, _)| !drawn_added.contains(at))
+                                                        .map(|(_, a)| a),
+                                                )
                                                 .filter_map(|(annot_id, annot_wrapper)| {
                                                     annot_wrapper.writer_annotation().map(|wa| {
                                                         (*annot_id, built_annotation(wa, &page_refs))
@@ -9608,11 +9597,11 @@ impl DocumentEditor {
             .unwrap_or_default())
     }
 
-    /// The appearances of the first `count` annotations the session added to
+    /// Draws into `flat` the first `count` annotations the session added to
     /// source page `page`, built as the save would write them.
-    fn added_annotation_appearances(&self, page: usize, count: usize) -> Vec<AnnotationAppearance> {
+    fn draw_added_annotations(&self, page: usize, count: usize, flat: &mut Flattened) {
         let Some(added) = self.modified_annotations.get(&page).filter(|_| count > 0) else {
-            return Vec::new();
+            return;
         };
         let page_refs = self.source.all_page_refs().unwrap_or_default();
         let reals = |object: Option<&Object>| -> Option<Vec<f32>> {
@@ -9625,13 +9614,14 @@ impl DocumentEditor {
                     .collect(),
             )
         };
-        added
-            .iter()
-            .filter(|a| a.is_new())
-            .take(count)
-            .filter_map(|a| a.writer_annotation())
-            .filter_map(|wa| {
+        for (at, wrapper) in added.iter().filter(|a| a.is_new()).take(count).enumerate() {
+            let drawn = wrapper.writer_annotation().and_then(|wa| {
                 let dict = built_annotation(wa, &page_refs);
+                let object = Object::Dictionary(dict.clone());
+                let built = self.source.parse_annotation_object(&object).ok()?;
+                if !matches!(flatten_fate(&self.source, &built), FlattenFate::Drawn) {
+                    return None;
+                }
                 let normal = dict.get("AP")?.as_dict()?.get("N")?;
                 let form = normal.as_dict()?;
                 let (rest, body) = AnnotationAppearance::stream_of(normal);
@@ -9644,8 +9634,12 @@ impl DocumentEditor {
                     resources: form.get("Resources").cloned(),
                     extra_objects: Vec::new(),
                 })
-            })
-            .collect()
+            });
+            if let Some(appearance) = drawn {
+                flat.appearances.push(appearance);
+                flat.added.insert(at);
+            }
+        }
     }
     // ── end pdf_manipulator patch ──
 
@@ -9741,83 +9735,145 @@ impl DocumentEditor {
         &self.flatten_warnings
     }
 
-    /// Rebuild an AcroForm dict containing only root fields that still have at
-    /// least one widget on a non-flattened page.
+    // ── pdf_manipulator patch: the AcroForm keeps the fields a flatten leaves ──
+    /// The widgets the pending flattens take off their pages.
+    fn flattened_widgets(&self) -> Result<HashSet<u32>> {
+        let mut pages: HashSet<usize> = self.flatten_forms_pages.iter().copied().collect();
+        pages.extend(self.flatten_annotations_pages.keys().copied());
+        let mut widgets = HashSet::new();
+        for page in pages {
+            crate::cancel::poll()?;
+            self.source.clear_object_cache();
+            let Ok(refs) = self.source.annotation_refs(page) else {
+                continue;
+            };
+            let scope = (!self.flatten_forms_pages.contains(&page))
+                .then(|| self.flatten_annotations_pages.get(&page))
+                .flatten();
+            for annotation_ref in refs {
+                if scope.is_some_and(|scope| !scope.ids.contains(&annotation_ref.id)) {
+                    continue;
+                }
+                let Ok(annotation) = self
+                    .staged_object(annotation_ref)
+                    .and_then(|object| self.source.parse_annotation_object(&object))
+                else {
+                    continue;
+                };
+                if annotation.subtype_enum == crate::annotation_types::AnnotationSubtype::Widget
+                    && matches!(flatten_fate(&self.source, &annotation), FlattenFate::Drawn)
+                {
+                    widgets.insert(annotation_ref.id);
+                }
+            }
+        }
+        Ok(widgets)
+    }
+
+    /// The `/AcroForm` the pending flattens leave the catalog `catalog_dict`:
+    /// `None` keeps it as it is, `Some(None)` removes it, since no field has a
+    /// widget left.
     ///
-    /// Returns `None` if the original catalog has no AcroForm, or if the AcroForm
-    /// contains `/XFA` (in which case we leave it untouched and emit a warning).
-    fn rebuild_partial_acroform(
+    /// An `/XFA` form is not rebuilt, since its expressions name the fields.
+    fn acroform_after_flatten(
         &mut self,
         catalog_dict: &HashMap<String, Object>,
-    ) -> Result<Option<Object>> {
-        let acroform_obj = match catalog_dict.get("AcroForm") {
-            Some(o) => o.clone(),
+    ) -> Result<Option<Option<Object>>> {
+        if self.flatten_forms_pages.is_empty() && self.flatten_annotations_pages.is_empty() {
+            return Ok(None);
+        }
+        let removed = self.flattened_widgets()?;
+        if removed.is_empty() && !self.remove_acroform {
+            return Ok(None);
+        }
+        let acroform = match catalog_dict.get("AcroForm") {
+            Some(Object::Reference(r)) => self.staged_object(*r)?,
+            Some(other) => other.clone(),
             None => return Ok(None),
         };
-
-        let acroform_dict: HashMap<String, Object> = match acroform_obj {
-            Object::Dictionary(d) => d,
-            Object::Reference(r) => match self.source.load_object(r)? {
-                Object::Dictionary(d) => d,
-                _ => return Ok(None),
-            },
-            _ => return Ok(None),
+        let Some(acroform) = acroform.as_dict() else {
+            return Ok(None);
         };
-
-        // XFA forms use a completely different field-addressing model; rebuilding
-        // the /Fields array would break SOM expressions inside the XFA stream.
-        // Leave the AcroForm as-is and warn the caller (ISO 32000-1 §12.7.8).
-        if acroform_dict.contains_key("XFA") {
+        if acroform.contains_key("XFA") {
+            if self.remove_acroform {
+                return Ok(Some(None));
+            }
             self.flatten_warnings.push(
-                "XFA form detected — AcroForm not rebuilt after partial flatten; \
+                "XFA form detected — AcroForm not rebuilt after a flatten; \
                  XFA SOM expressions may reference flattened widgets"
                     .to_string(),
             );
             return Ok(None);
         }
-
-        let fields_array = match acroform_dict.get("Fields") {
-            Some(Object::Array(arr)) => arr.clone(),
-            // ── pdf_manipulator patch: /Fields may be an indirect reference ──
-            // ISO 32000-1 §12.7.3 — the AcroForm field array can be reached
-            // through an indirect reference. The array-only match treated that
-            // as "no fields" and skipped the rebuild, dropping every field after
-            // a partial flatten. Resolve the reference form too.
-            Some(Object::Reference(r)) => match self.source.load_object(*r) {
-                Ok(Object::Array(arr)) => arr,
-                _ => return Ok(None),
-            },
-            // ── end pdf_manipulator patch ──
-            _ => return Ok(None),
+        let fields = match acroform.get("Fields") {
+            Some(Object::Reference(r)) => self.staged_object(*r)?,
+            Some(other) => other.clone(),
+            None => return Ok(None),
         };
-
-        // Build page-ref → page-index map in one tree walk
-        // (per-index get_page_ref is O(n), looping it is O(n²)).
-        let page_ref_to_index: HashMap<u32, usize> = self
-            .source
-            .all_page_refs()
-            .unwrap_or_default()
-            .into_iter()
-            .enumerate()
-            .map(|(i, r)| (r.id, i))
-            .collect();
-
-        // Collect root field refs that survive the partial flatten
-        let flattened = self.flatten_forms_pages.clone();
-        let mut surviving: Vec<Object> = Vec::new();
-        for field_entry in &fields_array {
-            if let Object::Reference(field_ref) = field_entry {
-                if self.field_has_surviving_widgets(field_ref, &flattened, &page_ref_to_index)? {
-                    surviving.push(Object::Reference(*field_ref));
-                }
+        let Some(fields) = fields.as_array() else {
+            return Ok(None);
+        };
+        let mut seen = HashSet::new();
+        let mut kept = Vec::new();
+        for field in fields {
+            if self.field_stays(field, &removed, &mut seen)? {
+                kept.push(field.clone());
             }
         }
-
-        // Preserve all original top-level AcroForm keys; replace only /Fields.
-        let mut new_acroform = acroform_dict.clone();
-        new_acroform.insert("Fields".to_string(), Object::Array(surviving));
-        Ok(Some(Object::Dictionary(new_acroform)))
+        if kept.is_empty() {
+            return Ok(Some(None));
+        }
+        let mut rebuilt = acroform.clone();
+        rebuilt.insert("Fields".to_string(), Object::Array(kept));
+        Ok(Some(Some(Object::Dictionary(rebuilt))))
     }
+
+    /// Whether the field `field` keeps a widget, or is one that no flatten
+    /// removed. A field that keeps some of its kids is staged with those.
+    fn field_stays(
+        &mut self,
+        field: &Object,
+        removed: &HashSet<u32>,
+        seen: &mut HashSet<u32>,
+    ) -> Result<bool> {
+        let Some(field_ref) = field.as_reference() else {
+            return Ok(true);
+        };
+        if !seen.insert(field_ref.id) {
+            return Ok(false);
+        }
+        // A field that cannot be read is kept.
+        let Ok(object) = self.staged_object(field_ref) else {
+            return Ok(true);
+        };
+        let Some(dict) = object.as_dict() else {
+            return Ok(true);
+        };
+        let kids = match dict.get("Kids") {
+            Some(Object::Reference(r)) => self.staged_object(*r)?,
+            Some(other) => other.clone(),
+            None => return Ok(!removed.contains(&field_ref.id)),
+        };
+        let Some(kids) = kids.as_array() else {
+            return Ok(true);
+        };
+        let mut kept = Vec::new();
+        for kid in kids {
+            if self.field_stays(kid, removed, seen)? {
+                kept.push(kid.clone());
+            }
+        }
+        if kept.is_empty() {
+            return Ok(false);
+        }
+        if kept.len() < kids.len() {
+            let mut pruned = dict.clone();
+            pruned.insert("Kids".to_string(), Object::Array(kept));
+            self.modified_objects.insert(field_ref.id, Object::Dictionary(pruned));
+        }
+        Ok(true)
+    }
+    // ── end pdf_manipulator patch ──
 
     // ── pdf_manipulator patch: `remove_form_field` must reach the saved file ──
     // `deleted_form_fields` was consulted only by the in-memory query helpers
@@ -9931,53 +9987,6 @@ impl DocumentEditor {
         Ok(Some(Object::Dictionary(new_acroform)))
     }
     // ── end pdf_manipulator patch ──
-
-    /// Returns true if `field_ref` or any of its descendants has a widget whose
-    /// `/P` page reference maps to a page that was NOT flattened.
-    fn field_has_surviving_widgets(
-        &mut self,
-        field_ref: &ObjectRef,
-        flattened_pages: &HashSet<usize>,
-        page_ref_to_index: &HashMap<u32, usize>,
-    ) -> Result<bool> {
-        let field_obj = match self.source.load_object(*field_ref) {
-            Ok(o) => o,
-            Err(_) => return Ok(true), // can't load → keep to be safe
-        };
-        let dict = match field_obj.as_dict() {
-            Some(d) => d.clone(),
-            None => return Ok(true),
-        };
-
-        if let Some(Object::Array(kids)) = dict.get("Kids").cloned() {
-            // Non-terminal field — recurse into kids
-            for kid in &kids {
-                if let Object::Reference(kid_ref) = kid {
-                    if self.field_has_surviving_widgets(
-                        kid_ref,
-                        flattened_pages,
-                        page_ref_to_index,
-                    )? {
-                        return Ok(true);
-                    }
-                }
-            }
-            Ok(false)
-        } else {
-            // Terminal field / merged field+widget — check /P (page ref)
-            match dict.get("P") {
-                Some(Object::Reference(page_ref)) => {
-                    match page_ref_to_index.get(&page_ref.id) {
-                        Some(idx) => Ok(!flattened_pages.contains(idx)),
-                        // Page ref not in map — keep the field (unknown page)
-                        None => Ok(true),
-                    }
-                },
-                // No /P — keep the field
-                _ => Ok(true),
-            }
-        }
-    }
 
     // =========================================================================
     // File Attachments (Embedded Files)
@@ -10952,12 +10961,12 @@ impl DocumentEditor {
     ///
     /// Returns appearance data for Widget annotations only.
     /// Generates appearance streams for widgets that don't have them.
-    fn get_widget_appearances(&mut self, page: usize) -> Result<Vec<AnnotationAppearance>> {
+    fn get_widget_appearances(&mut self, page: usize) -> Result<Flattened> {
         use crate::annotation_types::AnnotationSubtype;
 
         // ── pdf_manipulator patch: one annotation is held at a time ──
         let annotation_refs = self.source.annotation_refs(page)?;
-        let mut appearances = Vec::new();
+        let mut flat = Flattened::default();
 
         for (at, annotation_ref) in annotation_refs.into_iter().enumerate() {
             // Each annotation and appearance is read once: the cache would
@@ -10965,12 +10974,17 @@ impl DocumentEditor {
             if at % 256 == 255 {
                 self.source.clear_object_cache();
             }
-            let Ok(annotation) = self.source.parse_annotation(annotation_ref) else {
+            let Ok(annotation) = self
+                .staged_object(annotation_ref)
+                .and_then(|object| self.source.parse_annotation_object(&object))
+            else {
                 continue;
             };
             // ── end pdf_manipulator patch ──
             // Only process Widget annotations (form fields)
-            if annotation.subtype_enum != AnnotationSubtype::Widget {
+            if annotation.subtype_enum != AnnotationSubtype::Widget
+                || !matches!(flatten_fate(&self.source, &annotation), FlattenFate::Drawn)
+            {
                 continue;
             }
 
@@ -10981,11 +10995,12 @@ impl DocumentEditor {
             };
 
             if let Some(drawn) = self.widget_appearance(page, &annotation, &raw_dict.clone())? {
-                appearances.push(drawn);
+                flat.appearances.push(drawn);
             }
+            flat.removed.insert(annotation_ref.id);
         }
 
-        Ok(appearances)
+        Ok(flat)
     }
 
     /// The appearance the widget `annotation` of source page `page` flattens
@@ -11181,10 +11196,80 @@ impl DocumentEditor {
                         ));
                     }
                 },
-                Err(_) => {},
+                // An appearance that cannot be read is made again from the value.
+                Err(_) => return self.generate_widget_appearance(annotation),
             }
             Ok(None)
     }
+
+    // ── pdf_manipulator patch: a flatten that cannot draw a value fails when it is asked for ──
+    /// Whether this session set the value of the field that owns `annotation`.
+    fn widget_value_staged(&mut self, annotation: &crate::annotations::Annotation) -> Result<bool> {
+        Ok(self.modified_widget_text(annotation).is_some()
+            || self.modified_choice_value(annotation).is_some()
+            || self.modified_button_state(annotation)?.is_some())
+    }
+
+    /// Fails as the save would when a widget that a pending flatten must
+    /// rebuild cannot be drawn: with `op` in the error, and nothing kept of the
+    /// look. `forms` checks the form flatten's pages, else the annotation
+    /// flatten's. A widget whose own appearance is used is not looked at.
+    pub(crate) fn check_flatten_fonts(&mut self, forms: bool, op: &str) -> Result<()> {
+        let mut pages: Vec<usize> = if forms {
+            self.flatten_forms_pages.iter().copied().collect()
+        } else {
+            self.flatten_annotations_pages.keys().copied().collect()
+        };
+        pages.sort_unstable();
+        let needs_appearances = self.source.acroform_needs_appearances();
+        let warnings = self.flatten_warnings.len();
+        for page in pages {
+            crate::cancel::poll()?;
+            self.source.clear_object_cache();
+            let Ok(refs) = self.source.annotation_refs(page) else {
+                continue;
+            };
+            for annotation_ref in refs {
+                if !forms
+                    && !self
+                        .flatten_annotations_pages
+                        .get(&page)
+                        .is_some_and(|scope| scope.ids.contains(&annotation_ref.id))
+                {
+                    continue;
+                }
+                let Ok(annotation) = self.source.parse_annotation(annotation_ref) else {
+                    continue;
+                };
+                if annotation.subtype_enum != crate::annotation_types::AnnotationSubtype::Widget
+                    || !matches!(flatten_fate(&self.source, &annotation), FlattenFate::Drawn)
+                {
+                    continue;
+                }
+                let Some(raw_dict) = annotation.raw_dict.clone() else {
+                    continue;
+                };
+                let rebuilt = needs_appearances
+                    || !raw_dict.contains_key("AP")
+                    || self.widget_value_staged(&annotation)?;
+                if rebuilt {
+                    self.widget_appearance(page, &annotation, &raw_dict)
+                        .map_err(|error| match error {
+                            Error::FontMissing { font_name, bold, italic, sample_text, .. } => {
+                                Error::FontMissing { op: op.to_string(), font_name, bold, italic, sample_text }
+                            },
+                            Error::FontNotEmbeddable { font_name, reason, .. } => {
+                                Error::FontNotEmbeddable { op: op.to_string(), font_name, reason }
+                            },
+                            other => other,
+                        })?;
+                }
+            }
+        }
+        self.flatten_warnings.truncate(warnings);
+        Ok(())
+    }
+    // ── end pdf_manipulator patch ──
 
     /// Look up the value set via `set_form_field_value` for the field that owns
     /// `annotation`, if it was modified in this editing session. Used by the
@@ -11694,6 +11779,18 @@ impl DocumentEditor {
         &self,
         annotation: &crate::annotations::Annotation,
     ) -> Result<Option<AnnotationAppearance>> {
+        // A value no font can draw is refused, not written as `?`.
+        let (missing, font_name) = self.source.undrawable_widget_text(annotation);
+        if !missing.is_empty() {
+            let lower = font_name.to_lowercase();
+            return Err(Error::FontMissing {
+                op: "flattenForms".to_string(),
+                bold: lower.contains("bold"),
+                italic: lower.contains("italic") || lower.contains("oblique"),
+                font_name,
+                sample_text: missing,
+            });
+        }
         let generated = match self.source.regenerate_widget_appearance(annotation)? {
             Some(g) => g,
             None => return Ok(None),
@@ -11718,17 +11815,19 @@ impl DocumentEditor {
     ///
     /// Returns a list of (content_bytes, bbox, resources) for each annotation
     /// that has an appearance stream.
-    fn get_annotation_appearances(&mut self, page: usize) -> Result<Vec<AnnotationAppearance>> {
+    fn get_annotation_appearances(&mut self, page: usize) -> Result<Flattened> {
         // ── pdf_manipulator patch: one annotation is held at a time ──
         let Some(scope) = self.flatten_annotations_pages.get(&page).cloned() else {
-            return Ok(Vec::new());
+            return Ok(Flattened::default());
         };
         let page_ref = self.source.get_page_ref(page)?;
         let annotation_refs = match self.staged_object(page_ref)?.as_dict() {
             Some(dict) => self.annotation_refs_of(dict)?,
             None => Vec::new(),
         };
-        let mut appearances = Vec::new();
+        let mut flat = Flattened::default();
+        // Popups and the annotations they belong to
+        let mut popups: Vec<(u32, Option<u32>)> = Vec::new();
 
         for annotation_ref in annotation_refs.into_iter().filter(|r| scope.ids.contains(&r.id)) {
             let Ok(annotation) = self
@@ -11744,17 +11843,21 @@ impl DocumentEditor {
                 None => continue,
             };
 
-            // ── pdf_manipulator patch: a value set this session is drawn ──
-            // Such a widget still carries its old appearance, so it flattens
-            // the way a form flatten draws it.
-            if annotation.subtype_enum == crate::annotation_types::AnnotationSubtype::Widget
-                && (self.modified_widget_text(&annotation).is_some()
-                    || self.modified_choice_value(&annotation).is_some()
-                    || self.modified_button_state(&annotation)?.is_some())
-            {
+            // ── pdf_manipulator patch: what stays, and a widget as a form flatten draws it ──
+            match flatten_fate(&self.source, &annotation) {
+                FlattenFate::Kept => continue,
+                FlattenFate::FollowsParent => {
+                    let parent = raw_dict.get("Parent").and_then(|p| p.as_reference());
+                    popups.push((annotation_ref.id, parent.map(|r| r.id)));
+                    continue;
+                },
+                FlattenFate::Drawn => {},
+            }
+            if annotation.subtype_enum == crate::annotation_types::AnnotationSubtype::Widget {
                 if let Some(drawn) = self.widget_appearance(page, &annotation, &raw_dict.clone())? {
-                    appearances.push(drawn);
+                    flat.appearances.push(drawn);
                 }
+                flat.removed.insert(annotation_ref.id);
                 continue;
             }
             // ── end pdf_manipulator patch ──
@@ -11876,7 +11979,7 @@ impl DocumentEditor {
             let (dict, body) = AnnotationAppearance::stream_of(&stream_obj);
             // ── end pdf_manipulator patch ──
 
-            appearances.push(AnnotationAppearance {
+            flat.appearances.push(AnnotationAppearance {
                 dict,
                 body,
                 bbox,
@@ -11885,10 +11988,16 @@ impl DocumentEditor {
                 resources,
                 extra_objects: Vec::new(),
             });
+            flat.removed.insert(annotation_ref.id);
         }
 
-        appearances.extend(self.added_annotation_appearances(page, scope.pending));
-        Ok(appearances)
+        for (popup, parent) in popups {
+            if parent.is_some_and(|parent| flat.removed.contains(&parent)) {
+                flat.removed.insert(popup);
+            }
+        }
+        self.draw_added_annotations(page, scope.pending, &mut flat);
+        Ok(flat)
     }
 
     /// Generate content stream to render flattened annotations.

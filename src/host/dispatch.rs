@@ -1048,28 +1048,35 @@ fn check_editable_pages(editor: &DocumentEditor, pages: &[usize]) -> Result<()> 
 
 /// Flatten interactive form fields into page content. `pages == None`
 /// flattens every page; `Some(pages)` flattens only those pages' widgets.
-/// A page set is checked before the first page is marked.
+/// A page set is checked before the first page is marked. A value the
+/// instance's fonts cannot draw fails here and leaves the editor as it was.
 pub fn edit_flatten_forms(editor: &mut DocumentEditor, pages: Option<&[usize]>) -> Result<()> {
-    match pages {
-        None => editor.flatten_forms(),
-        Some(pages) => {
-            check_editable_pages(editor, pages)?;
-            pages.iter().try_for_each(|&p| editor.flatten_forms_on_page(p))
-        },
-    }
+    editor.undoable(|editor| {
+        match pages {
+            None => editor.flatten_forms()?,
+            Some(pages) => {
+                check_editable_pages(editor, pages)?;
+                pages.iter().try_for_each(|&p| editor.flatten_forms_on_page(p))?;
+            },
+        }
+        editor.check_flatten_fonts(true, "flattenForms")
+    })
 }
 
 /// Flatten annotations into page content. `pages == None` flattens every
 /// page; `Some(pages)` flattens only those pages' annotations. A page set is
 /// checked before the first page is marked.
 pub fn edit_flatten_annotations(editor: &mut DocumentEditor, pages: Option<&[usize]>) -> Result<()> {
-    match pages {
-        None => editor.flatten_all_annotations(),
-        Some(pages) => {
-            check_editable_pages(editor, pages)?;
-            pages.iter().try_for_each(|&p| editor.flatten_page_annotations(p))
-        },
-    }
+    editor.undoable(|editor| {
+        match pages {
+            None => editor.flatten_all_annotations()?,
+            Some(pages) => {
+                check_editable_pages(editor, pages)?;
+                pages.iter().try_for_each(|&p| editor.flatten_page_annotations(p))?;
+            },
+        }
+        editor.check_flatten_fonts(false, "flattenAnnotations")
+    })
 }
 
 /// The `reduceImages` knobs as they arrive on the wire (`PdfImagePolicy`);
@@ -2500,7 +2507,10 @@ fn stage_image_stamps(
     editor.insert_modified(img_id, Object::Stream { dict: img_dict, body: img_body });
 
     // Form XObject (appearance stream) — draws the image scaled to rect
-    let content = format!("q\n{} 0 0 {} 0 0 cm\n/Im0 Do\nQ\n", w, h);
+    // A viewer ignores the annotation's /CA when it has an appearance, so the
+    // appearance applies the opacity itself.
+    let graphics_state = if opacity < 1.0 { "/GS0 gs\n" } else { "" };
+    let content = format!("q\n{graphics_state}{} 0 0 {} 0 0 cm\n/Im0 Do\nQ\n", w, h);
 
     let mut xobjects = std::collections::HashMap::new();
     xobjects.insert("Im0".into(), Object::Reference(
