@@ -11365,6 +11365,8 @@ impl DocumentEditor {
         // What is read here the save draws from, so it is read as the save
         // reads it: the staged object where one is staged.
         let mut reading = FlattenReading::default();
+        // One walk of the page tree: asking for each page's reference walks it again.
+        let page_refs = self.source.all_page_refs()?;
         for page in pages {
             crate::cancel::poll()?;
             if forms {
@@ -11373,7 +11375,13 @@ impl DocumentEditor {
                 reading.annotation_pages.insert(page);
             }
             self.source.clear_object_cache();
-            let Ok(refs) = self.source.annotation_refs(page) else {
+            let Some(&page_ref) = page_refs.get(page) else {
+                continue;
+            };
+            let Ok(refs) = self
+                .staged_object(page_ref)
+                .and_then(|object| object.as_dict().map_or_else(|| Ok(Vec::new()), |dict| self.annotation_refs_of(dict)))
+            else {
                 continue;
             };
             for annotation_ref in refs {
