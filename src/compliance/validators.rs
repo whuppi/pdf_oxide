@@ -198,7 +198,7 @@ pub fn validate_fonts(
 /// reports cancelled.
 pub fn validate_fonts_cancellable(
     document: &mut PdfDocument,
-    _level: PdfALevel,
+    level: PdfALevel,
     result: &mut ValidationResult,
     cancel: &crate::cancel::CancelCheck,
 ) -> Result<()> {
@@ -256,7 +256,7 @@ pub fn validate_fonts_cancellable(
                 },
                 other => (other.clone(), 0),
             };
-            check_font_embedding(&resolved, document, result, &mut seen)?;
+            check_font_embedding(&resolved, document, result, &mut seen, embedding_clause(level))?;
             let _ = font_id;
         }
     }
@@ -268,6 +268,7 @@ fn check_font_embedding(
     document: &mut PdfDocument,
     result: &mut ValidationResult,
     seen: &mut std::collections::HashSet<u32>,
+    clause: &'static str,
 ) -> Result<()> {
     let Some(font_dict) = font.as_dict() else {
         return Ok(());
@@ -304,7 +305,7 @@ fn check_font_embedding(
                     },
                     other => other.clone(),
                 };
-                return check_font_embedding(&cid, document, result, seen);
+                return check_font_embedding(&cid, document, result, seen, clause);
             }
         }
         return Ok(());
@@ -330,7 +331,7 @@ fn check_font_embedding(
                 ErrorCode::FontNotEmbedded,
                 format!("Font '{}' ({}) has no embedded /FontFile* stream", base_font, subtype),
             )
-            .with_clause("6.3.4")
+            .with_clause(clause)
             .with_location(&base_font),
         );
     // ── pdf_manipulator patch: the embedded program is of the kind the font's type takes ──
@@ -344,7 +345,7 @@ fn check_font_embedding(
                         base_font, subtype
                     ),
                 )
-                .with_clause("6.3.4")
+                .with_clause(clause)
                 .with_location(&base_font),
             );
         }
@@ -388,6 +389,15 @@ fn font_program_fits(
 }
 // ── end pdf_manipulator patch ──
 
+/// The clause that asks for the program of every font shown.
+fn embedding_clause(level: PdfALevel) -> &'static str {
+    if level.xmp_part() == "1" {
+        "6.3.4"
+    } else {
+        "6.2.11.4.1"
+    }
+}
+
 /// Validate color space requirements.
 pub fn validate_colors(
     document: &mut PdfDocument,
@@ -409,7 +419,22 @@ pub fn validate_colors_cancellable(
     cancel: &crate::cancel::CancelCheck,
 ) -> Result<()> {
     use crate::host::pdfa_graphics::IssueKind;
-    for issue in crate::host::pdfa_graphics::check(document, cancel, level.xmp_part() == "1")? {
+    let found = crate::host::pdfa_graphics::check(document, cancel, level.xmp_part() == "1")?;
+    // The fonts the walk saw glyphs shown with, those of a form, a pattern, a
+    // Type 3 glyph and an annotation's appearance included, are held to the
+    // embedding rule with the fonts the pages list.
+    let mut embedding = ValidationResult::new(level);
+    let mut seen = std::collections::HashSet::new();
+    for font in &found.shown {
+        cancel.check()?;
+        check_font_embedding(&font.object, document, &mut embedding, &mut seen, embedding_clause(level))?;
+    }
+    for error in embedding.errors {
+        if !result.errors.iter().any(|e| e.code == error.code && e.location == error.location) {
+            result.add_error(error);
+        }
+    }
+    for issue in found.issues {
         let code = match issue.kind {
             IssueKind::DeviceColour => ErrorCode::DeviceColorWithoutIntent,
             IssueKind::MissingIntent => ErrorCode::MissingOutputIntent,

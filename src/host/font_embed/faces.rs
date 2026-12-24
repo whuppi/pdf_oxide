@@ -82,7 +82,7 @@ pub(crate) const CATALOGUE: [FaceInfo; 13] = [
     face("Courier-Bold", "LiberationMono-Bold.face", "Liberation Mono", FaceClass::Mono, (true, false), 144696, "c396ad2f46a248f3010acc94ae1d5cc99a5a263f52eab3e4e05e54a84c2d1c5f"),
     face("Courier-Oblique", "LiberationMono-Italic.face", "Liberation Mono", FaceClass::Mono, (false, true), 137044, "303f9584c503e795fce6611fdae0d052710f927840cd8d0adf52a348d8d9dcb5"),
     face("Courier-BoldOblique", "LiberationMono-BoldItalic.face", "Liberation Mono", FaceClass::Mono, (true, true), 139423, "3d8b370b3cd2bcbd09b2ae4231ebec9f9973ee3321be392b5e02b767da3bd02b"),
-    face("ZapfDingbats", "PdfManipulatorDingbats-Regular.face", "PdfManipulator Dingbats", FaceClass::Dingbats, (false, false), 22764, "c21ee96e3a0a9732324ba65cc3fa787e192478c39fc98080650679df49d95b3d"),
+    face("ZapfDingbats", "PdfManipulatorDingbats-Regular.face", "PdfManipulator Dingbats", FaceClass::Dingbats, (false, false), 22762, "241fe901322b782baf56924ebad38049ee428f0130faf9c0be06f267574bd410"),
 ];
 
 /// The stored files of an engine outside the browser, in catalogue order. The
@@ -237,7 +237,7 @@ pub(crate) const BUNDLED: [(&str, &str); 13] = [
     ("Courier-Bold", "bd62a0672d0b9b6710b01df434c80ad54fa5f0835207eb7b17b7a761463067bb"),
     ("Courier-Oblique", "605c01c711b44480a7508d349dfbf3264e81fa43d69e61cfa7d10b86e764c4d1"),
     ("Courier-BoldOblique", "79451f3c09fe25116098853b7a2ca6e2436220ccc11af022979adbcf195be130"),
-    ("ZapfDingbats", "96daf40f112898cfeabde02d0f8eab78ea4c083bdfc0796f8649ef5e719d3acc"),
+    ("ZapfDingbats", "928927f23dede5e0d79650b6c0db4112c0325526be56d47b6de4f8171396a540"),
 ];
 
 #[cfg(test)]

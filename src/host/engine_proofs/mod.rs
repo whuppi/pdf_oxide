@@ -115,6 +115,8 @@ mod pattern_paint;
 #[cfg(feature = "pdfa")]
 mod pdfa_appearances;
 #[cfg(feature = "pdfa")]
+mod pdfa_appearance_fonts;
+#[cfg(feature = "pdfa")]
 mod pdfa_cff_widths;
 #[cfg(feature = "pdfa")]
 mod pdfa_claim;

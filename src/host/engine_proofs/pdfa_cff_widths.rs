@@ -110,7 +110,7 @@ fn document(widths: [u16; 3]) -> Vec<u8> {
 
 fn width_issues(widths: [u16; 3]) -> Vec<String> {
     let mut editor = open_editor_from_bytes(&document(widths), "pdfa_cff_widths");
-    let issues = check(editor.source_mut(), &CancelCheck::none(), false).unwrap();
+    let issues = check(editor.source_mut(), &CancelCheck::none(), false).unwrap().issues;
     issues.into_iter().filter(|issue| issue.clause == "6.2.11.5").map(|issue| issue.message).collect()
 }
 

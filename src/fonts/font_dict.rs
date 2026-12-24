@@ -5836,6 +5836,20 @@ pub(crate) fn is_zapf_dingbats(base_font: &str) -> bool {
     }
 }
 
+/// What each code of a ZapfDingbats font draws: its built-in encoding, with the
+/// glyph names of `/Differences` in their place; a name the font does not have
+/// draws nothing.
+pub(crate) fn zapf_dingbats_codes(differences: &HashMap<u8, String>) -> [Option<char>; 256] {
+    let mut codes = [None; 256];
+    for code in 0..=255u8 {
+        codes[usize::from(code)] = match differences.get(&code) {
+            Some(name) => crate::fonts::zapf_names::zapf_glyph_name_to_char(name),
+            None => zapf_dingbats_encoding_lookup(code),
+        };
+    }
+    codes
+}
+
 /// Look up a character in the built-in encoding of ZapfDingbats (ISO
 /// 32000-2, Table D.6). `None` for a code the encoding leaves empty.
 fn zapf_dingbats_encoding_lookup(code: u8) -> Option<char> {
