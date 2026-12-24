@@ -4,7 +4,8 @@
 //! This file is part of the pdf_manipulator host layer (NOT upstream).
 //!
 //! [`walk`] reads a page's operators and, at each `Do` of a form, the form's,
-//! composing the transforms. A form is named by its path: the resource names
+//! composing the transforms. A page with staged moves is read as the save
+//! will write it ([`walk_edited`]). A form is named by its path: the resource names
 //! that lead from the page to it. An edit of an image in a form is made on
 //! copies: the page draws a copy of each form on the path, the last copy holds
 //! the moved image, and the forms every other page draws stay as they are.
@@ -16,7 +17,7 @@ use super::{DocumentEditor, ImageModification};
 use crate::content::operators::Operator;
 use crate::document::PdfDocument;
 use crate::error::{Error, Result};
-use crate::host::content::InlineImages;
+use crate::host::content::{InlineImages, Mode, Operators};
 use crate::host::images::inventory::{inherited_resources, xobject_dict};
 use crate::object::{Object, ObjectRef};
 use std::collections::HashMap;
@@ -56,13 +57,73 @@ pub(super) struct Walk {
 /// Every image the page `page_index` (a source page) draws, and every form it
 /// draws on the way to one.
 pub(super) fn walk(source: &PdfDocument, page_index: usize) -> Result<Walk> {
+    walk_edited(source, page_index, Staged::default())
+}
+
+/// The moves of a page that are staged and not yet saved.
+#[derive(Default, Clone, Copy)]
+struct Staged<'a> {
+    /// The moves of the images the page's own content draws.
+    page: Option<&'a HashMap<String, ImageModification>>,
+    /// The moves of the images drawn by the form at each path.
+    forms: Option<&'a HashMap<Vec<String>, HashMap<String, ImageModification>>>,
+}
+
+/// [`walk`] over the content the save writes for `staged`: a content with a
+/// move is rewritten and read, every other one is read from the source.
+fn walk_edited(source: &PdfDocument, page_index: usize, staged: Staged<'_>) -> Result<Walk> {
     let page_ref = source.get_page_ref(page_index)?;
     let resources = inherited_resources(source, page_ref)?.unwrap_or_default();
-    let operators = source.page_operators(page_index)?;
     let mut out = Walk::default();
     let (mut path, mut open) = (Vec::new(), Vec::new());
-    walk_content(source, operators, IDENTITY, &resources, &mut path, &mut open, &mut out)?;
+    match staged.page {
+        Some(mods) => {
+            let mut content = Vec::new();
+            DocumentEditor::write_image_mods_content(source, page_index, mods, &mut content)?;
+            let operators = Operators::new(content.as_slice(), Mode::Full);
+            walk_content(source, operators, IDENTITY, &resources, staged, &mut path, &mut open, &mut out)?;
+        },
+        None => {
+            let operators = source.page_operators(page_index)?;
+            walk_content(source, operators, IDENTITY, &resources, staged, &mut path, &mut open, &mut out)?;
+        },
+    }
     Ok(out)
+}
+
+/// The content of the form `form`, whose space sits at `ctm` in page space,
+/// with `mods` applied: what the copy of the form holds.
+fn moved_form_content(
+    source: &PdfDocument,
+    form: ObjectRef,
+    ctm: M,
+    mods: &HashMap<String, ImageModification>,
+    path: &[String],
+) -> Result<Vec<u8>> {
+    let mut content = Vec::new();
+    {
+        let mut stage = ImageModStage::within(mods, &mut content, ctm);
+        let mut ops = source.form_operators(form)?.with_inline_images(InlineImages::Collect);
+        let mut stride = crate::cancel::Stride::job();
+        for item in ops.by_ref() {
+            stride.tick()?;
+            stage.push(&item?)?;
+        }
+        if !ops.damage().is_clean() {
+            return Err(Error::Unsupported(
+                "the form's content is damaged; refusing to move an image in a stream whose \
+                 operators cannot be read in full"
+                    .to_string(),
+            ));
+        }
+        stage.finish()?;
+    }
+    if content.len() > MAX_FORM_BYTES {
+        return Err(Error::Unsupported(format!(
+            "the form {path:?} is larger than {MAX_FORM_BYTES} bytes once its image is moved"
+        )));
+    }
+    Ok(content)
 }
 
 fn number(object: &Object) -> Option<f32> {
@@ -93,6 +154,7 @@ fn walk_content(
     operators: impl Iterator<Item = Result<Operator>>,
     outer: M,
     resources: &HashMap<String, Object>,
+    staged: Staged<'_>,
     path: &mut Vec<String>,
     open: &mut Vec<ObjectRef>,
     out: &mut Walk,
@@ -142,15 +204,30 @@ fn walk_content(
                             .unwrap_or_else(|| resources.clone());
                         let mut at = path.clone();
                         at.push(name.clone());
-                        out.forms.entry(at).or_insert_with(|| FormEntry {
-                            form,
-                            ctm: form_ctm,
-                            resources: own.clone(),
-                        });
+                        // A copy is written once, against the transform
+                        // of the first draw of its path.
+                        let first = out
+                            .forms
+                            .entry(at.clone())
+                            .or_insert_with(|| FormEntry {
+                                form,
+                                ctm: form_ctm,
+                                resources: own.clone(),
+                            })
+                            .ctm;
                         path.push(name);
                         open.push(form);
-                        let inner = source.form_operators(form)?;
-                        let walked = walk_content(source, inner, form_ctm, &own, path, open, out);
+                        let walked = match staged.forms.and_then(|forms| forms.get(&at)) {
+                            Some(mods) => {
+                                let content = moved_form_content(source, form, first, mods, &at)?;
+                                let inner = Operators::new(content.as_slice(), Mode::Full);
+                                walk_content(source, inner, form_ctm, &own, staged, path, open, out)
+                            },
+                            None => {
+                                let inner = source.form_operators(form)?;
+                                walk_content(source, inner, form_ctm, &own, staged, path, open, out)
+                            },
+                        };
                         open.pop();
                         path.pop();
                         walked?;
@@ -197,7 +274,11 @@ impl DocumentEditor {
             return Err(Error::InvalidPdf(format!("Page index {} out of range", page)));
         }
         let (source_page, _) = self.source_page(page, "reading images")?;
-        Ok(walk(&self.source, source_page)?
+        let staged = Staged {
+            page: self.image_modifications.get(&source_page),
+            forms: self.nested_image_edits.get(&source_page).map(|edits| &edits.mods),
+        };
+        Ok(walk_edited(&self.source, source_page, staged)?
             .placements
             .into_iter()
             .map(|p| ImagePlacement {
@@ -291,32 +372,7 @@ impl DocumentEditor {
             }
             let staged = match edits.mods.get(path) {
                 Some(mods) => {
-                    let mut content = Vec::new();
-                    {
-                        let mut stage = ImageModStage::within(mods, &mut content, entry.ctm);
-                        let mut ops = self
-                            .source
-                            .form_operators(entry.form)?
-                            .with_inline_images(InlineImages::Collect);
-                        let mut stride = crate::cancel::Stride::job();
-                        for item in ops.by_ref() {
-                            stride.tick()?;
-                            stage.push(&item?)?;
-                        }
-                        if !ops.damage().is_clean() {
-                            return Err(Error::Unsupported(
-                                "the form's content is damaged; refusing to move an image in a \
-                                 stream whose operators cannot be read in full"
-                                    .to_string(),
-                            ));
-                        }
-                        stage.finish()?;
-                    }
-                    if content.len() > MAX_FORM_BYTES {
-                        return Err(Error::Unsupported(format!(
-                            "the form {path:?} is larger than {MAX_FORM_BYTES} bytes once its image is moved"
-                        )));
-                    }
+                    let content = moved_form_content(&self.source, entry.form, entry.ctm, mods, path)?;
                     for key in ["Filter", "DecodeParms", "Length", "DL"] {
                         dict.remove(key);
                     }
