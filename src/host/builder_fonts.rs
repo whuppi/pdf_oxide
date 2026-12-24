@@ -158,15 +158,6 @@ impl<'a> Faces<'a> {
     }
 }
 
-/// Which face draws a run.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Draws {
-    /// The element's own standard font.
-    Base,
-    /// The fallback at this index of the env's list.
-    Fallback(usize),
-}
-
 /// The width of `c` in the face that draws it, in points.
 fn char_width(faces: &Faces<'_>, metrics: &FontManager, c: char, font_name: &str, size: f32) -> f32 {
     if encodable(c) {
@@ -239,7 +230,7 @@ pub(crate) fn wrap_paragraph(text: &str, font_name: &str, size: f32, max_width: 
     for word in text.split_whitespace() {
         let mut piece = String::new();
         let mut first = true;
-        let mut flush = |piece: &mut String, first: &mut bool, pieces: &mut Vec<(String, bool)>| {
+        let flush = |piece: &mut String, first: &mut bool, pieces: &mut Vec<(String, bool)>| {
             if !piece.is_empty() {
                 pieces.push((std::mem::take(piece), *first));
                 *first = false;

@@ -1390,7 +1390,7 @@ impl PdfWriter {
                     // the whole face, shared by every field that needs it.
                     // A read-only field is never typed in, so its subset is enough.
                     let da_resource = if shown.read_only {
-                        resource.clone()
+                        resource
                     } else {
                         register(face, crate::host::builder_fonts::WHOLE_FACE)?.0
                     };
@@ -1404,7 +1404,6 @@ impl PdfWriter {
                     }
                     page.routed_fields.push(super::routed_field::RoutedField {
                         index,
-                        resource,
                         da_resource,
                         stream: super::routed_field::RoutedStream::new(operations),
                         width,

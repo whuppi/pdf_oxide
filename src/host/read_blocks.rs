@@ -28,7 +28,7 @@ use std::sync::Arc;
 use crate::host::constants::READ_WINDOW_BUDGET;
 
 /// The least window of a reader.
-#[cfg(any(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 pub(crate) const BLOCK: usize = crate::host::constants::READ_BUF_CAPACITY;
 
 /// The most blocks one reader keeps.

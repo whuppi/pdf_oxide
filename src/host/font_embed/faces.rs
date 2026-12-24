@@ -48,8 +48,12 @@ pub(crate) struct FaceInfo {
     /// Whether it is the italic style.
     pub italic: bool,
     /// The SHA-256 of the stored file, in lower-case hex.
+    // Read by the web loader, which fetches the face, and by the catalogue test.
+    #[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown")), allow(dead_code))]
     pub sha256: &'static str,
     /// The size of the stored file in bytes.
+    // Read by the web loader, which fetches the face, and by the catalogue test.
+    #[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown")), allow(dead_code))]
     pub stored_bytes: usize,
 }
 

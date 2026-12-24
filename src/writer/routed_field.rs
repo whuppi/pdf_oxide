@@ -66,8 +66,6 @@ impl RoutedStream {
 pub(crate) struct RoutedField {
     /// The field's place in the page's list.
     pub(crate) index: usize,
-    /// The resource name of the subset the appearance draws from.
-    pub(crate) resource: String,
     /// The whole face the `DA` and the AcroForm's resources name.
     pub(crate) da_resource: String,
     pub(crate) stream: RoutedStream,

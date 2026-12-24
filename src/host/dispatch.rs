@@ -3250,7 +3250,7 @@ pub fn builder_add_a4_page(b: &mut DocumentBuilder) -> FluentPageBuilder<'_> { b
 /// Add a Letter-sized page and return a fluent page builder.
 pub fn builder_add_letter_page(b: &mut DocumentBuilder) -> FluentPageBuilder<'_> { b.page(PageSize::Letter) }
 /// Build the document and return the PDF bytes.
-pub fn builder_save(mut b: DocumentBuilder) -> Result<Vec<u8>> {
+pub fn builder_save(b: DocumentBuilder) -> Result<Vec<u8>> {
     crate::host::builder_fonts::set_building("save");
     crate::writer::take_lost_chars();
     let built = b.build();
@@ -3258,7 +3258,7 @@ pub fn builder_save(mut b: DocumentBuilder) -> Result<Vec<u8>> {
     built
 }
 /// Build the document and write the PDF to a positioned writer.
-pub fn builder_save_to_writer(mut b: DocumentBuilder, writer: &mut impl crate::host::positioned_write::PositionedWrite) -> Result<()> {
+pub fn builder_save_to_writer(b: DocumentBuilder, writer: &mut impl crate::host::positioned_write::PositionedWrite) -> Result<()> {
     crate::host::builder_fonts::set_building("save");
     crate::writer::take_lost_chars();
     let built = b.build_to_writer(writer);

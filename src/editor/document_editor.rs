@@ -1441,8 +1441,10 @@ pub struct ImageInfo {
 }
 
 /// Modification to apply to an image.
+// ── pdf_manipulator patch: images a page draws through forms ──
 #[derive(Debug, Clone)]
-struct ImageModification {
+pub(crate) struct ImageModification {
+// ── end pdf_manipulator patch ──
     /// New x position (if Some, changes position)
     x: Option<f32>,
     /// New y position (if Some, changes position)

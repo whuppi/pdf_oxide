@@ -149,11 +149,13 @@ impl<K: Eq + Hash + Clone, V: Clone> JournalMap<K, V> {
         self.map.values_mut()
     }
 
+    #[cfg(test)]
     pub(crate) fn iter_mut(&mut self) -> std::collections::hash_map::IterMut<'_, K, V> {
         self.record_all();
         self.map.iter_mut()
     }
 
+    #[cfg(test)]
     pub(crate) fn retain(&mut self, keep: impl FnMut(&K, &mut V) -> bool) {
         self.record_all();
         self.map.retain(keep);
@@ -230,6 +232,7 @@ impl<T: Eq + Hash + Clone> JournalSet<T> {
         self.set.insert(value)
     }
 
+    #[cfg(test)]
     pub(crate) fn remove<Q>(&mut self, value: &Q) -> bool
     where
         T: Borrow<Q>,
@@ -241,6 +244,7 @@ impl<T: Eq + Hash + Clone> JournalSet<T> {
         self.set.remove(value)
     }
 
+    #[cfg(test)]
     pub(crate) fn clear(&mut self) {
         if self.before.is_some() {
             let all: Vec<T> = self.set.iter().cloned().collect();
