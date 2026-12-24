@@ -335,7 +335,7 @@ impl DocumentEditor {
         let staged = self.stage_nested_copies(&walked, &edits);
         self.nested_image_edits.insert(source_page, edits);
         staged?;
-        self.is_modified = true;
+        self.edit.record_edit();
         Ok(())
     }
 

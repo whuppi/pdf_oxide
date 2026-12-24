@@ -86,6 +86,7 @@
 //! ```
 
 mod document_editor;
+pub(crate) mod edit_state;
 pub mod dom;
 pub mod form_fields;
 pub mod resource_manager;

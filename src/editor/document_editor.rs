@@ -3,6 +3,7 @@
 //! Provides the DocumentEditor type for modifying PDF documents.
 
 use crate::document::PdfDocument;
+use crate::editor::edit_state::{EditState, FlattenReading, Seen};
 use crate::editor::form_fields::FormFieldWrapper;
 use crate::editor::resource_manager::ResourceManager;
 use crate::elements::{ContentElement, StructureElement};
@@ -927,7 +928,7 @@ pub struct DocumentEditor {
     /// Number of pages in original document
     original_page_count: usize,
     /// Track if document has been modified
-    is_modified: bool,
+    edit: EditState,
     /// Modified page content (page_index → new structure, full replacement)
     modified_content: JournalMap<usize, StructureElement>,
     /// Overlay additions for source-loaded pages (source_page_index → new elements).
@@ -1101,7 +1102,7 @@ impl DocumentEditor {
             modified_info: _,
             page_order: _,
             original_page_count: _,
-            is_modified: _,
+            edit: _,
             modified_content: _,
             overlay_additions: _,
             resource_manager: _,
@@ -1144,7 +1145,7 @@ impl DocumentEditor {
             ("modified_info", IncrementalClass::Carried.name(), "written as the append's /Info object (build_info_object)"),
             ("page_order", IncrementalClass::Refused.name(), "'pages were removed or reordered' (the identity check)"),
             ("original_page_count", IncrementalClass::Source.name(), "the page count at open; the identity check compares against it"),
-            ("is_modified", IncrementalClass::Cache.name(), "a dirty flag; the append writes what is staged, not this flag"),
+            ("edit", IncrementalClass::Cache.name(), "a dirty flag and a reading for the save; the append writes what is staged"),
             ("modified_content", IncrementalClass::Refused.name(), "'page content was drawn, erased or rebuilt'"),
             ("overlay_additions", IncrementalClass::Refused.name(), "'page content was drawn, erased or rebuilt'; no editor call stages it today"),
             ("resource_manager", IncrementalClass::Cache.name(), "names resources for hand-built content; the save never reads it, and that content is staged in modified_content"),
@@ -1491,7 +1492,7 @@ impl DocumentEditor {
             modified_info: None,
             page_order,
             original_page_count: page_count,
-            is_modified: false,
+            edit: EditState::default(),
             modified_content: JournalMap::new(),
             overlay_additions: JournalMap::new(),
             resource_manager: ResourceManager::new(),
@@ -1554,7 +1555,7 @@ impl DocumentEditor {
             modified_info: None,
             page_order,
             original_page_count: page_count,
-            is_modified: false,
+            edit: EditState::default(),
             modified_content: JournalMap::new(),
             overlay_additions: JournalMap::new(),
             resource_manager: ResourceManager::new(),
@@ -1621,7 +1622,7 @@ impl DocumentEditor {
             modified_info: None,
             page_order,
             original_page_count: page_count,
-            is_modified: false,
+            edit: EditState::default(),
             modified_content: JournalMap::new(),
             overlay_additions: JournalMap::new(),
             resource_manager: ResourceManager::new(),
@@ -1732,7 +1733,7 @@ impl DocumentEditor {
     /// Stage a new or modified object (accessible to sibling crate modules).
     pub(crate) fn insert_modified(&mut self, id: u32, obj: Object) {
         self.modified_objects.insert(id, obj);
-        self.is_modified = true;
+        self.edit.record_edit();
     }
 
     /// Look up a staged object by ID (accessible to sibling crate modules).
@@ -1750,7 +1751,7 @@ impl DocumentEditor {
     /// Serialise all staged changes to bytes, re-parse, and reset staging state
     /// so that subsequent reads (e.g. from the validator) see the mutations.
     pub(crate) fn commit_in_place(&mut self) -> Result<()> {
-        if !self.is_modified {
+        if !self.edit.is_modified() {
             return Ok(());
         }
         let new_bytes = self.save_to_bytes()?;
@@ -1761,7 +1762,7 @@ impl DocumentEditor {
         self.modified_objects.clear();
         self.new_objects.clear();
         self.next_object_id = Self::find_max_object_id(&self.source) + 1;
-        self.is_modified = false;
+        self.edit.saved();
         Ok(())
     }
 
@@ -1822,7 +1823,7 @@ impl DocumentEditor {
             next_object_id,
             modified_info,
             page_order,
-            is_modified,
+            edit,
             modified_content,
             overlay_additions,
             resource_manager,
@@ -1877,7 +1878,7 @@ impl DocumentEditor {
             next_object_id: *next_object_id,
             modified_info: modified_info.clone(),
             page_order: page_order.clone(),
-            is_modified: *is_modified,
+            is_modified: edit.is_modified(),
             resource_manager: resource_manager.clone(),
             structure_modified: *structure_modified,
             remove_acroform: *remove_acroform,
@@ -1903,7 +1904,7 @@ impl DocumentEditor {
         self.next_object_id = checkpoint.next_object_id;
         self.modified_info = checkpoint.modified_info;
         self.page_order = checkpoint.page_order;
-        self.is_modified = checkpoint.is_modified;
+        self.edit.restore(checkpoint.is_modified);
         self.resource_manager = checkpoint.resource_manager;
         self.structure_modified = checkpoint.structure_modified;
         self.remove_acroform = checkpoint.remove_acroform;
@@ -1957,6 +1958,7 @@ impl DocumentEditor {
         self.modified_objects.clear();
         self.new_objects.clear();
         self.next_object_id = Self::find_max_object_id(&self.source) + 1;
+        self.edit.forget_reading();
         // is_modified stays false: the source already holds the new bytes and
         // no objects are staged, so commit_in_place() would be a no-op anyway.
         // Subsequent insert_modified/alloc calls will flip it back to true.
@@ -2018,12 +2020,23 @@ impl DocumentEditor {
     }
 
     /// Check if the document has unsaved changes.
+    #[cfg(test)]
+    pub(crate) fn has_flatten_reading(&self) -> bool {
+        self.edit.has_reading()
+    }
+
     pub fn is_modified(&self) -> bool {
-        self.is_modified
+        self.edit.is_modified()
     }
 
     // ── pdf_manipulator patch: internal state accessors for dispatch ──
-    pub fn set_modified(&mut self, v: bool) { self.is_modified = v; }
+    pub fn set_modified(&mut self, v: bool) {
+        if v {
+            self.edit.record_edit();
+        } else {
+            self.edit.saved();
+        }
+    }
     /// The source index of every source page in the output, in output order.
     pub fn page_order_visible(&self) -> Vec<i32> {
         self.page_order
@@ -2060,10 +2073,11 @@ impl DocumentEditor {
             })?);
         }
         let saved_order = std::mem::replace(&mut self.page_order, selected);
-        let saved_is_modified = std::mem::replace(&mut self.is_modified, true);
+        let saved_is_modified = self.edit.is_modified();
+        self.edit.record_edit();
         let result = f(self);
         self.page_order = saved_order;
-        self.is_modified = saved_is_modified;
+        self.edit.restore(saved_is_modified);
         Ok(result)
     }
     pub(crate) fn modified_objects_mut(&mut self) -> &mut JournalMap<u32, Object> { &mut self.modified_objects }
@@ -2115,7 +2129,7 @@ impl DocumentEditor {
         if let Some(ref mut info) = self.modified_info {
             info.title = Some(title);
         }
-        self.is_modified = true;
+        self.edit.record_edit();
     }
 
     /// Get the document author.
@@ -2133,7 +2147,7 @@ impl DocumentEditor {
         if let Some(ref mut info) = self.modified_info {
             info.author = Some(author);
         }
-        self.is_modified = true;
+        self.edit.record_edit();
     }
 
     /// Get the document subject.
@@ -2151,7 +2165,7 @@ impl DocumentEditor {
         if let Some(ref mut info) = self.modified_info {
             info.subject = Some(subject);
         }
-        self.is_modified = true;
+        self.edit.record_edit();
     }
 
     /// Get the document keywords.
@@ -2169,7 +2183,7 @@ impl DocumentEditor {
         if let Some(ref mut info) = self.modified_info {
             info.keywords = Some(keywords);
         }
-        self.is_modified = true;
+        self.edit.record_edit();
     }
 
     /// Get the document producer (tool that produced the PDF).
@@ -2187,7 +2201,7 @@ impl DocumentEditor {
         if let Some(ref mut info) = self.modified_info {
             info.producer = Some(producer);
         }
-        self.is_modified = true;
+        self.edit.record_edit();
     }
 
     /// Get the raw PDF creation-date string (e.g. `D:20260421120000Z`).
@@ -2206,7 +2220,7 @@ impl DocumentEditor {
         if let Some(ref mut info) = self.modified_info {
             info.creation_date = Some(date);
         }
-        self.is_modified = true;
+        self.edit.record_edit();
     }
 
     // === Page operations ===
@@ -2434,7 +2448,7 @@ impl DocumentEditor {
         // ── pdf_manipulator patch: merged pages are selected like any other ──
         self.page_order = pages.iter().map(|&i| self.page_order[i]).collect();
         // ── end pdf_manipulator patch ──
-        self.is_modified = true;
+        self.edit.record_edit();
         Ok(())
     }
 
@@ -2634,7 +2648,7 @@ impl DocumentEditor {
         self.merged_sources.push(merged);
         self.page_order
             .extend((first_merged..first_merged + pages.len()).map(PageSlot::merged));
-        self.is_modified = true;
+        self.edit.record_edit();
         Ok(pages.len())
     }
 
@@ -5477,6 +5491,10 @@ impl DocumentEditor {
             generate_file_id, Algorithm, EncryptDictBuilder, EncryptionWriteHandler,
         };
 
+        // ── pdf_manipulator patch: what the flatten calls read, out of the way of what this save stages ──
+        let reading = self.edit.take_reading();
+        // ── end pdf_manipulator patch ──
+
         // ── pdf_manipulator patch: the AcroForm is read once for every widget this save draws ──
         let acro_form = if self.flatten_forms_pages.is_empty() && self.flatten_annotations_pages.is_empty() {
             AcroForm::default()
@@ -6176,7 +6194,7 @@ impl DocumentEditor {
 
         // ── pdf_manipulator patch: the AcroForm keeps the fields a flatten leaves ──
         if let Some(catalog_dict) = catalog_obj.as_dict() {
-            if let Some(acroform) = self.acroform_after_flatten(catalog_dict)? {
+            if let Some(acroform) = self.acroform_after_flatten(catalog_dict, &reading)? {
                 let mut new_catalog = catalog_dict.clone();
                 match acroform {
                     Some(acroform) => new_catalog.insert("AcroForm".to_string(), acroform),
@@ -6390,7 +6408,7 @@ impl DocumentEditor {
                                 let annotation_flat = if flat_redacted {
                                     Flattened::default()
                                 } else {
-                                    self.get_annotation_appearances(source_page_index, &acro_form)?
+                                    self.get_annotation_appearances(source_page_index, &acro_form, &reading)?
                                 };
                                 let form_flat = if !flat_redacted
                                     && self.flatten_forms_pages.contains(&source_page_index)
@@ -8723,7 +8741,7 @@ impl DocumentEditor {
             write!(writer, "startxref\n{}\n%%EOF\n", xref_offset)?;
 
             writer.flush()?;
-            self.is_modified = false;
+            self.edit.saved();
             return Ok(());
         }
         // ── end pdf_manipulator patch ──
@@ -8797,7 +8815,7 @@ impl DocumentEditor {
         write!(writer, "%%EOF\n")?;
 
         writer.flush()?;
-        self.is_modified = false;
+        self.edit.saved();
 
 
         Ok(())
@@ -8851,7 +8869,7 @@ impl DocumentEditor {
         let source_index = self.source_page_for(page_index, "setting page content")?;
         self.modified_content.insert(source_index, content);
         self.structure_modified = true;
-        self.is_modified = true;
+        self.edit.record_edit();
         Ok(())
     }
 
@@ -8989,7 +9007,7 @@ impl DocumentEditor {
             //
             // Always mark as modified so callers that check `is_modified()` after
             // `save_page()` continue to see the expected true value.
-            self.is_modified = true;
+            self.edit.record_edit();
             let added: Vec<ContentElement> = page.added_children().to_vec();
             // `save_page()` can legitimately be called more than once for the same
             // page (e.g. one add_text() + save_page_from_editor() per inserted
@@ -9037,7 +9055,7 @@ impl DocumentEditor {
         // Save annotations if they were modified
         if annotations_modified {
             self.modified_annotations.insert(page_index, annotations);
-            self.is_modified = true;
+            self.edit.record_edit();
         }
 
         Ok(())
@@ -9076,7 +9094,7 @@ impl DocumentEditor {
                     .collect()
             })
             .push(wrapper);
-        self.is_modified = true;
+        self.edit.record_edit();
         Ok(())
     }
 
@@ -9186,7 +9204,7 @@ impl DocumentEditor {
         let props = self.page_props_mut(index);
         props.rotation = Some(degrees);
 
-        self.is_modified = true;
+        self.edit.record_edit();
         Ok(())
     }
 
@@ -9330,7 +9348,7 @@ impl DocumentEditor {
         let props = self.page_props_mut(index);
         props.media_box = Some(box_);
 
-        self.is_modified = true;
+        self.edit.record_edit();
         Ok(())
     }
 
@@ -9415,7 +9433,7 @@ impl DocumentEditor {
         props.crop_box_removed = false;
         // ── end pdf_manipulator patch ──
 
-        self.is_modified = true;
+        self.edit.record_edit();
         Ok(())
     }
 
@@ -9431,7 +9449,7 @@ impl DocumentEditor {
         props.crop_box = None;
         props.crop_box_removed = true;
 
-        self.is_modified = true;
+        self.edit.record_edit();
         Ok(())
     }
     // ── end pdf_manipulator patch ──
@@ -9484,7 +9502,7 @@ impl DocumentEditor {
         let regions = self.erase_regions.entry(source_page).or_default();
         regions.push(rect);
 
-        self.is_modified = true;
+        self.edit.record_edit();
         Ok(())
     }
 
@@ -9498,7 +9516,7 @@ impl DocumentEditor {
         let regions = self.erase_regions.entry(source_page).or_default();
         regions.extend_from_slice(rects);
 
-        self.is_modified = true;
+        self.edit.record_edit();
         Ok(())
     }
 
@@ -9571,7 +9589,7 @@ impl DocumentEditor {
 
         let (source_page, page_ref) = self.source_page(page, "flattening annotations")?;
         self.mark_annotations_for_flatten(source_page, page_ref)?;
-        self.is_modified = true;
+        self.edit.record_edit();
         Ok(())
     }
 
@@ -9596,7 +9614,7 @@ impl DocumentEditor {
             }
         }
         // ── end pdf_manipulator patch ──
-        self.is_modified = true;
+        self.edit.record_edit();
         Ok(())
     }
 
@@ -9725,7 +9743,7 @@ impl DocumentEditor {
 
         let source_page = self.source_page_for(page, "flattening forms")?;
         self.flatten_forms_pages.insert(source_page);
-        self.is_modified = true;
+        self.edit.record_edit();
         Ok(())
     }
 
@@ -9754,7 +9772,7 @@ impl DocumentEditor {
         self.flatten_forms_pages.extend(keys);
         // ── end pdf_manipulator patch ──
         self.remove_acroform = true;
-        self.is_modified = true;
+        self.edit.record_edit();
         Ok(())
     }
 
@@ -9779,9 +9797,21 @@ impl DocumentEditor {
 
     // ── pdf_manipulator patch: the AcroForm keeps the fields a flatten leaves ──
     /// The widgets the pending flattens take off their pages.
-    fn flattened_widgets(&self) -> Result<HashSet<u32>> {
+    fn flattened_widgets(&self, reading: &FlattenReading) -> Result<HashSet<u32>> {
         let mut pages: HashSet<usize> = self.flatten_forms_pages.iter().copied().collect();
         pages.extend(self.flatten_annotations_pages.keys().copied());
+        // What the flatten calls read serves when it covers every page: a
+        // form flatten's widgets for a page it covers, else an annotation's.
+        let read = |page: &usize| {
+            if self.flatten_forms_pages.contains(page) {
+                reading.form_pages.contains(page)
+            } else {
+                reading.annotation_pages.contains(page)
+            }
+        };
+        if pages.iter().all(read) {
+            return Ok(reading.widgets.clone());
+        }
         let mut widgets = HashSet::new();
         for page in pages {
             crate::cancel::poll()?;
@@ -9820,11 +9850,16 @@ impl DocumentEditor {
     fn acroform_after_flatten(
         &mut self,
         catalog_dict: &HashMap<String, Object>,
+        reading: &FlattenReading,
     ) -> Result<Option<Option<Object>>> {
         if self.flatten_forms_pages.is_empty() && self.flatten_annotations_pages.is_empty() {
             return Ok(None);
         }
-        let removed = self.flattened_widgets()?;
+        // Without a form no field list changes, whatever leaves the pages.
+        if !catalog_dict.contains_key("AcroForm") {
+            return Ok(None);
+        }
+        let removed = self.flattened_widgets(reading)?;
         if removed.is_empty() && !self.remove_acroform {
             return Ok(None);
         }
@@ -10056,7 +10091,7 @@ impl DocumentEditor {
     pub fn embed_file(&mut self, name: &str, data: Vec<u8>) -> Result<()> {
         let file = crate::writer::EmbeddedFile::new(name, data);
         self.embedded_files.push(file);
-        self.is_modified = true;
+        self.edit.record_edit();
         Ok(())
     }
 
@@ -10067,7 +10102,7 @@ impl DocumentEditor {
     /// * `file` - The embedded file configuration
     pub fn embed_file_with_options(&mut self, file: crate::writer::EmbeddedFile) -> Result<()> {
         self.embedded_files.push(file);
-        self.is_modified = true;
+        self.edit.record_edit();
         Ok(())
     }
 
@@ -10399,7 +10434,7 @@ impl DocumentEditor {
         }
 
         // Mark document as modified
-        self.is_modified = true;
+        self.edit.record_edit();
         self.acroform_modified = true;
 
         // Store in modified fields
@@ -10461,7 +10496,7 @@ impl DocumentEditor {
         let wrapper = FormFieldWrapper::from_parent_config(&config);
 
         // Mark document as modified
-        self.is_modified = true;
+        self.edit.record_edit();
         self.acroform_modified = true;
 
         // Store in modified fields
@@ -10535,7 +10570,7 @@ impl DocumentEditor {
         }
 
         // Mark document as modified
-        self.is_modified = true;
+        self.edit.record_edit();
         self.acroform_modified = true;
 
         // Store in modified fields
@@ -10663,7 +10698,7 @@ impl DocumentEditor {
         // Check if we already have a wrapper for this field
         if let Some(wrapper) = self.modified_form_fields.get_mut(name) {
             wrapper.set_value(value);
-            self.is_modified = true;
+            self.edit.record_edit();
             self.acroform_modified = true;
             return Ok(());
         }
@@ -10675,7 +10710,7 @@ impl DocumentEditor {
             wrapper.set_value(value);
 
             self.modified_form_fields.insert(name.to_string(), wrapper);
-            self.is_modified = true;
+            self.edit.record_edit();
             self.acroform_modified = true;
             return Ok(());
         }
@@ -10716,7 +10751,7 @@ impl DocumentEditor {
         // Add to deleted set
         self.deleted_form_fields.insert(name.to_string());
 
-        self.is_modified = true;
+        self.edit.record_edit();
         self.acroform_modified = true;
 
         Ok(())
@@ -10927,7 +10962,7 @@ impl DocumentEditor {
         // Check if we already have a wrapper for this field
         if let Some(wrapper) = self.modified_form_fields.get_mut(name) {
             modify_fn(wrapper);
-            self.is_modified = true;
+            self.edit.record_edit();
             self.acroform_modified = true;
             return Ok(());
         }
@@ -10942,7 +10977,7 @@ impl DocumentEditor {
             modify_fn(&mut wrapper);
 
             self.modified_form_fields.insert(name.to_string(), wrapper);
-            self.is_modified = true;
+            self.edit.record_edit();
             self.acroform_modified = true;
             return Ok(());
         }
@@ -11253,6 +11288,67 @@ impl DocumentEditor {
             || self.modified_button_state(annotation)?.is_some())
     }
 
+    /// What the save needs of `annotation`, which is not a widget: `None` where
+    /// it has to read the annotation again, as for an appearance written inside
+    /// the page.
+    fn seen(&self, annotation: &crate::annotations::Annotation) -> Option<Seen> {
+        match flatten_fate(&self.source, annotation) {
+            FlattenFate::Kept => Some(Seen::Kept),
+            FlattenFate::FollowsParent => Some(Seen::Popup {
+                parent: annotation
+                    .raw_dict
+                    .as_ref()
+                    .and_then(|d| d.get("Parent"))
+                    .and_then(|p| p.as_reference())
+                    .map(|r| r.id),
+            }),
+            FlattenFate::Drawn => {
+                let appearance = match self.normal_appearance(annotation) {
+                    Ok(Some((_, appearance))) => appearance?,
+                    Ok(None) => return Some(Seen::Kept),
+                    Err(_) => return None,
+                };
+                let rect = annotation.rect.unwrap_or([0.0, 0.0, 0.0, 0.0]);
+                Some(Seen::Form { appearance, rect: [rect[0] as f32, rect[1] as f32, rect[2] as f32, rect[3] as f32] })
+            },
+        }
+    }
+
+    /// The `/N` appearance `annotation` shows, with its reference when it is an
+    /// object of its own. `None` when it has none to draw.
+    fn normal_appearance(&self, annotation: &crate::annotations::Annotation) -> Result<Option<(Object, Option<ObjectRef>)>> {
+        let Some(raw_dict) = &annotation.raw_dict else {
+            return Ok(None);
+        };
+        // Get the /AP (appearance) dictionary
+        let ap_dict = match raw_dict.get("AP") {
+            Some(Object::Dictionary(d)) => d.clone(),
+            Some(Object::Reference(ap_ref)) => match self.staged_object(*ap_ref)? {
+                Object::Dictionary(d) => d,
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        // Get the /N (normal appearance) entry, a Form XObject or a dictionary
+        // of appearance states (a checkbox's /Yes and /Off)
+        let found = match ap_dict.get("N") {
+            Some(Object::Reference(r)) => (self.staged_object(*r)?, Some(*r)),
+            Some(Object::Dictionary(dict)) if dict.get("Type").and_then(|t| t.as_name()) == Some("XObject") => {
+                (Object::Dictionary(dict.clone()), None)
+            },
+            Some(Object::Dictionary(dict)) => {
+                let state = annotation.appearance_state.as_deref().unwrap_or("Off");
+                match dict.get(state) {
+                    Some(Object::Reference(r)) => (self.staged_object(*r)?, Some(*r)),
+                    Some(obj) => (obj.clone(), None),
+                    None => return Ok(None),
+                }
+            },
+            _ => return Ok(None),
+        };
+        Ok(Some(found))
+    }
+
     /// Fails as the save would when a widget that a pending flatten must
     /// rebuild cannot be drawn: with `op` in the error, and nothing kept of the
     /// look. `forms` checks the form flatten's pages, else the annotation
@@ -11266,8 +11362,16 @@ impl DocumentEditor {
         pages.sort_unstable();
         let form = self.source.acro_form();
         let warnings = self.flatten_warnings.len();
+        // What is read here the save draws from, so it is read as the save
+        // reads it: the staged object where one is staged.
+        let mut reading = FlattenReading::default();
         for page in pages {
             crate::cancel::poll()?;
+            if forms {
+                reading.form_pages.insert(page);
+            } else {
+                reading.annotation_pages.insert(page);
+            }
             self.source.clear_object_cache();
             let Ok(refs) = self.source.annotation_refs(page) else {
                 continue;
@@ -11281,14 +11385,24 @@ impl DocumentEditor {
                 {
                     continue;
                 }
-                let Ok(annotation) = self.source.parse_annotation(annotation_ref) else {
+                let Ok(annotation) = self
+                    .staged_object(annotation_ref)
+                    .and_then(|object| self.source.parse_annotation_object(&object))
+                else {
                     continue;
                 };
-                if annotation.subtype_enum != crate::annotation_types::AnnotationSubtype::Widget
-                    || !matches!(flatten_fate(&self.source, &annotation), FlattenFate::Drawn)
-                {
+                if annotation.subtype_enum != crate::annotation_types::AnnotationSubtype::Widget {
+                    if !forms {
+                        if let Some(seen) = self.seen(&annotation) {
+                            reading.annotations.insert(annotation_ref.id, seen);
+                        }
+                    }
                     continue;
                 }
+                if !matches!(flatten_fate(&self.source, &annotation), FlattenFate::Drawn) {
+                    continue;
+                }
+                reading.widgets.insert(annotation_ref.id);
                 let Some(raw_dict) = annotation.raw_dict.clone() else {
                     continue;
                 };
@@ -11310,6 +11424,7 @@ impl DocumentEditor {
             }
         }
         self.flatten_warnings.truncate(warnings);
+        self.edit.keep_reading(reading);
         Ok(())
     }
     // ── end pdf_manipulator patch ──
@@ -11889,7 +12004,12 @@ impl DocumentEditor {
     ///
     /// Returns a list of (content_bytes, bbox, resources) for each annotation
     /// that has an appearance stream.
-    fn get_annotation_appearances(&mut self, page: usize, form: &AcroForm) -> Result<Flattened> {
+    fn get_annotation_appearances(
+        &mut self,
+        page: usize,
+        form: &AcroForm,
+        reading: &FlattenReading,
+    ) -> Result<Flattened> {
         // ── pdf_manipulator patch: one annotation is held at a time ──
         let Some(scope) = self.flatten_annotations_pages.get(&page).cloned() else {
             return Ok(Flattened::default());
@@ -11904,80 +12024,52 @@ impl DocumentEditor {
         let mut popups: Vec<(u32, Option<u32>)> = Vec::new();
 
         for annotation_ref in annotation_refs.into_iter().filter(|r| scope.ids.contains(&r.id)) {
-            let Ok(annotation) = self
-                .staged_object(annotation_ref)
-                .and_then(|object| self.source.parse_annotation_object(&object))
-            else {
-                continue;
-            };
-            // ── end pdf_manipulator patch ──
-            // Skip annotations without a raw dictionary
-            let raw_dict = match &annotation.raw_dict {
-                Some(dict) => dict,
-                None => continue,
-            };
-
-            // ── pdf_manipulator patch: what stays, and a widget as a form flatten draws it ──
-            match flatten_fate(&self.source, &annotation) {
-                FlattenFate::Kept => continue,
-                FlattenFate::FollowsParent => {
-                    let parent = raw_dict.get("Parent").and_then(|p| p.as_reference());
-                    popups.push((annotation_ref.id, parent.map(|r| r.id)));
+            let (appearance_obj, appearance_ref, annot_rect) = match reading.annotations.get(&annotation_ref.id) {
+                Some(Seen::Kept) => continue,
+                Some(&Seen::Popup { parent }) => {
+                    popups.push((annotation_ref.id, parent));
                     continue;
                 },
-                FlattenFate::Drawn => {},
-            }
-            if annotation.subtype_enum == crate::annotation_types::AnnotationSubtype::Widget {
-                if let Some(drawn) = self.widget_appearance(page, &annotation, &raw_dict.clone(), form)? {
-                    flat.appearances.push(drawn);
-                }
-                flat.removed.insert(annotation_ref.id);
-                continue;
-            }
-            // ── end pdf_manipulator patch ──
+                Some(&Seen::Form { appearance, rect }) => (self.staged_object(appearance)?, Some(appearance), rect),
+                None => {
+                    let Ok(annotation) = self
+                        .staged_object(annotation_ref)
+                        .and_then(|object| self.source.parse_annotation_object(&object))
+                    else {
+                        continue;
+                    };
+                    // ── end pdf_manipulator patch ──
+                    // Skip annotations without a raw dictionary
+                    let raw_dict = match &annotation.raw_dict {
+                        Some(dict) => dict,
+                        None => continue,
+                    };
 
-            // Get the /AP (appearance) dictionary
-            let ap_dict = match raw_dict.get("AP") {
-                Some(Object::Dictionary(d)) => d.clone(),
-                Some(Object::Reference(ap_ref)) => match self.staged_object(*ap_ref)? {
-                    Object::Dictionary(d) => d,
-                    _ => continue,
-                },
-                _ => continue,
-            };
-
-            // Get the /N (normal appearance) entry
-            let normal_appearance = match ap_dict.get("N") {
-                Some(obj) => obj.clone(),
-                None => continue,
-            };
-
-            // The normal appearance can be:
-            // 1. A reference to a Form XObject
-            // 2. A dictionary of appearance states (e.g., for checkboxes: /Yes, /Off)
-            let (appearance_obj, appearance_ref) = match normal_appearance {
-                Object::Reference(ref_obj) => {
-                    let obj = self.staged_object(ref_obj)?;
-                    (obj, Some(ref_obj))
-                },
-                Object::Dictionary(ref dict) => {
-                    // Check if this is a Form XObject or a state dictionary
-                    if dict.get("Type").and_then(|t| t.as_name()) == Some("XObject") {
-                        (Object::Dictionary(dict.clone()), None)
-                    } else {
-                        // This is a state dictionary - get the current appearance state
-                        let state = annotation.appearance_state.as_deref().unwrap_or("Off");
-                        match dict.get(state) {
-                            Some(Object::Reference(ref_obj)) => {
-                                let obj = self.staged_object(*ref_obj)?;
-                                (obj, Some(*ref_obj))
-                            },
-                            Some(obj) => (obj.clone(), None),
-                            None => continue,
-                        }
+                    // ── pdf_manipulator patch: what stays, and a widget as a form flatten draws it ──
+                    match flatten_fate(&self.source, &annotation) {
+                        FlattenFate::Kept => continue,
+                        FlattenFate::FollowsParent => {
+                            let parent = raw_dict.get("Parent").and_then(|p| p.as_reference());
+                            popups.push((annotation_ref.id, parent.map(|r| r.id)));
+                            continue;
+                        },
+                        FlattenFate::Drawn => {},
                     }
+                    if annotation.subtype_enum == crate::annotation_types::AnnotationSubtype::Widget {
+                        if let Some(drawn) = self.widget_appearance(page, &annotation, &raw_dict.clone(), form)? {
+                            flat.appearances.push(drawn);
+                        }
+                        flat.removed.insert(annotation_ref.id);
+                        continue;
+                    }
+                    // ── end pdf_manipulator patch ──
+
+                    let Some((appearance_obj, appearance_ref)) = self.normal_appearance(&annotation)? else {
+                        continue;
+                    };
+                    let rect = annotation.rect.unwrap_or([0.0, 0.0, 0.0, 0.0]);
+                    (appearance_obj, appearance_ref, [rect[0] as f32, rect[1] as f32, rect[2] as f32, rect[3] as f32])
                 },
-                _ => continue,
             };
 
             // Extract the Form XObject properties
@@ -12032,15 +12124,6 @@ impl DocumentEditor {
 
             // Get Resources (optional)
             let resources = form_dict.get("Resources").cloned();
-
-            // Get the annotation's Rect (position on page)
-            let annot_rect = annotation.rect.unwrap_or([0.0, 0.0, 0.0, 0.0]);
-            let annot_rect = [
-                annot_rect[0] as f32,
-                annot_rect[1] as f32,
-                annot_rect[2] as f32,
-                annot_rect[3] as f32,
-            ];
 
             // ── pdf_manipulator patch: the appearance stream is carried as it is stored ──
             let stream_obj = match appearance_ref {
@@ -12201,7 +12284,7 @@ impl DocumentEditor {
         self.redaction_regions.entry(source_page).or_default().push(
             crate::redaction::RedactionRegion::from_rect(rect[0], rect[1], rect[2], rect[3], fill),
         );
-        self.is_modified = true;
+        self.edit.record_edit();
         Ok(())
     }
 
@@ -12405,7 +12488,7 @@ impl DocumentEditor {
             total.xobjects_specialized += rep.xobjects_specialized;
         }
         // ── end pdf_manipulator patch ──
-        self.is_modified = true;
+        self.edit.record_edit();
         Ok(total)
     }
 
@@ -12621,7 +12704,7 @@ impl DocumentEditor {
         self.redacted_orphan_ids.extend(plan.orphans);
         self.redacted_pages.insert(src, plan.page);
         self.apply_redactions_pages.insert(src);
-        self.is_modified = true;
+        self.edit.record_edit();
         plan.report
     }
 
@@ -12658,7 +12741,7 @@ impl DocumentEditor {
         }
         let plan = self.plan_destruction(src, &rs, opts, cancel)?;
         let report = self.record_destruction(src, plan);
-        self.is_modified = true;
+        self.edit.record_edit();
         Ok(report)
     }
 
@@ -12861,7 +12944,7 @@ impl DocumentEditor {
         }
 
         self.redacted_orphan_ids.extend(to_drop.iter().copied());
-        self.is_modified = true;
+        self.edit.record_edit();
 
         Ok(crate::redaction::RedactionReport {
             annotations_removed: counts.total(),
@@ -13127,7 +13210,7 @@ impl DocumentEditor {
         modification.x = Some(x);
         modification.y = Some(y);
 
-        self.is_modified = true;
+        self.edit.record_edit();
         Ok(())
     }
 
@@ -13169,7 +13252,7 @@ impl DocumentEditor {
         modification.width = Some(width);
         modification.height = Some(height);
 
-        self.is_modified = true;
+        self.edit.record_edit();
         Ok(())
     }
 
@@ -13207,7 +13290,7 @@ impl DocumentEditor {
             },
         );
 
-        self.is_modified = true;
+        self.edit.record_edit();
         Ok(())
     }
 
@@ -13324,7 +13407,7 @@ impl EditableDocument for DocumentEditor {
 
     fn set_info(&mut self, info: DocumentInfo) -> Result<()> {
         self.modified_info = Some(info);
-        self.is_modified = true;
+        self.edit.record_edit();
         Ok(())
     }
 
@@ -13404,7 +13487,7 @@ impl EditableDocument for DocumentEditor {
         self.page_order.remove(index);
         // ── end pdf_manipulator patch ──
 
-        self.is_modified = true;
+        self.edit.record_edit();
         Ok(())
     }
 
@@ -13421,7 +13504,7 @@ impl EditableDocument for DocumentEditor {
         let moved = self.page_order.remove(from);
         self.page_order.insert(to, moved);
         // ── end pdf_manipulator patch ──
-        self.is_modified = true;
+        self.edit.record_edit();
         Ok(())
     }
 
@@ -13437,7 +13520,7 @@ impl EditableDocument for DocumentEditor {
         // ── pdf_manipulator patch: a merged page is listed twice like a source page ──
         self.page_order.push(self.page_order[index]);
         // ── end pdf_manipulator patch ──
-        self.is_modified = true;
+        self.edit.record_edit();
 
         Ok(self.current_page_count() - 1)
     }

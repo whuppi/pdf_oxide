@@ -926,7 +926,7 @@ impl DocumentEditor {
                 added: Default::default(),
             };
             if annots {
-                let drawn = self.get_annotation_appearances(src, &acro_form)?;
+                let drawn = self.get_annotation_appearances(src, &acro_form, &Default::default())?;
                 flat.removed.extend(drawn.removed);
                 flat.added.extend(drawn.added);
                 self.push_flat_set(&mut flat, drawn.appearances, "FlatAnnot");

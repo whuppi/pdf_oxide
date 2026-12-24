@@ -241,6 +241,8 @@ impl PdfDocument {
     /// Parse the annotation that `annot_obj` is.
     pub(crate) fn parse_annotation_object(&self, annot_obj: &Object) -> Result<Annotation> {
         // ── end pdf_manipulator patch ──
+        #[cfg(test)]
+        self.annotation_parses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dict = annot_obj.as_dict().ok_or_else(|| {
             crate::error::Error::InvalidPdf("Annotation is not a dictionary".to_string())
         })?;
