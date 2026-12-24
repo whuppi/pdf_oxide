@@ -2,7 +2,7 @@
 """Builds the bundled ZapfDingbats face, src/compliance/fonts/PdfManipulatorDingbats-Regular.ttf.
 
     python3 tools/dingbats_face.py SYMBOLS2.ttf SYMBOLS.ttf ZapfDingbats.afm OUT.ttf
-    brotli -q 11 OUT.ttf -o src/compliance/fonts/PdfManipulatorDingbats-Regular.ttf.br
+    brotli -q 11 OUT.ttf -o src/compliance/fonts/PdfManipulatorDingbats-Regular.face
 
 SYMBOLS2 is NotoSansSymbols2-Regular.ttf of release NotoSansSymbols2-v2.008 and
 SYMBOLS is NotoSansSymbols-Regular.ttf of release NotoSansSymbols-v2.003 (both

@@ -70,38 +70,38 @@ const fn face(
 /// Serif and Mono, so a line keeps its width. ZapfDingbats has its own face,
 /// built to its advances. The test below proves every row against its file.
 pub(crate) const CATALOGUE: [FaceInfo; 13] = [
-    face("Helvetica", "LiberationSans-Regular.ttf.br", "Liberation Sans", FaceClass::Sans, (false, false), 169061, "085d296741389387c1c384832082d2496f13ff693dc6e0dfd56508bd9f07dc37"),
-    face("Helvetica-Bold", "LiberationSans-Bold.ttf.br", "Liberation Sans", FaceClass::Sans, (true, false), 170316, "8d97bd03eb3bdca6c17ac608f29bd3c2fcdb02fd0f040241b815f910d8203cfb"),
-    face("Helvetica-Oblique", "LiberationSans-Italic.ttf.br", "Liberation Sans", FaceClass::Sans, (false, true), 176566, "9b228f0a1567282ec76daad35e5740541d1c2eae056f9669a5136eade1ef517c"),
-    face("Helvetica-BoldOblique", "LiberationSans-BoldItalic.ttf.br", "Liberation Sans", FaceClass::Sans, (true, true), 174207, "c020065b0b1c336dd977b82f4bcd8fb8e003a0d86186d2dec6db8d8f48b9362d"),
-    face("Times-Roman", "LiberationSerif-Regular.ttf.br", "Liberation Serif", FaceClass::Serif, (false, false), 173370, "10176ab87a37bd407757170b42e7aff40bd383f2ed18e6db18132888beca1616"),
-    face("Times-Bold", "LiberationSerif-Bold.ttf.br", "Liberation Serif", FaceClass::Serif, (true, false), 166862, "a65c99fe3b7e2b1fd91981f372e695200132a5015221707cf207120988e5ba20"),
-    face("Times-Italic", "LiberationSerif-Italic.ttf.br", "Liberation Serif", FaceClass::Serif, (false, true), 175187, "bf9c68c97c3c5ad4bbbf6ed28873182dde8fdd95e0900550e5eb366f94788481"),
-    face("Times-BoldItalic", "LiberationSerif-BoldItalic.ttf.br", "Liberation Serif", FaceClass::Serif, (true, true), 175277, "f530f5b17b5cfde833c8356715be9345d1f728eb1087a2411069153be7cd4fd4"),
-    face("Courier", "LiberationMono-Regular.ttf.br", "Liberation Mono", FaceClass::Mono, (false, false), 147255, "49770ba3234d7e7f5c4efc8e5eb791a9b904cf56b9f1f931216794f5673d6218"),
-    face("Courier-Bold", "LiberationMono-Bold.ttf.br", "Liberation Mono", FaceClass::Mono, (true, false), 144696, "c396ad2f46a248f3010acc94ae1d5cc99a5a263f52eab3e4e05e54a84c2d1c5f"),
-    face("Courier-Oblique", "LiberationMono-Italic.ttf.br", "Liberation Mono", FaceClass::Mono, (false, true), 137044, "303f9584c503e795fce6611fdae0d052710f927840cd8d0adf52a348d8d9dcb5"),
-    face("Courier-BoldOblique", "LiberationMono-BoldItalic.ttf.br", "Liberation Mono", FaceClass::Mono, (true, true), 139423, "3d8b370b3cd2bcbd09b2ae4231ebec9f9973ee3321be392b5e02b767da3bd02b"),
-    face("ZapfDingbats", "PdfManipulatorDingbats-Regular.ttf.br", "PdfManipulator Dingbats", FaceClass::Dingbats, (false, false), 22764, "c21ee96e3a0a9732324ba65cc3fa787e192478c39fc98080650679df49d95b3d"),
+    face("Helvetica", "LiberationSans-Regular.face", "Liberation Sans", FaceClass::Sans, (false, false), 169061, "085d296741389387c1c384832082d2496f13ff693dc6e0dfd56508bd9f07dc37"),
+    face("Helvetica-Bold", "LiberationSans-Bold.face", "Liberation Sans", FaceClass::Sans, (true, false), 170316, "8d97bd03eb3bdca6c17ac608f29bd3c2fcdb02fd0f040241b815f910d8203cfb"),
+    face("Helvetica-Oblique", "LiberationSans-Italic.face", "Liberation Sans", FaceClass::Sans, (false, true), 176566, "9b228f0a1567282ec76daad35e5740541d1c2eae056f9669a5136eade1ef517c"),
+    face("Helvetica-BoldOblique", "LiberationSans-BoldItalic.face", "Liberation Sans", FaceClass::Sans, (true, true), 174207, "c020065b0b1c336dd977b82f4bcd8fb8e003a0d86186d2dec6db8d8f48b9362d"),
+    face("Times-Roman", "LiberationSerif-Regular.face", "Liberation Serif", FaceClass::Serif, (false, false), 173370, "10176ab87a37bd407757170b42e7aff40bd383f2ed18e6db18132888beca1616"),
+    face("Times-Bold", "LiberationSerif-Bold.face", "Liberation Serif", FaceClass::Serif, (true, false), 166862, "a65c99fe3b7e2b1fd91981f372e695200132a5015221707cf207120988e5ba20"),
+    face("Times-Italic", "LiberationSerif-Italic.face", "Liberation Serif", FaceClass::Serif, (false, true), 175187, "bf9c68c97c3c5ad4bbbf6ed28873182dde8fdd95e0900550e5eb366f94788481"),
+    face("Times-BoldItalic", "LiberationSerif-BoldItalic.face", "Liberation Serif", FaceClass::Serif, (true, true), 175277, "f530f5b17b5cfde833c8356715be9345d1f728eb1087a2411069153be7cd4fd4"),
+    face("Courier", "LiberationMono-Regular.face", "Liberation Mono", FaceClass::Mono, (false, false), 147255, "49770ba3234d7e7f5c4efc8e5eb791a9b904cf56b9f1f931216794f5673d6218"),
+    face("Courier-Bold", "LiberationMono-Bold.face", "Liberation Mono", FaceClass::Mono, (true, false), 144696, "c396ad2f46a248f3010acc94ae1d5cc99a5a263f52eab3e4e05e54a84c2d1c5f"),
+    face("Courier-Oblique", "LiberationMono-Italic.face", "Liberation Mono", FaceClass::Mono, (false, true), 137044, "303f9584c503e795fce6611fdae0d052710f927840cd8d0adf52a348d8d9dcb5"),
+    face("Courier-BoldOblique", "LiberationMono-BoldItalic.face", "Liberation Mono", FaceClass::Mono, (true, true), 139423, "3d8b370b3cd2bcbd09b2ae4231ebec9f9973ee3321be392b5e02b767da3bd02b"),
+    face("ZapfDingbats", "PdfManipulatorDingbats-Regular.face", "PdfManipulator Dingbats", FaceClass::Dingbats, (false, false), 22764, "c21ee96e3a0a9732324ba65cc3fa787e192478c39fc98080650679df49d95b3d"),
 ];
 
 /// The stored files of an engine outside the browser, in catalogue order. The
 /// browser engine (`wasm32-unknown-unknown`) has its files beside the worker.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 const STORED: [&[u8]; 13] = [
-    include_bytes!("../../compliance/fonts/LiberationSans-Regular.ttf.br"),
-    include_bytes!("../../compliance/fonts/LiberationSans-Bold.ttf.br"),
-    include_bytes!("../../compliance/fonts/LiberationSans-Italic.ttf.br"),
-    include_bytes!("../../compliance/fonts/LiberationSans-BoldItalic.ttf.br"),
-    include_bytes!("../../compliance/fonts/LiberationSerif-Regular.ttf.br"),
-    include_bytes!("../../compliance/fonts/LiberationSerif-Bold.ttf.br"),
-    include_bytes!("../../compliance/fonts/LiberationSerif-Italic.ttf.br"),
-    include_bytes!("../../compliance/fonts/LiberationSerif-BoldItalic.ttf.br"),
-    include_bytes!("../../compliance/fonts/LiberationMono-Regular.ttf.br"),
-    include_bytes!("../../compliance/fonts/LiberationMono-Bold.ttf.br"),
-    include_bytes!("../../compliance/fonts/LiberationMono-Italic.ttf.br"),
-    include_bytes!("../../compliance/fonts/LiberationMono-BoldItalic.ttf.br"),
-    include_bytes!("../../compliance/fonts/PdfManipulatorDingbats-Regular.ttf.br"),
+    include_bytes!("../../compliance/fonts/LiberationSans-Regular.face"),
+    include_bytes!("../../compliance/fonts/LiberationSans-Bold.face"),
+    include_bytes!("../../compliance/fonts/LiberationSans-Italic.face"),
+    include_bytes!("../../compliance/fonts/LiberationSans-BoldItalic.face"),
+    include_bytes!("../../compliance/fonts/LiberationSerif-Regular.face"),
+    include_bytes!("../../compliance/fonts/LiberationSerif-Bold.face"),
+    include_bytes!("../../compliance/fonts/LiberationSerif-Italic.face"),
+    include_bytes!("../../compliance/fonts/LiberationSerif-BoldItalic.face"),
+    include_bytes!("../../compliance/fonts/LiberationMono-Regular.face"),
+    include_bytes!("../../compliance/fonts/LiberationMono-Bold.face"),
+    include_bytes!("../../compliance/fonts/LiberationMono-Italic.face"),
+    include_bytes!("../../compliance/fonts/LiberationMono-BoldItalic.face"),
+    include_bytes!("../../compliance/fonts/PdfManipulatorDingbats-Regular.face"),
 ];
 
 /// The catalogue index of the standard text font `base_font` (a subset tag,
@@ -114,32 +114,41 @@ pub(crate) fn index_of(base_font: &str) -> Option<usize> {
 
 /// The stored (compressed) file of the face at `index`. On web it is fetched
 /// from beside the worker and refused unless it is the catalogue's file.
-fn stored(index: usize) -> Option<Cow<'static, [u8]>> {
+fn stored(index: usize) -> Result<Cow<'static, [u8]>, &'static str> {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    return Some(Cow::Borrowed(STORED[index]));
+    return Ok(Cow::Borrowed(STORED[index]));
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
         use sha2::{Digest, Sha256};
         let info = &CATALOGUE[index];
-        let bytes = crate::host::wasm::js_faces::fetch(info.file)?;
+        let bytes = crate::host::wasm::js_faces::fetch(info.file).ok_or("it could not be fetched")?;
         let hex: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
         if bytes.len() != info.stored_bytes || hex != info.sha256 {
-            log::warn!("{}: not the file the catalogue lists", info.file);
-            return None;
+            return Err("it is not the file the engine was built with");
         }
-        Some(Cow::Owned(bytes))
+        Ok(Cow::Owned(bytes))
     }
 }
 
-/// The TrueType file of the face at `index`, decoded. `None` when the stored
-/// file is missing (web) or does not decode.
+/// The TrueType file of the face at `index`, decoded. A face that cannot be
+/// loaded ends the operation with an I/O error that names its file, never
+/// with a font reported as missing.
 fn decode(index: usize) -> Option<Vec<u8>> {
-    let stored = stored(index)?;
-    let mut face = Vec::new();
-    // The bytes are ours and proved at every build by the test below; a
-    // stream that does not decode is a face this build does not have.
-    brotli::Decompressor::new(&*stored, 4096).read_to_end(&mut face).ok()?;
-    Some(face)
+    let loaded = stored(index).and_then(|stored| {
+        let mut face = Vec::new();
+        brotli::Decompressor::new(&*stored, 4096)
+            .read_to_end(&mut face)
+            .map(|_| face)
+            .map_err(|_| "it does not decode")
+    });
+    match loaded {
+        Ok(face) => Some(face),
+        Err(why) => {
+            let file = CATALOGUE[index].file;
+            crate::host::bridge_api::fail_source(&format!("the font file fonts/{file} cannot be used: {why}"));
+            None
+        },
+    }
 }
 
 /// The bundled face of a standard font, by its `/BaseFont`
@@ -312,7 +321,7 @@ mod tests {
         let mut on_disk: Vec<String> = std::fs::read_dir(dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .filter(|n| n.ends_with(".br"))
+            .filter(|n| n.ends_with(".face"))
             .collect();
         on_disk.sort();
         let mut listed: Vec<String> = CATALOGUE.iter().map(|f| f.file.to_string()).collect();

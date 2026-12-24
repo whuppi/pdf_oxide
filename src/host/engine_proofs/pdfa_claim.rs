@@ -51,6 +51,20 @@ fn a_conversion_that_cannot_embed_a_font_stages_no_identification() {
     }
 }
 
+/// A file with a problem no font cures and a font with no face is refused,
+/// not reported as a missing font: a caller who added the font would still be
+/// refused.
+#[test]
+fn a_problem_no_font_cures_outranks_a_missing_font() {
+    let file = document(&[
+        "<< /Type /Font /Subtype /Type1 /BaseFont /BrandSans >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Symbol >>",
+    ]);
+    let mut editor = open_editor_from_bytes(&file, "pdfa_claim_both");
+    let refused = edit_convert_to_pdf_a(&mut editor, 2, &CancelCheck::none()).unwrap_err();
+    assert!(matches!(refused, crate::Error::PdfARefused(_)), "the conversion is refused: {refused:?}");
+}
+
 /// A file whose embedded file has no relationship to the document is marked
 /// at level 3, which allows embedded files but asks for the relationship and
 /// for the file to be listed in an `AF` array: the conversion stages the

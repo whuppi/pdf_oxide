@@ -305,7 +305,7 @@ mod database {
             source: fontdb::Source::Binary(Arc::new(LazyFace::new(index))),
             index: 0,
             families: vec![(info.family.to_string(), fontdb::Language::English_UnitedStates)],
-            post_script_name: info.file.trim_end_matches(".ttf.br").to_string(),
+            post_script_name: info.file.trim_end_matches(".face").to_string(),
             style: if info.italic { fontdb::Style::Italic } else { fontdb::Style::Normal },
             weight: fontdb::Weight(if info.bold { 700 } else { 400 }),
             stretch: fontdb::Stretch::Normal,

@@ -1667,7 +1667,10 @@ pub fn edit_convert_to_pdf_a(
     // its family; any other problem is listed.
     editor.undoable(|editor| {
         let result = converter.convert_with_editor(editor)?;
-        if let Some((font, fault)) = result.errors.iter().find_map(|e| e.font.as_ref()) {
+        // A problem no font cures outranks a font that needs a face: a caller
+        // who added the face would still be refused.
+        let fonts_alone = result.errors.iter().all(|e| e.font.is_some());
+        if let Some((font, fault)) = result.errors.iter().find_map(|e| e.font.as_ref()).filter(|_| fonts_alone) {
             use crate::compliance::FontFault;
             return Err(match fault {
                 FontFault::Missing => {
