@@ -42,6 +42,8 @@ fn parses(squares: usize) -> usize {
     editor.source().annotation_parses.load(Ordering::Relaxed) - before
 }
 
+/// A Dart battery sees the flattened file, not how often an annotation was
+/// parsed for it.
 #[test]
 fn a_flattened_annotation_is_parsed_once() {
     // The squares, and the one widget of the page: the call reads each once.
@@ -69,6 +71,9 @@ const EDITS: [(&str, Edit); 9] = [
     }),
 ];
 
+/// The reading is state inside the editor. A Dart battery would see a stale
+/// one only for an edit that changes what an annotation draws, and most of
+/// these change none today.
 #[test]
 fn every_edit_after_a_flatten_drops_what_it_read() {
     let mut kept = Vec::new();
@@ -84,6 +89,7 @@ fn every_edit_after_a_flatten_drops_what_it_read() {
     assert!(kept.is_empty(), "the reading survived: {kept:?}");
 }
 
+/// The same state, after an undo and after a save: no Dart call shows it.
 #[test]
 fn an_undone_edit_and_a_save_drop_what_was_read() {
     let mut editor = open_editor_from_bytes(&document(3), "flatten_reading");

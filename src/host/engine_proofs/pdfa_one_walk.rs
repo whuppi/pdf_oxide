@@ -40,6 +40,8 @@ fn walks(fonts: usize) -> usize {
     editor.source().content_walks.load(Ordering::Relaxed)
 }
 
+/// A Dart battery sees the converted file, which is the same however often the
+/// engine walked the document for it.
 #[test]
 fn a_conversion_walks_no_more_often_for_more_fonts() {
     let (one, four) = (walks(1), walks(4));
