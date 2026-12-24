@@ -244,7 +244,7 @@ impl ActionType {
             Self::RemovedActions => "actions",
             Self::RewrotePdfaIdentification => "identificationRewrite",
             Self::FixedGraphics => "graphics",
-            Self::FixedEmbeddedFile => "embeddedFile",
+            Self::FixedEmbeddedFile => "fileSpecification",
             Self::RewroteFile => "fileRewrite",
             Self::AddedLanguage => "language",
         }

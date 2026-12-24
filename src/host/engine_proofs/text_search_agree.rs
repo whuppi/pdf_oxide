@@ -113,6 +113,20 @@ fn search_case_and_whole_word_options() {
     assert_eq!(hits_in(&mut doc, "We", whole), 1);
 }
 
+/// A match of no characters is no hit, and whole word puts its edge on both
+/// ends of the expression, not on the first and last branch of an alternation.
+#[test]
+fn search_drops_empty_matches_and_groups_a_whole_word_expression() {
+    let bytes = page_with("BT /F1 12 Tf 20 250 Td (maybe) Tj ET\n", &[]);
+    let mut doc = open(bytes);
+    assert_eq!(hits_in(&mut doc, "z*", regex_mode()), 0);
+    let whole = SearchMode { whole_word: true, ..regex_mode() };
+    assert_eq!(hits_in(&mut doc, "mayb|zzz", whole), 0);
+    assert_eq!(hits_in(&mut doc, "zzz|aybe", whole), 0);
+    assert_eq!(hits_in(&mut doc, "maybe|zzz", whole), 1);
+    assert_eq!(hits_in(&mut doc, "(?x) maybe # a comment", whole), 1);
+}
+
 /// A text field's value is on the page, so a search finds it where
 /// `extract_text` returns it, the field having no appearance stream.
 #[test]

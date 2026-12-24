@@ -217,6 +217,10 @@ impl TextSearcher {
         for mat in regex.find_iter(&index.full_text) {
             let start = mat.start();
             let end = mat.end();
+            // A match of no characters is no hit.
+            if start == end {
+                continue;
+            }
             let matched_text = mat.as_str().to_string();
 
             // Find the spans that contain this match
@@ -250,6 +254,16 @@ impl TextSearcher {
         };
 
         if options.whole_word {
+            // A boundary asked of the whole expression needs a group, or an
+            // alternation puts it on the first branch and the last alone. A
+            // comment of an `x` expression eats the `)` unless a line ends it.
+            if !options.literal {
+                pattern_str = if Regex::new(&format!("(?:{pattern_str})")).is_ok() {
+                    format!("(?:{pattern_str})")
+                } else {
+                    format!("(?:{pattern_str}\n)")
+                };
+            }
             // ── pdf_manipulator patch: a literal that starts or ends on a symbol has no word edge there ──
             // `\b` needs a letter, digit or underscore on one side of the edge:
             // wrapped around `C++` or `$100` it would never match. A literal

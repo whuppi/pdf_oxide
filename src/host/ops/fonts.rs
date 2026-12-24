@@ -47,14 +47,50 @@ fn handle_configure_fonts(
             crate::host::font_env::install(env);
             ResponseWriter::ok().finish()
         },
-        Err(why) => ResponseWriter::error(&why),
+        Err(Refused::Request(why)) => ResponseWriter::error(&why),
+        Err(Refused::Unreadable(why)) => ResponseWriter::error_of(&crate::Error::Io(std::io::Error::other(why))),
+    }
+}
+
+/// Why a `configureFonts` request installs nothing.
+enum Refused {
+    /// The request itself does not hold together.
+    Request(String),
+    /// A font's bytes cannot be read as a font.
+    Unreadable(String),
+}
+
+impl From<&str> for Refused {
+    fn from(why: &str) -> Self {
+        Self::Request(why.into())
+    }
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Self {
+        Self::Request(why)
+    }
+}
+
+/// What the caller calls the font in `role` and style `slot`.
+fn face_name(role: i32, slot: i32, owner: i32, names: &[&str], fallbacks: usize) -> String {
+    let style = ["regular", "bold", "italic", "bold italic"].get(slot as usize).copied().unwrap_or("unknown");
+    match role {
+        STANDARD_SANS => format!("the {style} face of the standard sans fonts"),
+        STANDARD_SERIF => format!("the {style} face of the standard serif fonts"),
+        STANDARD_MONO => format!("the {style} face of the standard mono fonts"),
+        FAMILY => {
+            let family = usize::try_from(owner).ok().and_then(|o| names.get(o)).copied().unwrap_or_default();
+            format!("the {style} face of the family \"{family}\"")
+        },
+        _ => format!("fallback {}", fallbacks + 1),
     }
 }
 
 /// The env a `configureFonts` request names. `fonts` holds every font of the
 /// request one after the other; the parallel lists say where each one ends,
 /// what it is and which style slot it fills.
-fn configure_fonts(req: &Request<'_>, fonts: &[u8]) -> Result<FontEnv, String> {
+fn configure_fonts(req: &Request<'_>, fonts: &[u8]) -> Result<FontEnv, Refused> {
     let standard = req.get_str("standard").unwrap_or("bundled");
     let lengths = req.get_int_list("lengths").unwrap_or(&[]);
     let roles = req.get_int_list("roles").unwrap_or(&[]);
@@ -73,6 +109,12 @@ fn configure_fonts(req: &Request<'_>, fonts: &[u8]) -> Result<FontEnv, String> {
         let end = at.checked_add(len).filter(|e| *e <= fonts.len()).ok_or("a font runs past the bytes sent")?;
         let face: Arc<[u8]> = Arc::from(&fonts[at..end]);
         at = end;
+        if ttf_parser::Face::parse(&face, 0).is_err() {
+            return Err(Refused::Unreadable(format!(
+                "{} is not a font file",
+                face_name(roles[i], slots[i], owners[i], &names, fallbacks.len()),
+            )));
+        }
         let slot_of = |set: &mut FontSet, slot: i32| -> Result<(), String> {
             let into = match slot {
                 0 => &mut set.regular,
@@ -94,14 +136,14 @@ fn configure_fonts(req: &Request<'_>, fonts: &[u8]) -> Result<FontEnv, String> {
                 slot_of(&mut families[owner].1, slots[i])?;
             },
             FALLBACK => fallbacks.push(face),
-            other => return Err(format!("unknown font role {other}")),
+            other => return Err(format!("unknown font role {other}").into()),
         }
     }
     let standard = match standard {
         "bundled" => StandardFaces::Bundled,
         "none" => StandardFaces::None,
         "custom" => StandardFaces::Custom { sans, serif, mono },
-        other => return Err(format!("unknown standard faces '{other}' (expected bundled, none or custom)")),
+        other => return Err(format!("unknown standard faces '{other}' (expected bundled, none or custom)").into()),
     };
     Ok(FontEnv::new(standard, families, fallbacks))
 }
