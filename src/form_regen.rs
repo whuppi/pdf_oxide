@@ -281,6 +281,47 @@ impl PdfDocument {
     }
 }
 
+impl PdfDocument {
+    /// The characters that [`Self::regenerate_widget_appearance`] would write
+    /// as `?`: those of the text it draws for `annotation` that the `/DA`
+    /// font has no code for. With the font's `/DA` name.
+    pub(crate) fn undrawable_widget_text(&self, annotation: &Annotation) -> (String, String) {
+        use crate::annotation_types::WidgetFieldType;
+
+        let texts: Vec<String> = match annotation.field_type.as_ref() {
+            Some(WidgetFieldType::Text) | Some(WidgetFieldType::Button) => {
+                annotation.field_value.iter().cloned().collect()
+            },
+            Some(WidgetFieldType::Choice { selected, .. }) => {
+                let view = self.choice_view(annotation, selected.as_deref());
+                if view.combo || view.options.is_empty() {
+                    view.selected
+                        .first()
+                        .map(|value| {
+                            view.options
+                                .iter()
+                                .find(|o| &o.export == value)
+                                .map_or_else(|| value.clone(), |o| o.display.clone())
+                        })
+                        .into_iter()
+                        .collect()
+                } else {
+                    view.options.into_iter().map(|o| o.display).collect()
+                }
+            },
+            _ => Vec::new(),
+        };
+        let mut missing = String::new();
+        for c in texts.iter().flat_map(|text| text.chars()) {
+            if crate::writer::form_fields::win_ansi_byte(c).is_none() && !missing.contains(c) {
+                missing.push(c);
+            }
+        }
+        let (da_font, _, _) = Self::parse_da(&self.effective_da(annotation).unwrap_or_default());
+        (missing, da_font)
+    }
+}
+
 /// What a choice widget shows: the field's options, the export values its
 /// value selects, whether it is a combo box and the first row a list box draws.
 struct ChoiceView {

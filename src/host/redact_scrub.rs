@@ -918,14 +918,22 @@ impl DocumentEditor {
             if !annots && !widgets && !had {
                 continue;
             }
-            let mut flat = FlatPage { sets: Vec::new(), overlay: Vec::new() };
+            let mut flat = FlatPage {
+                sets: Vec::new(),
+                overlay: Vec::new(),
+                removed: Default::default(),
+                added: Default::default(),
+            };
             if annots {
-                let appearances = self.get_annotation_appearances(src)?;
-                self.push_flat_set(&mut flat, appearances, "FlatAnnot", false);
+                let drawn = self.get_annotation_appearances(src)?;
+                flat.removed.extend(drawn.removed);
+                flat.added.extend(drawn.added);
+                self.push_flat_set(&mut flat, drawn.appearances, "FlatAnnot");
             }
             if widgets {
-                let appearances = self.get_widget_appearances(src)?;
-                self.push_flat_set(&mut flat, appearances, "FlatForm", true);
+                let drawn = self.get_widget_appearances(src)?;
+                flat.removed.extend(drawn.removed);
+                self.push_flat_set(&mut flat, drawn.appearances, "FlatForm");
             }
             let flat = (!flat.sets.is_empty()).then_some(flat);
             let outcome = {
@@ -970,7 +978,6 @@ impl DocumentEditor {
         flat: &mut FlatPage,
         #[allow(unused_mut)] mut appearances: Vec<AnnotationAppearance>,
         stem: &str,
-        widgets: bool,
     ) {
         if appearances.is_empty() {
             return;
@@ -985,7 +992,7 @@ impl DocumentEditor {
             .collect();
         let names: Vec<String> = xobjects.iter().map(|(_, name)| name.clone()).collect();
         flat.overlay.extend(self.generate_flatten_overlay(&appearances, &names));
-        flat.sets.push(FlatSet { appearances, xobjects, widgets });
+        flat.sets.push(FlatSet { appearances, xobjects });
     }
 
     /// The forms of redacted page `src`, as its pass opens them.

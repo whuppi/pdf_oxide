@@ -448,7 +448,7 @@ pub(crate) fn escape_pdf_string(s: &str) -> String {
 /// The WinAnsiEncoding byte for a char, if it has one: ASCII and
 /// U+00A0–U+00FF map to themselves; the 0x80–0x9F slots hold the
 /// Windows-1252 specials (€, curly quotes, dashes, ™, …).
-fn win_ansi_byte(c: char) -> Option<u8> {
+pub(crate) fn win_ansi_byte(c: char) -> Option<u8> {
     let cp = c as u32;
     if cp < 0x80 || (0xA0..=0xFF).contains(&cp) {
         return Some(cp as u8);
