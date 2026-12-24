@@ -252,8 +252,8 @@ mod database {
         sans: Vec<Entry>,
         serif: Vec<Entry>,
         mono: Vec<Entry>,
-        /// The bundled ZapfDingbats face, when the standard faces are the
-        /// bundled ones.
+        /// The bundled ZapfDingbats face; none when the env has no standard
+        /// faces.
         dingbats: Option<fontdb::ID>,
         fallbacks: Vec<fontdb::ID>,
         /// The catalogue index of each bundled face of the database: its bytes
@@ -289,6 +289,30 @@ mod database {
                 italic: f.style != fontdb::Style::Normal,
             })
             .collect()
+    }
+
+    /// Adds the bundled face at `index` of the catalogue to the database, which
+    /// reads it when something first draws with it.
+    #[cfg(feature = "rendering")]
+    fn push_bundled(
+        db: &mut fontdb::Database,
+        bundled: &mut HashMap<fontdb::ID, usize>,
+        index: usize,
+    ) -> Entry {
+        let info = &crate::host::font_embed::CATALOGUE[index];
+        let id = db.push_face_info(fontdb::FaceInfo {
+            id: fontdb::ID::dummy(),
+            source: fontdb::Source::Binary(Arc::new(LazyFace::new(index))),
+            index: 0,
+            families: vec![(info.family.to_string(), fontdb::Language::English_UnitedStates)],
+            post_script_name: info.file.trim_end_matches(".ttf.br").to_string(),
+            style: if info.italic { fontdb::Style::Italic } else { fontdb::Style::Normal },
+            weight: fontdb::Weight(if info.bold { 700 } else { 400 }),
+            stretch: fontdb::Stretch::Normal,
+            monospaced: info.class == FaceClass::Mono,
+        });
+        bundled.insert(id, index);
+        Entry { id, bold: info.bold, italic: info.italic }
     }
 
     fn load_set(db: &mut fontdb::Database, set: &FontSet) -> Vec<Entry> {
@@ -332,24 +356,12 @@ mod database {
                     // a face is read when something first draws with it.
                     #[cfg(feature = "rendering")]
                     for (index, info) in crate::host::font_embed::CATALOGUE.iter().enumerate() {
-                        let id = db.push_face_info(fontdb::FaceInfo {
-                            id: fontdb::ID::dummy(),
-                            source: fontdb::Source::Binary(Arc::new(LazyFace::new(index))),
-                            index: 0,
-                            families: vec![(info.family.to_string(), fontdb::Language::English_UnitedStates)],
-                            post_script_name: info.file.trim_end_matches(".ttf.br").to_string(),
-                            style: if info.italic { fontdb::Style::Italic } else { fontdb::Style::Normal },
-                            weight: fontdb::Weight(if info.bold { 700 } else { 400 }),
-                            stretch: fontdb::Stretch::Normal,
-                            monospaced: info.class == FaceClass::Mono,
-                        });
-                        bundled.insert(id, index);
-                        let entry = Entry { id, bold: info.bold, italic: info.italic };
+                        let entry = push_bundled(&mut db, &mut bundled, index);
                         match info.class {
                             FaceClass::Sans => sans.push(entry),
                             FaceClass::Serif => serif.push(entry),
                             FaceClass::Mono => mono.push(entry),
-                            FaceClass::Dingbats => dingbats = Some(id),
+                            FaceClass::Dingbats => dingbats = Some(entry.id),
                         }
                     }
                 },
@@ -358,6 +370,11 @@ mod database {
                     sans = load_set(&mut db, s);
                     serif = load_set(&mut db, r);
                     mono = load_set(&mut db, m);
+                    // The caller's three classes hold no symbols.
+                    #[cfg(feature = "rendering")]
+                    if let Some(index) = crate::host::font_embed::index_of("ZapfDingbats") {
+                        dingbats = Some(push_bundled(&mut db, &mut bundled, index).id);
+                    }
                 },
             }
             let mut named: HashMap<String, Vec<Entry>> = HashMap::new();

@@ -3050,6 +3050,15 @@ impl FontInfo {
         self.default_width
     }
 
+    /// The mark a `/Differences` glyph name of ZapfDingbats puts at `char_code`.
+    fn zapf_named_char(&self, char_code: u32) -> Option<char> {
+        if !is_zapf_dingbats(&self.base_font) {
+            return None;
+        }
+        let name = self.diff_glyph_names.get(&u8::try_from(char_code).ok()?)?;
+        crate::fonts::zapf_names::zapf_glyph_name_to_char(name)
+    }
+
     /// Look up width from standard 14 font metrics when /Widths array is absent
     /// or the char code falls outside the [FirstChar, LastChar] range.
     fn get_standard_font_width(&self, char_code: u16) -> Option<f32> {
@@ -3066,7 +3075,13 @@ impl FontInfo {
             }
         }
         if is_zapf_dingbats(&self.base_font) {
-            let at = usize::from(char_code).checked_sub(0x20)?;
+            // A glyph name of the font in `/Differences` moves its mark, and
+            // its width with it, to this code.
+            let code = match self.zapf_named_char(u32::from(char_code)) {
+                Some(named) => (0x20..=0xFF).find(|&c| zapf_dingbats_encoding_lookup(c) == Some(named))?,
+                None => u8::try_from(char_code).ok()?,
+            };
+            let at = usize::from(code).checked_sub(0x20)?;
             return ZAPF_DINGBATS_WIDTHS.get(at).filter(|&&w| w != 0).map(|&w| f32::from(w));
         }
         // The name classification below is a pure function of `base_font`, but
@@ -4545,6 +4560,10 @@ impl FontInfo {
         // using their character codes to glyphs in the font."
         //
         // Common symbolic fonts: Symbol (Greek/math), ZapfDingbats (decorative)
+        if let Some(named) = self.zapf_named_char(char_code) {
+            return Some(named.to_string());
+        }
+
         if self.is_symbolic() {
             let font_name_lower = self.base_font.to_lowercase();
 
