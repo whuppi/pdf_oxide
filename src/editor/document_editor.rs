@@ -41,7 +41,7 @@ mod image_mods;
 // ── pdf_manipulator patch: images a page draws through forms ──
 #[path = "../host/nested_images.rs"]
 mod nested_images;
-pub(crate) use nested_images::ImagePlacement;
+pub use nested_images::ImagePlacement;
 // ── end pdf_manipulator patch ──
 
 /// Document metadata (Info dictionary).

@@ -912,7 +912,7 @@ fn check_pages(editor: &DocumentEditor, pages: &[usize]) -> Result<()> {
 /// the full transform. The path and the name are what `edit_set_image_bounds`
 /// takes; an out-of-range page is an error, a page without images an empty
 /// list.
-pub(crate) fn edit_page_images(
+pub fn edit_page_images(
     editor: &mut DocumentEditor,
     page: usize,
 ) -> Result<Vec<crate::editor::ImagePlacement>> {

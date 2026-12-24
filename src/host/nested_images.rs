@@ -166,7 +166,7 @@ fn walk_content(
 
 /// An image a page draws, with the forms it is drawn through.
 #[derive(Debug, Clone)]
-pub(crate) struct ImagePlacement {
+pub struct ImagePlacement {
     /// The resource names of the forms between the page and the image; empty
     /// for an image the page's own content draws.
     pub form_path: Vec<String>,

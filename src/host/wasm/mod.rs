@@ -8,6 +8,7 @@
 //! - `js_reader` — Read+Seek via JS callback (O(1)-memory source I/O)
 //! - `js_writer` — Write+Seek via JS callback (O(1)-memory output I/O)
 
+#[cfg(target_os = "unknown")]
 pub mod js_faces;
 pub mod js_reader;
 pub mod js_writer;

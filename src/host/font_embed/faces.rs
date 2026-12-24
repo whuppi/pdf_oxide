@@ -81,8 +81,9 @@ pub(crate) const CATALOGUE: [FaceInfo; 12] = [
     face("Courier-BoldOblique", "LiberationMono-BoldItalic.ttf.br", "Liberation Mono", FaceClass::Mono, (true, true), 139423, "3d8b370b3cd2bcbd09b2ae4231ebec9f9973ee3321be392b5e02b767da3bd02b"),
 ];
 
-/// The stored files of a native engine, in catalogue order.
-#[cfg(not(target_arch = "wasm32"))]
+/// The stored files of an engine outside the browser, in catalogue order. The
+/// browser engine (`wasm32-unknown-unknown`) has its files beside the worker.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 const STORED: [&[u8]; 12] = [
     include_bytes!("../../compliance/fonts/LiberationSans-Regular.ttf.br"),
     include_bytes!("../../compliance/fonts/LiberationSans-Bold.ttf.br"),
@@ -109,9 +110,9 @@ pub(crate) fn index_of(base_font: &str) -> Option<usize> {
 /// The stored (compressed) file of the face at `index`. On web it is fetched
 /// from beside the worker and refused unless it is the catalogue's file.
 fn stored(index: usize) -> Option<Cow<'static, [u8]>> {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     return Some(Cow::Borrowed(STORED[index]));
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
         use sha2::{Digest, Sha256};
         let info = &CATALOGUE[index];
