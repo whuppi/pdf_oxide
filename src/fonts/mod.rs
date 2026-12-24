@@ -55,3 +55,4 @@ pub use non_text_detection::{
 pub use provenance::MappingProvenance;
 pub use truetype_cmap::TrueTypeCMap;
 pub use truetype_parser::{FontMetrics, TrueTypeError, TrueTypeFont, TrueTypeResult};
+pub(crate) mod zapf_names;

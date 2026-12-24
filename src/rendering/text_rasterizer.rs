@@ -1110,6 +1110,13 @@ impl TextRasterizer {
         };
         // ── end pdf_manipulator patch ──
 
+        // ── pdf_manipulator patch: what the bundled ZapfDingbats face lacks, no other face draws ──
+        let dingbats = matches!(
+            font_id,
+            Some(FaceKey::Bundled(i)) if crate::host::font_embed::CATALOGUE[i].class == crate::host::font_embed::FaceClass::Dingbats
+        );
+        // ── end pdf_manipulator patch ──
+
         // ── pdf_manipulator patch: the face is parsed once for outlines and cmap; no shaper is built ──
         // Storage for locally-created faces when there is no cache entry
         // (embedded fonts, the first render of an env's face).
@@ -1426,7 +1433,7 @@ impl TextRasterizer {
 
                 // Skip empty glyphs for spaces — advance along the active
                 // writing axis (x in horizontal mode, y in vertical mode).
-                if char_at_pos.is_whitespace() {
+                if char_at_pos.is_whitespace() || dingbats {
                     if wmode == 0 {
                         x_cursor += x_advance + gs.char_space;
                         if char_at_pos == ' ' && word_space_eligible {
