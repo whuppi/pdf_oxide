@@ -429,6 +429,9 @@ mod database {
             let lower = name.to_lowercase();
             let family = key(name.split(['-', ',']).next().unwrap_or(name));
             let named = self.named.get(&family).or_else(|| self.named.get(&key(name)));
+            if named.is_none() && crate::fonts::font_dict::is_zapf_dingbats(name) {
+                return self.dingbats;
+            }
             let entries = match named {
                 Some(entries) => entries,
                 None => match family.as_str() {

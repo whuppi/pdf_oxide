@@ -947,7 +947,7 @@ impl PdfAConverter {
         let font_name = error.location.as_deref().unwrap_or("Unknown").to_string();
         // ── pdf_manipulator patch: the walk polls the cancel check ──
         let font_objects =
-            collect_font_objects_by_name(editor.source_mut(), &font_name, &self.cancel)?;
+            collect_font_objects_by_name(editor.source_mut(), self.level, &font_name, &self.cancel)?;
         // ── end pdf_manipulator patch ──
         if font_objects.is_empty() {
             result.add_error(ConversionError::new(
@@ -1088,7 +1088,7 @@ impl PdfAConverter {
             ));
             return Ok(());
         }
-        let objects = collect_font_objects_by_name(editor.source_mut(), &name, &self.cancel)?;
+        let objects = collect_font_objects_by_name(editor.source_mut(), self.level, &name, &self.cancel)?;
         if objects.is_empty() {
             result.add_error(ConversionError::new(
                 ErrorCode::FontNotEmbedded,
@@ -1149,8 +1149,14 @@ impl PdfAConverter {
                 return Ok(());
             }
             let info = FontInfo::from_dict(&Object::Dictionary(dict.clone()), editor.source())?;
+            // ZapfDingbats has its own built-in encoding and glyph names.
+            let read = if crate::fonts::font_dict::is_zapf_dingbats(&info.base_font) {
+                Ok(crate::fonts::font_dict::zapf_dingbats_codes(&info.diff_glyph_names))
+            } else {
+                codes_from(&info.encoding, &info.multi_char_map, &info.diff_glyph_names)
+            };
             let codes =
-                match codes_from(&info.encoding, &info.multi_char_map, &info.diff_glyph_names) {
+                match read {
                     Ok(codes) => codes,
                     Err(reason) => {
                         result.add_error(ConversionError::new(
@@ -1745,7 +1751,7 @@ impl PdfAConverter {
         use crate::host::pdfa_graphics::{check, IssueKind};
         let has_intent = load_catalog_for_edit(editor)?.contains_key("OutputIntents");
         let added = self.config.icc_profile.as_deref().map_or(3, icc_channel_count);
-        for issue in check(editor.source_mut(), &self.cancel, self.level.xmp_part() == "1")? {
+        for issue in check(editor.source_mut(), &self.cancel, self.level.xmp_part() == "1")?.issues {
             if issue.kind != IssueKind::DeviceColour {
                 continue;
             }
@@ -1778,7 +1784,7 @@ impl PdfAConverter {
         code: ErrorCode,
     ) -> Result<()> {
         use crate::host::pdfa_graphics::{apply, check};
-        for issue in check(editor.source_mut(), &self.cancel, self.level.xmp_part() == "1")? {
+        for issue in check(editor.source_mut(), &self.cancel, self.level.xmp_part() == "1")?.issues {
             if issue.kind != kind {
                 continue;
             }
@@ -2098,6 +2104,7 @@ fn strip_js_from_aa(
 #[cfg(feature = "rendering")]
 fn collect_font_objects_by_name(
     doc: &mut PdfDocument,
+    level: PdfALevel,
     target: &str,
     // ── pdf_manipulator patch: polled before each page ──
     cancel: &crate::cancel::CancelCheck,
@@ -2160,6 +2167,16 @@ fn collect_font_objects_by_name(
             if base_font == target {
                 found.push((font_ref.id, fd));
             }
+        }
+    }
+    // The fonts shown from anywhere a page draws, its annotations included.
+    let walked = crate::host::pdfa_graphics::check(doc, cancel, level.xmp_part() == "1")?;
+    for font in walked.shown {
+        let (Some(id), Some(dict)) = (font.id, font.object.as_dict()) else {
+            continue;
+        };
+        if dict.get("BaseFont").and_then(|o| o.as_name()) == Some(target) && seen.insert(id.id) {
+            found.push((id.id, dict.clone()));
         }
     }
     Ok(found)
@@ -2389,9 +2406,9 @@ pub fn convert_to_pdf_a(document: &mut PdfDocument, level: PdfALevel) -> Result<
 /// `Symbol` is the headline case — its glyph repertoire is symbolic
 /// (Greek letters, math operators, arrows), not Latin, and URW++'s
 /// closest analogue (`StandardSymbolsPS`) doesn't ship in the standard
-/// `urw-base35-fonts` distribution. `ZapfDingbats` is the same shape of
-/// problem and shows the same symptom on PDFs that use it.
-const KNOWN_UNEMBEDDABLE_FONTS: &[&str] = &["Symbol", "ZapfDingbats"];
+/// `urw-base35-fonts` distribution. ZapfDingbats is not in this list: the
+/// bundled Dingbats face stands in for it.
+const KNOWN_UNEMBEDDABLE_FONTS: &[&str] = &["Symbol"];
 
 /// Move `FontNotEmbedded` errors whose location names a known-
 /// unembeddable standard-14 font into the `warnings` vector, and flip
@@ -2502,8 +2519,9 @@ mod tests {
     }
 
     #[test]
-    fn downgrade_handles_zapf_dingbats() {
-        // ZapfDingbats has the same shape of problem as Symbol.
+    fn downgrade_keeps_zapf_dingbats_an_error() {
+        // The bundled face stands in for ZapfDingbats, so an unembedded one
+        // is a failure like any other font.
         use crate::compliance::types::{ComplianceError, ErrorCode, ValidationResult};
 
         let mut v = ValidationResult::new(PdfALevel::A1b);
@@ -2515,9 +2533,8 @@ mod tests {
 
         downgrade_known_unembeddable_fonts(&mut v);
 
-        assert!(v.errors.is_empty());
-        assert_eq!(v.warnings.len(), 1);
-        assert!(v.is_compliant);
+        assert_eq!(v.errors.len(), 1);
+        assert!(!v.is_compliant);
     }
 
     #[test]

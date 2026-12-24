@@ -127,8 +127,15 @@ def main(symbols2_path, symbols_path, afm_path, out_path):
             "licenseInfoURL": "https://scripts.sil.org/OFL",
         }
     )
+    # fsType 0: the OFL lets the face be embedded without limit, and a PDF/A
+    # conversion embeds it.
     fb.setupOS2(
-        sTypoAscender=820, sTypoDescender=-143, usWinAscent=820, usWinDescent=143, achVendID="NONE"
+        sTypoAscender=820,
+        sTypoDescender=-143,
+        usWinAscent=820,
+        usWinDescent=143,
+        achVendID="NONE",
+        fsType=0,
     )
     fb.setupPost(keepGlyphNames=False)
     fb.font["head"].created = fb.font["head"].modified = 0

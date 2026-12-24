@@ -141,9 +141,28 @@ pub(super) struct Walk<'a> {
     /// PDF/A-1: the fonts the page content shows with a rendering mode other
     /// than 3, by object number, with the codes it shows.
     pub rendered: HashMap<u32, glyphs::Rendered>,
+    /// The fonts a content shows glyphs with (a rendering mode other than 3),
+    /// wherever it is drawn from: each once.
+    pub shown: Vec<ShownFont>,
+}
+
+/// A font a content shows glyphs with: the indirect object it is, if it is
+/// one, and its dictionary.
+pub(crate) struct ShownFont {
+    pub id: Option<ObjectRef>,
+    pub object: Object,
 }
 
 impl<'a> Walk<'a> {
+    /// Notes a font a content shows glyphs with.
+    pub fn note_shown(&mut self, node: &Node) {
+        let id = node.at.root.filter(|_| node.at.path.is_empty());
+        if id.is_some_and(|r| !self.seen.insert(("shown", r.id))) {
+            return;
+        }
+        self.shown.push(ShownFont { id, object: node.object.clone() });
+    }
+
     pub fn raise(&mut self, kind: IssueKind, clause: &'static str, message: String, patch: Option<Patch>) {
         let place = patch.as_ref().and_then(|p| p.at.root).map(|r| r.id);
         if self.reported.insert(format!("{clause}|{message}|{place:?}")) {
@@ -212,8 +231,15 @@ pub(super) fn number(object: Option<&Object>) -> Option<f64> {
     object.and_then(|o| o.as_real().or_else(|| o.as_integer().map(|i| i as f64)))
 }
 
-/// Walks the document and returns every rule it breaks.
-pub(crate) fn check(document: &mut PdfDocument, cancel: &CancelCheck, part1: bool) -> Result<Vec<Issue>> {
+/// What a walk of the document found.
+pub(crate) struct Found {
+    pub issues: Vec<Issue>,
+    pub shown: Vec<ShownFont>,
+}
+
+/// Walks the document and returns every rule it breaks and the fonts it shows
+/// glyphs with.
+pub(crate) fn check(document: &mut PdfDocument, cancel: &CancelCheck, part1: bool) -> Result<Found> {
     let mut walk = Walk {
         document,
         cancel,
@@ -228,9 +254,10 @@ pub(crate) fn check(document: &mut PdfDocument, cancel: &CancelCheck, part1: boo
         model_order: std::collections::VecDeque::new(),
         model_bytes: 0,
         rendered: HashMap::new(),
+        shown: Vec::new(),
     };
     content::pages(&mut walk)?;
-    Ok(walk.issues)
+    Ok(Found { issues: walk.issues, shown: walk.shown })
 }
 
 /// Applies `patch` to the document being converted.

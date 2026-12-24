@@ -375,6 +375,11 @@ impl Walk<'_> {
         let fill = matches!(state.render, 0 | 2 | 4 | 6);
         let stroke = matches!(state.render, 1 | 2 | 5 | 6);
         self.paint(ctx, state, fill, stroke);
+        if state.render != 3 {
+            if let Some(node) = &state.font_node {
+                self.note_shown(node);
+            }
+        }
         if self.part1 && state.render != 3 {
             if let Some(node) = &state.font_node {
                 self.note_rendered(node, strings.iter().map(|text| text.as_ref()));
@@ -630,9 +635,6 @@ impl Walk<'_> {
             let Some(appearance) = self.entry(&annotation, "AP") else {
                 continue;
             };
-            let Some(normal) = self.entry(&appearance, "N") else {
-                continue;
-            };
             let ctx = Ctx {
                 resources: resources.clone(),
                 parent: None,
@@ -642,18 +644,25 @@ impl Walk<'_> {
                 fix: None,
                 place: "an annotation",
             };
-            let streams: Vec<Node> = match &normal.object {
-                Object::Stream { .. } => vec![normal.clone()],
-                Object::Dictionary(states) => {
-                    let mut keys: Vec<String> = states.keys().cloned().collect();
-                    keys.sort();
-                    keys.into_iter().filter_map(|key| self.entry(&normal, &key)).collect()
-                },
-                _ => Vec::new(),
-            };
-            for stream in streams {
-                if matches!(stream.object, Object::Stream { .. }) {
-                    self.form(&stream, &ctx, GState::default(), "an annotation")?;
+            // The normal, rollover and down appearances, each state of a
+            // state dictionary.
+            for key in ["N", "R", "D"] {
+                let Some(value) = self.entry(&appearance, key) else {
+                    continue;
+                };
+                let streams: Vec<Node> = match &value.object {
+                    Object::Stream { .. } => vec![value.clone()],
+                    Object::Dictionary(states) => {
+                        let mut keys: Vec<String> = states.keys().cloned().collect();
+                        keys.sort();
+                        keys.into_iter().filter_map(|state| self.entry(&value, &state)).collect()
+                    },
+                    _ => Vec::new(),
+                };
+                for stream in streams {
+                    if matches!(stream.object, Object::Stream { .. }) {
+                        self.form(&stream, &ctx, GState::default(), "an annotation")?;
+                    }
                 }
             }
         }
