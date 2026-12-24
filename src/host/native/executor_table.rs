@@ -467,12 +467,14 @@ pub extern "C" fn channel_write_buffer_size() -> i32 {
     sb::write_channel::TOTAL_SIZE as i32
 }
 
-/// Initialize the sync pair inside a read-channel buffer.
+/// Initialize a read-channel buffer: its sync pair, and the capacity word, the
+/// payload bytes the host allocated behind the header.
 /// # Safety
 /// `buf` must point to the channel's `OFFSET_DATA` header bytes plus
-/// `channel_read_window()` writable bytes.
+/// `capacity` writable bytes.
 #[no_mangle]
-pub unsafe extern "C" fn channel_init_read(buf: *mut u8) {
+pub unsafe extern "C" fn channel_init_read(buf: *mut u8, capacity: u32) {
+    (buf.add(sb::read_channel::OFFSET_CAPACITY) as *mut u32).write(capacity);
     sb::init_sync(buf, sb::read_channel::OFFSET_SYNC_PTR);
 }
 

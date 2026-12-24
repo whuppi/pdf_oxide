@@ -71,7 +71,7 @@ pub const REQUEST_SEQ_MASK: u32 = u32::MAX >> RESPONSE_SEQ_SHIFT;
 // 40      request            4      Rust-written word: request number
 // 44      reader_gone        4      Rust-written word: the engine dropped the
 //                                   reader of a channel the job was to keep
-// 48      capacity           4      Dart-written word: payload bytes the buffer holds (0 = the least)
+// 48      capacity           4      Rust-written word at init: payload bytes the buffer holds (0 = the least)
 // 52      (reserved)         108
 // 160     data               64KB to 1MB   response byte payload
 
@@ -81,8 +81,7 @@ pub mod read_channel {
     /// capacity word is 0, and the size of a read window of a small source.
     pub const DATA_CAPACITY: usize = crate::host::constants::READ_BUF_CAPACITY;
 
-    /// Offset of the capacity word (u32), written only by Dart before the
-    /// first request.
+    /// Offset of the capacity word (u32), written only by `channel_init_read`.
     pub const OFFSET_CAPACITY: usize = 48;
 
     /// Offset of the requested byte position (i64).
