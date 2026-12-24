@@ -3228,14 +3228,17 @@ impl FontInfo {
         let is_helvetica = name.starts_with("Helvetica");
         let is_courier = name.starts_with("Courier");
 
-        if !is_times && !is_helvetica && !is_courier {
+        // ZapfDingbats has widths of its own, but it is classified here too, so
+        // that asking whether a font is it costs one comparison a font.
+        let is_zapf = is_zapf_dingbats(&self.base_font);
+        if !is_times && !is_helvetica && !is_courier && !is_zapf {
             return None;
         }
 
         Some(Std14Flags {
             is_times,
             is_courier,
-            is_zapf: is_zapf_dingbats(&self.base_font),
+            is_zapf,
             is_bold: name.contains("Bold"),
             is_bold_italic: name.contains("BoldItalic"),
             is_helvetica,
