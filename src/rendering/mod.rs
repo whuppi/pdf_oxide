@@ -51,7 +51,7 @@ pub mod sidecar;
 mod text_rasterizer;
 // ── pdf_manipulator patch: the text-mode oracle reads the rasteriser's face ──
 #[cfg(test)]
-pub(crate) use text_rasterizer::TextRasterizer;
+pub(crate) use text_rasterizer::{CachedFace, TextRasterizer};
 // ── end pdf_manipulator patch ──
 
 // ── pdf_manipulator patch: pages are rastered in bands ──

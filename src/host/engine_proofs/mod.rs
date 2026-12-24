@@ -51,6 +51,8 @@ mod incremental_wall;
 mod ext_gstate_lines;
 #[cfg(feature = "rendering")]
 mod unembedded_faces;
+#[cfg(feature = "rendering")]
+mod caller_faces;
 mod filter_readers;
 #[cfg(all(feature = "rendering", feature = "pdfa"))]
 mod builder_fonts;

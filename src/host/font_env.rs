@@ -117,16 +117,16 @@ impl FontEnv {
     /// caller's own, or none for an env without standard faces. It is the last
     /// face to draw a character no fallback covers, so Greek, Cyrillic and Latin
     /// Extended text needs no fallback of its own.
-    pub(crate) fn standard_sans(&self) -> Option<SansFace> {
+    pub(crate) fn standard_sans(&self) -> Option<FaceBytes> {
         match &self.standard {
             #[cfg(feature = "rendering")]
             StandardFaces::Bundled => {
                 let index = crate::host::font_embed::index_of("Helvetica")?;
-                crate::host::font_embed::shared(index).map(SansFace::Shared)
+                crate::host::font_embed::shared(index).map(FaceBytes::Shared)
             },
             #[cfg(not(feature = "rendering"))]
             StandardFaces::Bundled => None,
-            StandardFaces::Custom { sans, .. } => sans.regular.clone().map(SansFace::Own),
+            StandardFaces::Custom { sans, .. } => sans.regular.clone().map(FaceBytes::Own),
             StandardFaces::None => None,
         }
     }
@@ -138,17 +138,20 @@ impl FontEnv {
     }
 }
 
-/// The regular face of the standard sans, as the env holds it.
-pub(crate) enum SansFace {
-    /// A bundled face, decoded once for the process.
+/// A face's bytes, held where they already are: never a copy.
+#[derive(Clone)]
+pub(crate) enum FaceBytes {
+    /// A bundled face, decoded once for the process, or a font's embedded
+    /// program.
     Shared(Arc<Vec<u8>>),
-    /// A face of the caller's.
+    /// A face of the caller's, the env's own copy.
     Own(Arc<[u8]>),
 }
 
-impl SansFace {
-    /// The face's bytes.
-    pub(crate) fn bytes(&self) -> &[u8] {
+impl std::ops::Deref for FaceBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
         match self {
             Self::Shared(face) => face,
             Self::Own(face) => face,
@@ -231,7 +234,8 @@ pub(crate) use database::FontDb;
 mod database {
     use super::*;
     use crate::host::font_embed::FaceClass;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    #[cfg(feature = "rendering")]
+    use crate::rendering::CachedFace;
 
     /// One face of the database.
     #[derive(Clone, Copy)]
@@ -241,13 +245,34 @@ mod database {
         italic: bool,
     }
 
+    /// A face of the caller's: the env's own bytes, and the face parsed from
+    /// them, once, when something first draws with it. It lives and dies with
+    /// the env, so nothing of a caller's font is left in the process.
+    pub(crate) struct OwnFace {
+        /// The env's copy of the face, shared, not copied.
+        pub(crate) bytes: Arc<[u8]>,
+        /// The face's index in a collection.
+        pub(crate) index: u32,
+        #[cfg(feature = "rendering")]
+        parsed: OnceLock<Option<Arc<CachedFace>>>,
+    }
+
+    #[cfg(feature = "rendering")]
+    impl OwnFace {
+        /// The parsed face; None when the bytes do not parse.
+        pub(crate) fn parsed(&self) -> Option<Arc<CachedFace>> {
+            self.parsed
+                .get_or_init(|| CachedFace::new(FaceBytes::Own(self.bytes.clone()), self.index).map(Arc::new))
+                .clone()
+        }
+    }
+
     /// An in-memory `fontdb` database of an env's faces, and the tables that
     /// say which face answers a name. Nothing in it came from the machine.
     pub(crate) struct FontDb {
-        /// Names this database among all the envs of the process, so a cache
-        /// keyed by a face id never mixes the faces of two envs.
-        pub serial: u64,
         db: fontdb::Database,
+        /// The caller's faces, by the id the database gave them.
+        own: HashMap<fontdb::ID, OwnFace>,
         named: HashMap<String, Vec<Entry>>,
         sans: Vec<Entry>,
         serif: Vec<Entry>,
@@ -279,14 +304,23 @@ mod database {
     }
 
     /// Adds the faces of `bytes` to the database, which shares the caller's copy.
-    fn load(db: &mut fontdb::Database, bytes: &Arc<[u8]>) -> Vec<Entry> {
+    fn load(db: &mut fontdb::Database, own: &mut HashMap<fontdb::ID, OwnFace>, bytes: &Arc<[u8]>) -> Vec<Entry> {
         db.load_font_source(fontdb::Source::Binary(Arc::new(bytes.clone())))
             .into_iter()
             .filter_map(|id| db.face(id))
-            .map(|f| Entry {
-                id: f.id,
-                bold: f.weight.0 >= 600,
-                italic: f.style != fontdb::Style::Normal,
+            .map(|f| {
+                let face = OwnFace {
+                    bytes: bytes.clone(),
+                    index: f.index,
+                    #[cfg(feature = "rendering")]
+                    parsed: OnceLock::new(),
+                };
+                own.insert(f.id, face);
+                Entry {
+                    id: f.id,
+                    bold: f.weight.0 >= 600,
+                    italic: f.style != fontdb::Style::Normal,
+                }
             })
             .collect()
     }
@@ -315,10 +349,10 @@ mod database {
         Entry { id, bold: info.bold, italic: info.italic }
     }
 
-    fn load_set(db: &mut fontdb::Database, set: &FontSet) -> Vec<Entry> {
+    fn load_set(db: &mut fontdb::Database, own: &mut HashMap<fontdb::ID, OwnFace>, set: &FontSet) -> Vec<Entry> {
         let mut entries = Vec::new();
         for (face, bold, italic) in set.faces() {
-            for mut entry in load(db, face) {
+            for mut entry in load(db, own, face) {
                 // The slot the caller put the face in says its style, whatever
                 // the face's own tables claim.
                 entry.bold = bold;
@@ -342,8 +376,8 @@ mod database {
 
     impl FontDb {
         fn build(env: &FontEnv) -> Self {
-            static SERIAL: AtomicU64 = AtomicU64::new(1);
             let mut db = fontdb::Database::new();
+            let mut own = HashMap::new();
             let (mut sans, mut serif, mut mono) = (Vec::new(), Vec::new(), Vec::new());
             #[cfg_attr(not(feature = "rendering"), allow(unused_mut))]
             let mut bundled = HashMap::new();
@@ -367,9 +401,9 @@ mod database {
                 },
                 StandardFaces::None => {},
                 StandardFaces::Custom { sans: s, serif: r, mono: m } => {
-                    sans = load_set(&mut db, s);
-                    serif = load_set(&mut db, r);
-                    mono = load_set(&mut db, m);
+                    sans = load_set(&mut db, &mut own, s);
+                    serif = load_set(&mut db, &mut own, r);
+                    mono = load_set(&mut db, &mut own, m);
                     // The caller's three classes hold no symbols.
                     #[cfg(feature = "rendering")]
                     if let Some(index) = crate::host::font_embed::index_of("ZapfDingbats") {
@@ -379,15 +413,20 @@ mod database {
             }
             let mut named: HashMap<String, Vec<Entry>> = HashMap::new();
             for (name, set) in &env.families {
-                named.entry(key(name)).or_default().extend(load_set(&mut db, set));
+                named.entry(key(name)).or_default().extend(load_set(&mut db, &mut own, set));
             }
             let fallbacks = env
                 .fallbacks
                 .iter()
-                .flat_map(|face| load(&mut db, face))
+                .flat_map(|face| load(&mut db, &mut own, face))
                 .map(|e| e.id)
                 .collect();
-            Self { serial: SERIAL.fetch_add(1, Ordering::Relaxed), db, named, sans, serif, mono, dingbats, fallbacks, bundled }
+            Self { db, own, named, sans, serif, mono, dingbats, fallbacks, bundled }
+        }
+
+        /// The caller's face `id`; None for a bundled one.
+        pub(crate) fn own(&self, id: fontdb::ID) -> Option<&OwnFace> {
+            self.own.get(&id)
         }
 
         /// The face that draws an unembedded font called `pdf_font_name`:
@@ -452,16 +491,12 @@ mod database {
         }
 
         /// The first fallback face the database holds that has a glyph for `c`.
+        #[cfg(feature = "rendering")]
         pub(crate) fn fallback_with_glyph(&self, c: char) -> Option<fontdb::ID> {
-            self.fallbacks.iter().copied().find(|id| {
-                self.db
-                    .with_face_data(*id, |data, index| {
-                        ttf_parser::Face::parse(data, index)
-                            .map(|face| face.glyph_index(c).is_some())
-                            .unwrap_or(false)
-                    })
-                    .unwrap_or(false)
-            })
+            self.fallbacks
+                .iter()
+                .copied()
+                .find(|id| self.own(*id).and_then(OwnFace::parsed).is_some_and(|face| face.has_glyph(c)))
         }
     }
 

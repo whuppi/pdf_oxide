@@ -96,14 +96,14 @@ fn style_of(metrics: &FontManager, font_name: &str) -> (bool, bool) {
 /// the env, or, after them, its standard sans.
 enum Candidate {
     Fallback(Arc<[u8]>),
-    Sans(font_env::SansFace),
+    Sans(font_env::FaceBytes),
 }
 
 impl Candidate {
     fn bytes(&self) -> &[u8] {
         match self {
             Self::Fallback(face) => face,
-            Self::Sans(face) => face.bytes(),
+            Self::Sans(face) => face,
         }
     }
 }

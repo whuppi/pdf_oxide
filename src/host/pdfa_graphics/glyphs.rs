@@ -486,9 +486,9 @@ impl Walk<'_> {
 
     /// Keeps `model` (or that the font has none) for the next time the font
     /// is selected, forgetting the oldest ones once the programs held pass the
-    /// budget of the machine's font cache; a model above the budget is not kept.
+    /// budget of the glyph models; a model above the budget is not kept.
     fn keep_model(&mut self, key: u32, model: Option<Rc<FontModel>>) {
-        let budget = crate::host::font_budget::MACHINE_FONT_BYTES;
+        let budget = crate::host::font_budget::GLYPH_MODEL_BYTES;
         let bytes = model.as_ref().map_or(0, |m| m.bytes);
         if bytes > budget {
             return;
