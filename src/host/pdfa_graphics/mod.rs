@@ -56,7 +56,7 @@ pub(crate) enum IssueKind {
 }
 
 /// A step from an object to one of its parts.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Key {
     Name(String),
     Index(usize),
@@ -144,6 +144,28 @@ pub(super) struct Walk<'a> {
     /// The fonts a content shows glyphs with (a rendering mode other than 3),
     /// wherever it is drawn from: each once.
     pub shown: Vec<ShownFont>,
+    /// Where each font of `shown` is, so one that is shown again is not noted
+    /// again.
+    shown_at: HashSet<Place>,
+}
+
+/// Which font a `ShownFont` is: the place its dictionary is, or, for one with
+/// no indirect object to be in, what the embedding rule reads of it.
+#[derive(PartialEq, Eq, Hash)]
+enum Place {
+    At(ObjectRef, Vec<Key>),
+    Like(String),
+}
+
+/// What the embedding rule reads of a font dictionary.
+fn read_by_embedding(font: &Object) -> String {
+    let dictionary = dictionary_of(font);
+    let entry = |key| dictionary.and_then(|d| d.get(key));
+    let name = |key| entry(key).and_then(Object::as_name).unwrap_or_default();
+    let has_file = entry("FontDescriptor")
+        .and_then(dictionary_of)
+        .is_some_and(|d| ["FontFile", "FontFile2", "FontFile3"].iter().any(|key| d.contains_key(*key)));
+    format!("{}\0{}\0{has_file}", name("BaseFont"), name("Subtype"))
 }
 
 /// A font a content shows glyphs with: the indirect object it is, if it is
@@ -156,10 +178,14 @@ pub(crate) struct ShownFont {
 impl<'a> Walk<'a> {
     /// Notes a font a content shows glyphs with.
     pub fn note_shown(&mut self, node: &Node) {
-        let id = node.at.root.filter(|_| node.at.path.is_empty());
-        if id.is_some_and(|r| !self.seen.insert(("shown", r.id))) {
+        let place = match node.at.root {
+            Some(root) => Place::At(root, node.at.path.clone()),
+            None => Place::Like(read_by_embedding(&node.object)),
+        };
+        if !self.shown_at.insert(place) {
             return;
         }
+        let id = node.at.root.filter(|_| node.at.path.is_empty());
         self.shown.push(ShownFont { id, object: node.object.clone() });
     }
 
@@ -257,6 +283,7 @@ pub(crate) fn check(document: &mut PdfDocument, cancel: &CancelCheck, part1: boo
         model_bytes: 0,
         rendered: HashMap::new(),
         shown: Vec::new(),
+        shown_at: HashSet::new(),
     };
     content::pages(&mut walk)?;
     Ok(Found { issues: walk.issues, shown: walk.shown })
