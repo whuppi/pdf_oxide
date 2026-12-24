@@ -115,6 +115,8 @@ mod page_operators;
 mod pattern_paint;
 #[cfg(feature = "pdfa")]
 mod pdfa_appearances;
+#[cfg(all(feature = "pdfa", feature = "rendering"))]
+mod pdfa_one_walk;
 #[cfg(feature = "pdfa")]
 mod pdfa_appearance_fonts;
 #[cfg(feature = "pdfa")]

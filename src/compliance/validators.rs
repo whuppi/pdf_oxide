@@ -418,6 +418,17 @@ pub fn validate_colors_cancellable(
     result: &mut ValidationResult,
     cancel: &crate::cancel::CancelCheck,
 ) -> Result<()> {
+    walk_colors(document, level, result, cancel).map(|_| ())
+}
+
+/// [`validate_colors_cancellable`] that hands back what the walk found, so a
+/// conversion does not walk the same document again.
+pub(crate) fn walk_colors(
+    document: &mut PdfDocument,
+    level: PdfALevel,
+    result: &mut ValidationResult,
+    cancel: &crate::cancel::CancelCheck,
+) -> Result<crate::host::pdfa_graphics::Found> {
     use crate::host::pdfa_graphics::IssueKind;
     let found = crate::host::pdfa_graphics::check(document, cancel, level.xmp_part() == "1")?;
     // The fonts the walk saw glyphs shown with, those of a form, a pattern, a
@@ -434,7 +445,7 @@ pub fn validate_colors_cancellable(
             result.add_error(error);
         }
     }
-    for issue in found.issues {
+    for issue in &found.issues {
         let code = match issue.kind {
             IssueKind::DeviceColour => ErrorCode::DeviceColorWithoutIntent,
             IssueKind::MissingIntent => ErrorCode::MissingOutputIntent,
@@ -446,9 +457,9 @@ pub fn validate_colors_cancellable(
             IssueKind::Font => ErrorCode::InvalidFont,
             IssueKind::File => ErrorCode::InvalidFileStructure,
         };
-        result.add_error(ComplianceError::new(code, issue.message).with_clause(issue.clause));
+        result.add_error(ComplianceError::new(code, issue.message.clone()).with_clause(issue.clause));
     }
-    Ok(())
+    Ok(found)
 }
 // ── end pdf_manipulator patch ──
 

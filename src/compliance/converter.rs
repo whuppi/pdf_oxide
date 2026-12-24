@@ -44,6 +44,22 @@ use crate::object::{Object, ObjectRef};
 /// Not read yet, or the codes each font object is shown with, or `None` when a
 /// content could not be followed to its end.
 type DrawnCodes = Option<Option<std::collections::HashMap<u32, crate::host::font_subset::CodeSet>>>;
+
+// ── pdf_manipulator patch: one walk over the document serves the conversion ──
+/// The font objects of a document by their `/BaseFont`, each name's in the
+/// order the pages list them.
+type FontObjects = std::collections::HashMap<String, Vec<(u32, std::collections::HashMap<String, Object>)>>;
+
+/// What a conversion reads off the document, once: the walk over everything
+/// its pages draw, and the font objects by name. A fix that replaces the
+/// document drops both.
+#[derive(Default)]
+struct Read {
+    walk: Option<crate::host::pdfa_graphics::Found>,
+    #[cfg(feature = "rendering")]
+    fonts: Option<FontObjects>,
+}
+// ── end pdf_manipulator patch ──
 // ── end pdf_manipulator patch ──
 
 /// Configuration options for PDF/A conversion.
@@ -377,8 +393,9 @@ impl PdfAConverter {
 
         let mut result = ConversionResult::new(self.level);
         // ── pdf_manipulator patch: cancellable validation ──
-        let initial_validation =
-            self.validator.validate_cancellable(editor.source_mut(), self.level, &self.cancel)?;
+        let (initial_validation, walk) =
+            self.validator.validate_keeping_walk(editor.source_mut(), self.level, &self.cancel)?;
+        let mut read = Read { walk, ..Read::default() };
         // ── end pdf_manipulator patch ──
 
         if initial_validation.is_compliant {
@@ -410,9 +427,9 @@ impl PdfAConverter {
             initial_validation.errors.iter().filter(|error| !claims(error.code)),
             |error| {
                 if error.code == ErrorCode::FontNotEmbedded && self.config.embed_fonts {
-                    self.embed_missing_font(editor, error, &mut result, &mut drawn)
+                    self.embed_missing_font(editor, error, &mut result, &mut drawn, &mut read)
                 } else {
-                    self.try_fix_error(editor, error, &mut result, &mut applied)
+                    self.try_fix_error(editor, error, &mut result, &mut applied, &mut read)
                 }
             },
         )?;
@@ -421,9 +438,9 @@ impl PdfAConverter {
                 initial_validation.errors.iter().filter(|error| claims(error.code)),
                 |error| {
                     if error.code == ErrorCode::FontNotEmbedded && self.config.embed_fonts {
-                        self.embed_missing_font(editor, error, &mut result, &mut drawn)
+                        self.embed_missing_font(editor, error, &mut result, &mut drawn, &mut read)
                     } else {
-                        self.try_fix_error(editor, error, &mut result, &mut applied)
+                        self.try_fix_error(editor, error, &mut result, &mut applied, &mut read)
                     }
                 },
             )?;
@@ -467,6 +484,39 @@ impl PdfAConverter {
     }
     // ── end pdf_manipulator patch ──
 
+    // ── pdf_manipulator patch: one walk over the document serves the conversion ──
+    /// The walk over everything the source document draws: the validator's,
+    /// or one made now.
+    fn walked<'r>(
+        &self,
+        editor: &mut DocumentEditor,
+        read: &'r mut Read,
+    ) -> Result<&'r crate::host::pdfa_graphics::Found> {
+        let walk = match read.walk.take() {
+            Some(walk) => walk,
+            None => crate::host::pdfa_graphics::check(editor.source_mut(), &self.cancel, self.level.xmp_part() == "1")?,
+        };
+        Ok(read.walk.insert(walk))
+    }
+
+    /// The font objects whose `/BaseFont` is `name`: every name's are read
+    /// together, the first time one is asked for.
+    #[cfg(feature = "rendering")]
+    fn font_objects(
+        &self,
+        editor: &mut DocumentEditor,
+        read: &mut Read,
+        name: &str,
+    ) -> Result<Vec<(u32, std::collections::HashMap<String, Object>)>> {
+        if read.fonts.is_none() {
+            self.walked(editor, read)?;
+            let shown = read.walk.as_ref().map_or(&[][..], |walk| walk.shown.as_slice());
+            read.fonts = Some(collect_font_objects(editor.source_mut(), shown, &self.cancel)?);
+        }
+        Ok(read.fonts.as_ref().and_then(|fonts| fonts.get(name)).cloned().unwrap_or_default())
+    }
+    // ── end pdf_manipulator patch ──
+
     /// Try to fix a compliance error.
     fn try_fix_error(
         &self,
@@ -474,6 +524,7 @@ impl PdfAConverter {
         error: &ComplianceError,
         result: &mut ConversionResult,
         applied: &mut std::collections::HashSet<ErrorCode>,
+        read: &mut Read,
     ) -> Result<()> {
         // FontNotEmbedded is location-specific (each font is a separate error);
         // all other codes are document-level and only need to be applied once.
@@ -500,7 +551,7 @@ impl PdfAConverter {
             },
             ErrorCode::FontNotEmbedded => {
                 if self.config.embed_fonts {
-                    self.embed_font(editor, error, result)?;
+                    self.embed_font(editor, error, result, read)?;
                 } else {
                     result.add_error(ConversionError::new(
                         error.code,
@@ -513,7 +564,7 @@ impl PdfAConverter {
             },
             // ── pdf_manipulator patch: the output intent added covers only the device colour spaces of its own profile ──
             ErrorCode::DeviceColorWithoutIntent => {
-                self.check_device_colours_covered(editor, result)?;
+                self.check_device_colours_covered(editor, result, read)?;
             },
             // ── end pdf_manipulator patch ──
             ErrorCode::JavaScriptNotAllowed => {
@@ -538,7 +589,7 @@ impl PdfAConverter {
             },
             ErrorCode::TransparencyNotAllowed => {
                 if self.config.flatten_transparency && !self.level.allows_transparency() {
-                    self.flatten_transparency(editor, result)?;
+                    self.flatten_transparency(editor, result, read)?;
                 } else if !self.level.allows_transparency() {
                     result.add_error(ConversionError::new(
                         error.code,
@@ -614,7 +665,7 @@ impl PdfAConverter {
                 Self::record(outcome, ErrorCode::InvalidForm, result);
             },
             ErrorCode::InvalidGraphics => {
-                self.fix_graphics(editor, result, crate::host::pdfa_graphics::IssueKind::Graphics, ErrorCode::InvalidGraphics)?;
+                self.fix_graphics(editor, result, read, crate::host::pdfa_graphics::IssueKind::Graphics, ErrorCode::InvalidGraphics)?;
             },
             ErrorCode::InvalidFileStructure => {
                 let clause = error.clause.as_deref().unwrap_or("");
@@ -639,7 +690,7 @@ impl PdfAConverter {
                 Self::record(outcome, ErrorCode::MissingAfRelationship, result);
             },
             ErrorCode::InvalidFont => {
-                self.fix_graphics(editor, result, crate::host::pdfa_graphics::IssueKind::Font, ErrorCode::InvalidFont)?;
+                self.fix_graphics(editor, result, read, crate::host::pdfa_graphics::IssueKind::Font, ErrorCode::InvalidFont)?;
             },
             // ── end pdf_manipulator patch ──
             // Errors that cannot be automatically fixed
@@ -943,11 +994,11 @@ impl PdfAConverter {
         editor: &mut DocumentEditor,
         error: &ComplianceError,
         result: &mut ConversionResult,
+        read: &mut Read,
     ) -> Result<()> {
         let font_name = error.location.as_deref().unwrap_or("Unknown").to_string();
         // ── pdf_manipulator patch: the walk polls the cancel check ──
-        let font_objects =
-            collect_font_objects_by_name(editor.source_mut(), self.level, &font_name, &self.cancel)?;
+        let font_objects = self.font_objects(editor, read, &font_name)?;
         // ── end pdf_manipulator patch ──
         if font_objects.is_empty() {
             result.add_error(ConversionError::new(
@@ -1047,6 +1098,7 @@ impl PdfAConverter {
         _editor: &mut DocumentEditor,
         error: &ComplianceError,
         result: &mut ConversionResult,
+        _read: &mut Read,
     ) -> Result<()> {
         let font_name = error.location.as_deref().unwrap_or("Unknown");
         result.add_error(ConversionError::new(
@@ -1073,6 +1125,7 @@ impl PdfAConverter {
         error: &ComplianceError,
         result: &mut ConversionResult,
         drawn: &mut DrawnCodes,
+        read: &mut Read,
     ) -> Result<()> {
         use crate::fonts::FontInfo;
         use crate::host::font_embed::{
@@ -1088,7 +1141,7 @@ impl PdfAConverter {
             ));
             return Ok(());
         }
-        let objects = collect_font_objects_by_name(editor.source_mut(), self.level, &name, &self.cancel)?;
+        let objects = self.font_objects(editor, read, &name)?;
         if objects.is_empty() {
             result.add_error(ConversionError::new(
                 ErrorCode::FontNotEmbedded,
@@ -1104,7 +1157,7 @@ impl PdfAConverter {
         // refuses, and the host names the font.
         let Some(face) = load_env_font_bytes(&name) else {
             if objects.iter().all(|(_, dict)| subtype_of(dict) == "TrueType") {
-                return self.embed_font(editor, error, result);
+                return self.embed_font(editor, error, result, read);
             }
             result.add_error(
                 ConversionError::new(
@@ -1239,8 +1292,9 @@ impl PdfAConverter {
         error: &ComplianceError,
         result: &mut ConversionResult,
         _drawn: &mut DrawnCodes,
+        read: &mut Read,
     ) -> Result<()> {
-        self.embed_font(editor, error, result)
+        self.embed_font(editor, error, result, read)
     }
     // ── end pdf_manipulator patch ──
 
@@ -1415,9 +1469,12 @@ impl PdfAConverter {
         &self,
         editor: &mut DocumentEditor,
         result: &mut ConversionResult,
+        read: &mut Read,
     ) -> Result<()> {
         let flat_bytes = crate::rendering::flatten_to_images(editor.source(), 144)?;
         editor.replace_source_bytes(flat_bytes)?;
+        // Another document from here on: it is walked again when a fix asks.
+        *read = Read::default();
         result.add_action(
             ConversionAction::new(
                 ActionType::FlattenedTransparency,
@@ -1434,6 +1491,7 @@ impl PdfAConverter {
         &self,
         _editor: &mut DocumentEditor,
         result: &mut ConversionResult,
+        _read: &mut Read,
     ) -> Result<()> {
         result.add_error(ConversionError::new(
             ErrorCode::TransparencyNotAllowed,
@@ -1747,11 +1805,16 @@ impl PdfAConverter {
     /// the configured profile (sRGB by default), so a device space of another
     /// colour space stays an error and the file stays unmarked: converting the
     /// colours would change the content.
-    fn check_device_colours_covered(&self, editor: &mut DocumentEditor, result: &mut ConversionResult) -> Result<()> {
-        use crate::host::pdfa_graphics::{check, IssueKind};
+    fn check_device_colours_covered(
+        &self,
+        editor: &mut DocumentEditor,
+        result: &mut ConversionResult,
+        read: &mut Read,
+    ) -> Result<()> {
+        use crate::host::pdfa_graphics::IssueKind;
         let has_intent = load_catalog_for_edit(editor)?.contains_key("OutputIntents");
         let added = self.config.icc_profile.as_deref().map_or(3, icc_channel_count);
-        for issue in check(editor.source_mut(), &self.cancel, self.level.xmp_part() == "1")?.issues {
+        for issue in &self.walked(editor, read)?.issues {
             if issue.kind != IssueKind::DeviceColour {
                 continue;
             }
@@ -1762,7 +1825,7 @@ impl PdfAConverter {
                     _ => true,
                 };
             if !covered {
-                result.add_error(ConversionError::new(ErrorCode::DeviceColorWithoutIntent, issue.message));
+                result.add_error(ConversionError::new(ErrorCode::DeviceColorWithoutIntent, issue.message.clone()));
             }
         }
         Ok(())
@@ -1780,11 +1843,12 @@ impl PdfAConverter {
         &self,
         editor: &mut DocumentEditor,
         result: &mut ConversionResult,
+        read: &mut Read,
         kind: crate::host::pdfa_graphics::IssueKind,
         code: ErrorCode,
     ) -> Result<()> {
-        use crate::host::pdfa_graphics::{apply, check};
-        for issue in check(editor.source_mut(), &self.cancel, self.level.xmp_part() == "1")?.issues {
+        use crate::host::pdfa_graphics::apply;
+        for issue in &self.walked(editor, read)?.issues {
             if issue.kind != kind {
                 continue;
             }
@@ -1792,7 +1856,7 @@ impl PdfAConverter {
                 Some(patch) if apply(editor, patch) => result.add_action(
                     ConversionAction::new(ActionType::FixedGraphics, issue.message.clone()).with_fixed_error(code),
                 ),
-                _ => result.add_error(ConversionError::new(code, issue.message)),
+                _ => result.add_error(ConversionError::new(code, issue.message.clone())),
             }
         }
         Ok(())
@@ -2097,25 +2161,28 @@ fn strip_js_from_aa(
     }
 }
 
-/// Walk every page's /Resources/Font dict and return `(object_id, font_dict)` for
-/// each indirect font object whose /BaseFont matches `target`.
+/// Walk every page's /Resources/Font dict and the fonts the walk over what the
+/// pages draw showed (`shown`), and return `(object_id, font_dict)` for each
+/// indirect font object, by its /BaseFont.
 ///
-/// Used by `embed_font()` to locate exactly the objects that need a FontFile2 stream.
+/// Used by the embedding fixes to locate exactly the objects that need a
+/// FontFile2 stream.
 #[cfg(feature = "rendering")]
-fn collect_font_objects_by_name(
+fn collect_font_objects(
     doc: &mut PdfDocument,
-    level: PdfALevel,
-    target: &str,
+    shown: &[crate::host::pdfa_graphics::ShownFont],
     // ── pdf_manipulator patch: polled before each page ──
     cancel: &crate::cancel::CancelCheck,
     // ── end pdf_manipulator patch ──
-) -> Result<Vec<(u32, std::collections::HashMap<String, Object>)>> {
+) -> Result<FontObjects> {
+    #[cfg(test)]
+    doc.content_walks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let page_count = doc.page_count()?;
     // ── pdf_manipulator patch: one tree walk, not one per page ──
     let page_refs = doc.all_page_refs().unwrap_or_default();
     // ── end pdf_manipulator patch ──
     let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    let mut found: Vec<(u32, std::collections::HashMap<String, Object>)> = Vec::new();
+    let mut found = FontObjects::new();
 
     for idx in 0..page_count {
         // ── pdf_manipulator patch: a cancel stops the walk before the next page ──
@@ -2163,20 +2230,19 @@ fn collect_font_objects_by_name(
                 Some(d) => d.clone(),
                 None => continue,
             };
-            let base_font = fd.get("BaseFont").and_then(|o| o.as_name()).unwrap_or("");
-            if base_font == target {
-                found.push((font_ref.id, fd));
-            }
+            let base_font = fd.get("BaseFont").and_then(|o| o.as_name()).unwrap_or("").to_string();
+            found.entry(base_font).or_default().push((font_ref.id, fd));
         }
     }
     // The fonts shown from anywhere a page draws, its annotations included.
-    let walked = crate::host::pdfa_graphics::check(doc, cancel, level.xmp_part() == "1")?;
-    for font in walked.shown {
+    for font in shown {
         let (Some(id), Some(dict)) = (font.id, font.object.as_dict()) else {
             continue;
         };
-        if dict.get("BaseFont").and_then(|o| o.as_name()) == Some(target) && seen.insert(id.id) {
-            found.push((id.id, dict.clone()));
+        if let Some(name) = dict.get("BaseFont").and_then(|o| o.as_name()) {
+            if seen.insert(id.id) {
+                found.entry(name.to_string()).or_default().push((id.id, dict.clone()));
+            }
         }
     }
     Ok(found)

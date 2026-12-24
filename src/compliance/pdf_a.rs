@@ -86,7 +86,19 @@ impl PdfAValidator {
         level: PdfALevel,
         cancel: &crate::cancel::CancelCheck,
     ) -> Result<ValidationResult> {
+        self.validate_keeping_walk(document, level, cancel).map(|(result, _)| result)
+    }
+
+    /// [`Self::validate_cancellable`] that also hands back the walk over what
+    /// the pages draw, when the rules got that far.
+    pub(crate) fn validate_keeping_walk(
+        &self,
+        document: &mut PdfDocument,
+        level: PdfALevel,
+        cancel: &crate::cancel::CancelCheck,
+    ) -> Result<(ValidationResult, Option<crate::host::pdfa_graphics::Found>)> {
         let mut result = ValidationResult::new(level);
+        let mut walk = None;
 
         // Macro to run a validator and check for early return
         macro_rules! run_validator {
@@ -94,7 +106,7 @@ impl PdfAValidator {
                 cancel.check()?;
                 $validator(document, level, &mut result)?;
                 if self.should_stop(&result) {
-                    return Ok(self.finalize_result(result));
+                    return Ok((self.finalize_result(result), walk));
                 }
             };
         }
@@ -108,7 +120,8 @@ impl PdfAValidator {
             validators::validate_fonts_cancellable(d, l, r, cancel)
         });
         run_validator!(|d: &mut PdfDocument, l, r: &mut ValidationResult| {
-            validators::validate_colors_cancellable(d, l, r, cancel)
+            walk = Some(validators::walk_colors(d, l, r, cancel)?);
+            Ok::<(), crate::error::Error>(())
         });
         run_validator!(validators::validate_encryption);
         run_validator!(validators::validate_file_identifier);
@@ -127,7 +140,7 @@ impl PdfAValidator {
         // A validator a cancel cut short is not a verdict.
         cancel.check()?;
 
-        Ok(self.finalize_result(result))
+        Ok((self.finalize_result(result), walk))
     }
     // ── end pdf_manipulator patch ──
 

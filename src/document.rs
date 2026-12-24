@@ -574,6 +574,9 @@ pub struct PdfDocument {
     /// Catalogs read, for the proofs: each read copies the whole catalog.
     #[cfg(test)]
     pub(crate) catalog_reads: AtomicUsize,
+    /// Walks over everything the pages draw, or list as fonts, for the proofs.
+    #[cfg(test)]
+    pub(crate) content_walks: AtomicUsize,
     // ── end pdf_manipulator patch ──
     /// Whether the bulk page tree walk has been attempted (successful or not).
     /// Prevents re-walking the tree on every cache miss for malformed PDFs.
@@ -1197,6 +1200,8 @@ impl PdfDocument {
             page_walks: _,
             #[cfg(test)]
                 catalog_reads: _,
+            #[cfg(test)]
+                content_walks: _,
             objstm_inflations: _,
             erase_regions: _,
             accumulated_warnings: _,
@@ -1507,6 +1512,8 @@ impl PdfDocument {
             page_walks: AtomicUsize::new(0),
             #[cfg(test)]
             catalog_reads: AtomicUsize::new(0),
+            #[cfg(test)]
+            content_walks: AtomicUsize::new(0),
             page_cache_populated: AtomicBool::new(false),
             scanned_object_offsets: Mutex::new(prepopulated_scan),
             objstm_recovery_done: Mutex::new(false),

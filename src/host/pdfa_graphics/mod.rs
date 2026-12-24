@@ -240,6 +240,8 @@ pub(crate) struct Found {
 /// Walks the document and returns every rule it breaks and the fonts it shows
 /// glyphs with.
 pub(crate) fn check(document: &mut PdfDocument, cancel: &CancelCheck, part1: bool) -> Result<Found> {
+    #[cfg(test)]
+    document.content_walks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut walk = Walk {
         document,
         cancel,
