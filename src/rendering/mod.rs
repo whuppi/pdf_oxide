@@ -49,9 +49,12 @@ pub(crate) mod separation_renderer;
 /// (`CmykSidecar`) remain `pub(crate)`.
 pub mod sidecar;
 mod text_rasterizer;
+// ── pdf_manipulator patch: an env keeps the parsed face of each caller's font ──
+pub(crate) use text_rasterizer::CachedFace;
+// ── end pdf_manipulator patch ──
 // ── pdf_manipulator patch: the text-mode oracle reads the rasteriser's face ──
 #[cfg(test)]
-pub(crate) use text_rasterizer::{CachedFace, TextRasterizer};
+pub(crate) use text_rasterizer::TextRasterizer;
 // ── end pdf_manipulator patch ──
 
 // ── pdf_manipulator patch: pages are rastered in bands ──
