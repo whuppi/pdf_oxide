@@ -270,6 +270,37 @@ mod tests {
         BUDGET.with(|b| b.load(Ordering::Relaxed))
     }
 
+    /// A fetch that fails or is cancelled may have written part of a block:
+    /// nothing of it is kept, so the next read of that place asks the source
+    /// again and gets its own bytes. The blocks read before stay. No Dart
+    /// battery can observe it: a job whose read failed ends, and the reader a
+    /// handle holds answers a later job from what it kept.
+    #[test]
+    fn a_failed_fetch_leaves_no_half_filled_block() {
+        let mut held = blocks(BLOCK, 2);
+        let mut source = Counted::new(LEN);
+        assert_eq!(read_at(&mut held, &mut source, 0, 16), expect(0, 16, LEN));
+
+        for word in ["host read failed", "operation cancelled"] {
+            let at = BLOCK as u64;
+            let error = held
+                .read(at, &mut [0u8; 16], LEN, |_, _, into| {
+                    into[..64].fill(0xAA);
+                    Err(io::Error::other(word))
+                })
+                .unwrap_err();
+            assert_eq!(error.to_string(), word);
+
+            let trips = source.trips;
+            assert_eq!(read_at(&mut held, &mut source, at, 16), expect(at, 16, LEN));
+            assert_eq!(source.trips, trips + 1, "the failed block was not kept");
+            assert_eq!(read_at(&mut held, &mut source, 0, 16), expect(0, 16, LEN));
+            assert_eq!(source.trips, trips + 1, "the block read before stays");
+            held = blocks(BLOCK, 2);
+            assert_eq!(read_at(&mut held, &mut source, 0, 16), expect(0, 16, LEN));
+        }
+    }
+
     /// The two shapes of a merge and of a rewrite of every page: two ascending
     /// runs far apart read in turn, and one run read backwards, each over a
     /// source of ten blocks. A reader asks the host for each block about once.
