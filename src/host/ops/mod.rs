@@ -39,6 +39,7 @@ pub(crate) struct OpCtx<'a, 'req> {
     pub state: &'a mut EngineState,
     pub req: &'a Request<'req>,
     pub source_bytes: Option<&'req [u8]>,
+    /// The sources of this op alone, never those its handle holds.
     pub sources: &'a mut Vec<BoxedReader>,
     pub sinks: &'a mut Vec<BoxedWriter>,
     /// Polled by the op's CPU loops, once per page / image / rule batch.
@@ -64,18 +65,11 @@ impl OpCtx<'_, '_> {
         }
     }
 
-    /// Takes the op's DATA source (image bytes, embedded file, merge
-    /// document). Pinned ops re-create the document reader at sources[0],
-    /// so their data rides at sources[1]; non-pinned ops carry data at
-    /// sources[0].
+    /// Takes the op's DATA source (image bytes, font, embedded file, merge
+    /// document), None when it brought none. `sources` holds only what this
+    /// op was given: what its handle holds from earlier ops is not in it.
     pub(crate) fn take_data_reader(&mut self) -> Option<BoxedReader> {
-        if self.sources.len() > 1 {
-            Some(self.sources.remove(1))
-        } else if !self.sources.is_empty() {
-            Some(self.sources.remove(0))
-        } else {
-            None
-        }
+        self.take_source(0)
     }
 }
 

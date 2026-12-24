@@ -598,7 +598,11 @@ fn do_editor_mutate(
             let name = req.get_str("name").unwrap_or("file");
             let data = match data_reader {
                 Some(reader) => dispatch::FileData::Source(reader),
-                None => dispatch::FileData::Whole(req.get_bytes("data").unwrap_or(&[]).to_vec()),
+                None => dispatch::FileData::Whole(
+                    req.get_bytes("data")
+                        .ok_or_else(|| Error::InvalidPdf("embedFile: no data source".to_string()))?
+                        .to_vec(),
+                ),
             };
             dispatch::edit_embed_file(
                 editor,
@@ -662,7 +666,11 @@ fn do_editor_mutate(
                         ))
                     },
                 },
-                None => ImageBytes::Whole(req.get_bytes("imageData").unwrap_or(&[]).to_vec()),
+                None => ImageBytes::Whole(
+                    req.get_bytes("imageData")
+                        .ok_or_else(|| Error::InvalidPdf("addImageStamp: no image source".to_string()))?
+                        .to_vec(),
+                ),
             };
             let pages = match page_set_of(req, count) {
                 Ok(p) => p,

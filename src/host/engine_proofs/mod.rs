@@ -163,6 +163,7 @@ mod watermark_positions;
 mod sort_cancel;
 mod attachment_stream;
 mod editor_streamed_inputs;
+mod held_sources;
 #[cfg(all(feature = "signatures", feature = "tsa-client"))]
 mod tsa_reply_cap;
 #[cfg(feature = "rendering")]

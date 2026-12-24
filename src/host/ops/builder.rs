@@ -181,15 +181,19 @@ const PAGE_IMAGE_UNUSABLE: &str = "image data is not a usable image";
 
 /// The image of an op: left in its source when the source holds a JPEG or a
 /// PNG that can be read in pieces, else read whole; with no source, the
-/// request's own `data`. `Err` is the response to send: the source could not
-/// be read, the op was cancelled, or the bytes are no image (`unreadable`).
+/// request's own `data`. `Err` is the response to send: the op brought
+/// neither, the source could not be read, the op was cancelled, or the bytes
+/// are no image (`unreadable`).
 fn take_image(
     reader: Option<BoxedReader>,
     req: &Request<'_>,
     unreadable: &str,
 ) -> Result<ImageBytes, Vec<u8>> {
     let Some(reader) = reader else {
-        return Ok(ImageBytes::Whole(req.get_bytes("data").unwrap_or(&[]).to_vec()));
+        return match req.get_bytes("data") {
+            Some(data) => Ok(ImageBytes::Whole(data.to_vec())),
+            None => Err(ResponseWriter::error("no image source")),
+        };
     };
     match image_embed::take(reader) {
         Ok(Taken::Image(image)) => Ok(image),

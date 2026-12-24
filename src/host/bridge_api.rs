@@ -293,6 +293,26 @@ pub(crate) fn handle_request(
     response
 }
 
+/// The sources a web job's op is given, each as the index the host serves its
+/// reads by and its length. `source_lengths` packs one little-endian f64 (a JS
+/// number) for every source the worker mounted for the job: first the
+/// `held_count` its handle still holds from earlier jobs, then the job's own.
+/// The handle's documents own readers under the held indices already, so an op
+/// gets its own alone, and one that brought none finds none. An empty source
+/// stays in the list, as on native: dropping it would shift every later index.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn own_sources(source_lengths: &[u8], held_count: u32) -> impl Iterator<Item = (u32, u64)> + '_ {
+    source_lengths
+        .chunks_exact(8)
+        .enumerate()
+        .skip(held_count as usize)
+        .map(|(i, bytes)| {
+            let mut packed = [0u8; 8];
+            packed.copy_from_slice(bytes);
+            (i as u32, f64::from_le_bytes(packed) as u64)
+        })
+}
+
 // ═══════════════════════════════════════════════════════════════════
 // WASM executor body — one Worker = one executor = one EngineState
 // ═══════════════════════════════════════════════════════════════════
@@ -365,9 +385,7 @@ mod wasm_entry {
 
     /// Execute one job against this executor's state.
     ///
-    /// source_lengths: packed f64 array — each 8 bytes is one source
-    /// length (f64 because JS numbers cross the boundary as doubles).
-    /// Sources get indexed readers (0, 1, 2, ...).
+    /// source_lengths and held_count: see [`own_sources`].
     /// sink_count: how many output sinks exist.
     /// Sinks get indexed writers (0, 1, 2, ...).
     ///
@@ -379,24 +397,14 @@ mod wasm_entry {
         state_ptr: u32,
         request_bytes: &[u8],
         source_lengths: &[u8],
+        held_count: u32,
         sink_count: u32,
     ) -> Vec<u8> {
         let state = unsafe { &mut *(state_ptr as *mut EngineState) };
 
-        let mut sources = Vec::new();
-        let num_sources = source_lengths.len() / 8;
-        for i in 0..num_sources {
-            let offset = i * 8;
-            let len = f64::from_le_bytes([
-                source_lengths[offset], source_lengths[offset+1],
-                source_lengths[offset+2], source_lengths[offset+3],
-                source_lengths[offset+4], source_lengths[offset+5],
-                source_lengths[offset+6], source_lengths[offset+7],
-            ]);
-            // An empty source stays in the list, as on native: dropping it
-            // would shift every later source's index.
-            sources.push(BoxedReader(Box::new(JsCallbackReader::new(i as u32, len as u64))));
-        }
+        let sources = own_sources(source_lengths, held_count)
+            .map(|(i, len)| BoxedReader(Box::new(JsCallbackReader::new(i, len))))
+            .collect();
 
         let mut sinks = Vec::new();
         for i in 0..sink_count {
