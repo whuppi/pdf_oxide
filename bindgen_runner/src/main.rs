@@ -6,9 +6,10 @@
 //
 //   bindgen_runner [--opt=<level>] [--keep-names] <input.wasm> <out-dir>
 //
-// Produces <out-dir>/pdf_oxide.js + <out-dir>/pdf_oxide_bg.wasm, the
-// same outputs `wasm-bindgen --target web --out-name pdf_oxide` plus
-// `wasm-opt -O<level>` produced.
+// Produces <out-dir>/<name>.js + <out-dir>/<name>_bg.wasm, where <name> is
+// the input file's stem (the library that was compiled): the same outputs
+// `wasm-bindgen --target web --out-name <name>` plus `wasm-opt -O<level>`
+// produced.
 //
 //   bindgen_runner [--opt=<level>] [--keep-names] --asyncify <in.wasm> \
 //       <out.wasm> <onlylist-file> <imports>
@@ -115,6 +116,10 @@ fn main() -> anyhow::Result<()> {
     let input = PathBuf::from(&args[0]);
     let out_dir = PathBuf::from(&args[1]);
     fs::create_dir_all(&out_dir)?;
+    let name = input
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .ok_or_else(|| anyhow::anyhow!("{}: no file name to name the outputs by", args[0]))?;
 
     // omit_default_module_path defaults to TRUE in the library (the CLI
     // forces it false) — keep the no-arg `init()` sibling-URL fallback
@@ -125,13 +130,13 @@ fn main() -> anyhow::Result<()> {
         .web(true)?
         .typescript(false)
         .omit_default_module_path(false)
-        .out_name("pdf_oxide")
+        .out_name(name)
         .generate(&out_dir)?;
 
     // Optimize to a temp file and rename on success: writing the input
     // path directly would truncate the only copy on a mid-write crash.
-    let bg = out_dir.join("pdf_oxide_bg.wasm");
-    let tmp = out_dir.join("pdf_oxide_bg.wasm.opt");
+    let bg = out_dir.join(format!("{name}_bg.wasm"));
+    let tmp = out_dir.join(format!("{name}_bg.wasm.opt"));
     level.options().run(&bg, &tmp)?;
     fs::rename(&tmp, &bg)?;
     Ok(())
