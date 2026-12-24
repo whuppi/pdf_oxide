@@ -1210,12 +1210,15 @@ const ZIGZAG: [usize; 64] = [
     52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
-/// The samples of a decoded frame: its pixels' channels interleaved, rows
-/// `width` pixels wide, no padding.
+/// The samples of a decoded frame: `channels` bytes a pixel, rows `width`
+/// pixels wide, no padding.
 pub(crate) struct Samples {
     pub(crate) bytes: Vec<u8>,
     pub(crate) width: u32,
     pub(crate) height: u32,
+    /// The caller knows the count; the proofs check the decoder against it.
+    #[cfg(test)]
+    pub(crate) channels: usize,
 }
 
 /// The size of the inverse DCT, 1, 2, 4 or 8 samples a block side, for a
@@ -1428,7 +1431,13 @@ impl Jpeg {
             }
         }
         emit(f.mcus_y as usize - 1, &slots);
-        Ok(Samples { bytes, width: out_w, height: out_h })
+        Ok(Samples {
+            bytes,
+            width: out_w,
+            height: out_h,
+            #[cfg(test)]
+            channels,
+        })
     }
 }
 

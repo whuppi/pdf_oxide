@@ -47,13 +47,12 @@ pub(crate) struct FaceInfo {
     pub bold: bool,
     /// Whether it is the italic style.
     pub italic: bool,
-    /// The SHA-256 of the stored file, in lower-case hex.
-    // Read by the web loader, which fetches the face, and by the catalogue test.
-    #[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown")), allow(dead_code))]
+    /// The SHA-256 of the stored file, in lower-case hex. Read where the file is
+    /// fetched, on web, and by the catalogue test.
+    #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
     pub sha256: &'static str,
-    /// The size of the stored file in bytes.
-    // Read by the web loader, which fetches the face, and by the catalogue test.
-    #[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown")), allow(dead_code))]
+    /// The size of the stored file in bytes, read where the hash is.
+    #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
     pub stored_bytes: usize,
 }
 
@@ -63,10 +62,21 @@ const fn face(
     family: &'static str,
     class: FaceClass,
     (bold, italic): (bool, bool),
-    stored_bytes: usize,
-    sha256: &'static str,
+    _stored_bytes: usize,
+    _sha256: &'static str,
 ) -> FaceInfo {
-    FaceInfo { name, file, family, class, bold, italic, sha256, stored_bytes }
+    FaceInfo {
+        name,
+        file,
+        family,
+        class,
+        bold,
+        italic,
+        #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+        sha256: _sha256,
+        #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+        stored_bytes: _stored_bytes,
+    }
 }
 
 /// The standard fonts with a bundled face, twelve text fonts and ZapfDingbats.
