@@ -45,7 +45,7 @@ pub use field_flags::{
 pub use form_appearance::FormAppearanceGenerator;
 // ── pdf_manipulator patch: shared WinAnsi literal encoder ──
 pub(crate) use form_appearance::escape_pdf_string as encode_win_ansi_literal;
-pub(crate) use form_appearance::win_ansi_byte;
+pub(crate) use form_appearance::{show_win_ansi, win_ansi_byte, ShowText};
 // ── end pdf_manipulator patch ──
 pub use push_button::{FormAction, PushButtonWidget, SubmitFormFlags};
 pub use radio_button::{RadioButtonGroup, RadioButtonWidget};

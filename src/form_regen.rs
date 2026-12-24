@@ -183,6 +183,16 @@ impl PdfDocument {
         &self,
         annotation: &Annotation,
     ) -> Result<Option<GeneratedAppearance>> {
+        self.regenerate_widget_appearance_showing(annotation, &crate::writer::form_fields::show_win_ansi)
+    }
+
+    /// [`Self::regenerate_widget_appearance`] with `show` writing every text,
+    /// so a flatten can use fallback fonts.
+    pub(crate) fn regenerate_widget_appearance_showing(
+        &self,
+        annotation: &Annotation,
+        show: crate::writer::form_fields::ShowText<'_>,
+    ) -> Result<Option<GeneratedAppearance>> {
         use crate::annotation_types::WidgetFieldType;
         use crate::geometry::Rect;
         use crate::writer::FormAppearanceGenerator;
@@ -215,7 +225,7 @@ impl PdfDocument {
             Some(WidgetFieldType::Text) => {
                 let text = annotation.field_value.as_deref().unwrap_or("");
                 text_resources = Some(self.build_text_appearance_resources(&da_font));
-                text_generator.text_field_appearance(geom_rect, text, &da_font, font_size, da_color)
+                text_generator.text_field_appearance_showing(geom_rect, text, &da_font, font_size, da_color, show)
             },
             Some(WidgetFieldType::Checkbox { checked }) => {
                 if *checked {
@@ -234,7 +244,7 @@ impl PdfDocument {
             Some(WidgetFieldType::Button) => {
                 let caption = annotation.field_value.as_deref().unwrap_or("");
                 text_resources = Some(self.build_text_appearance_resources(&da_font));
-                text_generator.button_appearance(geom_rect, caption, &da_font, font_size, da_color)
+                text_generator.button_appearance_showing(geom_rect, caption, &da_font, font_size, da_color, show)
             },
             Some(WidgetFieldType::Choice { selected, .. }) => {
                 text_resources = Some(self.build_text_appearance_resources(&da_font));
@@ -252,8 +262,8 @@ impl PdfDocument {
                                 .map_or(value.as_str(), |o| o.display.as_str())
                         })
                         .unwrap_or("");
-                    text_generator.text_field_appearance(
-                        geom_rect, text, &da_font, font_size, da_color,
+                    text_generator.text_field_appearance_showing(
+                        geom_rect, text, &da_font, font_size, da_color, show,
                     )
                 } else {
                     let display: Vec<String> =
@@ -263,8 +273,8 @@ impl PdfDocument {
                         .iter()
                         .map(|o| view.selected.contains(&o.export))
                         .collect();
-                    text_generator.list_box_appearance(
-                        geom_rect, &display, &chosen, view.first, &da_font, font_size, da_color,
+                    text_generator.list_box_appearance_showing(
+                        geom_rect, &display, &chosen, view.first, &da_font, font_size, da_color, show,
                     )
                 }
             },
@@ -282,10 +292,9 @@ impl PdfDocument {
 }
 
 impl PdfDocument {
-    /// The characters that [`Self::regenerate_widget_appearance`] would write
-    /// as `?`: those of the text it draws for `annotation` that the `/DA`
-    /// font has no code for. With the font's `/DA` name.
-    pub(crate) fn undrawable_widget_text(&self, annotation: &Annotation) -> (String, String) {
+    /// The texts [`Self::regenerate_widget_appearance`] draws for
+    /// `annotation`, and its `/DA` font's name.
+    pub(crate) fn widget_texts(&self, annotation: &Annotation) -> (Vec<String>, String) {
         use crate::annotation_types::WidgetFieldType;
 
         let texts: Vec<String> = match annotation.field_type.as_ref() {
@@ -311,14 +320,8 @@ impl PdfDocument {
             },
             _ => Vec::new(),
         };
-        let mut missing = String::new();
-        for c in texts.iter().flat_map(|text| text.chars()) {
-            if crate::writer::form_fields::win_ansi_byte(c).is_none() && !missing.contains(c) {
-                missing.push(c);
-            }
-        }
         let (da_font, _, _) = Self::parse_da(&self.effective_da(annotation).unwrap_or_default());
-        (missing, da_font)
+        (texts, da_font)
     }
 }
 
