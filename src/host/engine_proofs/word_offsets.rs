@@ -3,6 +3,7 @@
 
 use super::redact_save::{obj, stream, write_pdf};
 use crate::document::PdfDocument;
+use unicode_normalization::UnicodeNormalization;
 
 const FIRST: &[&str] =
     &["already", "be", "in", "the", "tree", "since", "otherwise", "the", "insert"];
@@ -80,8 +81,8 @@ fn a_letter_under_an_accent_keeps_its_place() {
     // Six glyphs, a tenth of a point taken back, and the word gap.
     let second = 100.0 + 6.0 * GLYPH - 0.1 + GAP;
     assert_eq!(got.len(), 2, "{got:?}");
-    assert!(got[0].0 == "Bal\u{b4}azs" && (got[0].1 - 100.0).abs() < 0.3, "{got:?}");
-    assert!(got[1].0 == "B\u{b4}anhelyi" && (got[1].1 - second).abs() < 0.3, "{got:?}");
+    assert!(got[0].0 == "Bal\u{e1}zs" && (got[0].1 - 100.0).abs() < 0.3, "{got:?}");
+    assert!(got[1].0 == "B\u{e1}nhelyi" && (got[1].1 - second).abs() < 0.3, "{got:?}");
 }
 
 /// A page of Helvetica or Courier, as `font` says, showing `content`.
@@ -108,8 +109,13 @@ fn misplaced(doc: &PdfDocument) -> Vec<(String, char, f32)> {
     for span in doc.extract_spans(0).unwrap() {
         assert_eq!(span.char_x_offsets.len(), span.text.chars().count(), "{:?}", span.text);
         for (c, x) in span.text.chars().zip(&span.char_x_offsets) {
+            // A composed letter stands where one of its two glyphs does.
             if !c.is_whitespace()
-                && !drawn.iter().any(|d| d.char == c && (d.origin_x - x).abs() < 0.05)
+                && !drawn.iter().any(|d| {
+                    let same = d.char == c
+                        || std::iter::once(c).nfd().next() == Some(d.char) && c != d.char;
+                    same && (d.origin_x - x).abs() < if c == d.char { 0.05 } else { 3.0 }
+                })
             {
                 wrong.push((span.text.clone(), c, *x));
             }
@@ -122,9 +128,15 @@ fn misplaced(doc: &PdfDocument) -> Vec<(String, char, f32)> {
 /// starts before it. Stamped positions are not on the wire.
 #[test]
 fn a_letter_wider_than_its_accent_keeps_its_place() {
+    // The letter goes back the accent's advance and 1.1 pt more.
+    let acute = page_of("Helvetica", "BT /F1 10 Tf 100 700 Td (\\302) Tj ET")
+        .extract_chars(0)
+        .unwrap()[0]
+        .advance_width;
+    let back = ((acute + 1.1) * 100.0).round();
     let doc = page_of(
         "Helvetica",
-        "BT /F1 10 Tf 100 700 Td [(Bal\\302) 660 (azs)-328(B\\302) 660 (anhelyi)] TJ ET",
+        &format!("BT /F1 10 Tf 100 700 Td [(Bal\\302) {back} (azs)-328(B\\302) {back} (anhelyi)] TJ ET"),
     );
     let drawn = doc.extract_chars(0).unwrap();
     let accent = drawn.iter().position(|c| c.char == '\u{b4}').unwrap();
@@ -179,8 +191,6 @@ fn an_accent_that_is_its_own_character_moves_no_letter() {
 /// the text holds that character. A Dart battery cannot draw a glyph back over
 /// another with the builder.
 #[test]
-#[ignore = "an accent drawn as its own glyph in the middle of a run is composed only when it \
-            starts a span: the text reads the mark beside its letter"]
 fn an_accent_drawn_over_its_letter_reads_as_one_character() {
     let page = write_pdf(&[
         obj(1, "<< /Type /Catalog /Pages 2 0 R >>"),

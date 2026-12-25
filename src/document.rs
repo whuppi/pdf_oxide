@@ -442,6 +442,51 @@ fn combining_for(spacing: char) -> Option<char> {
 }
 // ── end pdf_manipulator patch ──
 
+// ── pdf_manipulator patch: an accent drawn over its letter is one character ──
+/// Composes each spacing accent of `span` with the letter after it that is
+/// drawn under it, as TeX draws `\'a` in a font without the accented letter.
+/// The stamped positions say which letter that is: one that starts no more
+/// than a fifth of an em after its accent, where a letter set beside an accent
+/// starts an accent's advance after it, a third of an em or more.
+fn compose_overlaid_accents(span: &mut crate::layout::TextSpan) {
+    use unicode_normalization::UnicodeNormalization;
+
+    if !span.text.chars().any(|c| combining_for(c).is_some()) {
+        return;
+    }
+    let mut chars: Vec<char> = span.text.chars().collect();
+    if chars.len() != span.char_x_offsets.len() || chars.len() != span.char_widths.len() {
+        return;
+    }
+    let size = span.font_size;
+    let mut composed_any = false;
+    let mut i = 0;
+    while i + 1 < chars.len() {
+        let (letter, width) = (chars[i + 1], span.char_widths[i + 1]);
+        let after = span.char_x_offsets[i + 1] - span.char_x_offsets[i];
+        let single = combining_for(chars[i])
+            .filter(|_| letter.is_alphabetic() && (-width * 0.5..=size * 0.2).contains(&after))
+            .and_then(|mark| {
+                let mut both = [letter, mark].into_iter().nfc();
+                both.next().filter(|_| both.next().is_none())
+            });
+        if let Some(composed) = single {
+            chars[i] = composed;
+            chars.remove(i + 1);
+            // The advances still add up to where the next glyph stands.
+            span.char_widths[i] += span.char_widths.remove(i + 1);
+            let under = span.char_x_offsets.remove(i + 1);
+            span.char_x_offsets[i] = span.char_x_offsets[i].min(under);
+            composed_any = true;
+        }
+        i += 1;
+    }
+    if composed_any {
+        span.text = chars.into_iter().collect();
+    }
+}
+// ── end pdf_manipulator patch ──
+
 /// PDF document.
 ///
 /// This structure represents an open PDF document, providing access to:
@@ -14451,6 +14496,11 @@ impl PdfDocument {
         // consumers do.
         // ── pdf_manipulator patch: the cancel check rides to the char extraction ──
         self.stamp_char_x_offsets(page_index, &mut spans, cancel);
+        // ── pdf_manipulator patch: an accent drawn over its letter is one character ──
+        for span in &mut spans {
+            compose_overlaid_accents(span);
+        }
+        // ── end pdf_manipulator patch ──
         // A cancel the stamping swallowed is reported here.
         crate::cancel::poll()?;
         // ── end pdf_manipulator patch ──
