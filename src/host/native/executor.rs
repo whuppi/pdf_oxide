@@ -292,6 +292,9 @@ pub struct ExecutorController {
     /// the last job it finished or reset it ran. Stored before the answer is
     /// posted, so the host reads it after the answer.
     heap_peak: AtomicUsize,
+    /// Why the executor got no thread, once it was refused one. It then takes
+    /// no lease, and every job and reset is answered with this.
+    pub(crate) refusal: std::sync::OnceLock<String>,
 }
 
 impl ExecutorController {
@@ -307,6 +310,7 @@ impl ExecutorController {
             lease: AtomicU64::new(0),
             last_lease: AtomicU64::new(0),
             heap_peak: AtomicUsize::new(0),
+            refusal: std::sync::OnceLock::new(),
         }
     }
 
@@ -324,7 +328,8 @@ impl ExecutorController {
     /// release it could still owe.
     pub fn begin_lease(&self) -> Option<u64> {
         let cancel_flags = self.cancel_flags.lock().unwrap();
-        if !cancel_flags.is_empty()
+        if self.refusal.get().is_some()
+            || !cancel_flags.is_empty()
             || self.channels.live_count() != 0
             || self.dead.load(Ordering::SeqCst)
         {

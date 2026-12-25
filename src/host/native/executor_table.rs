@@ -14,11 +14,14 @@
 //! ## The no-exhaustion budget
 //!
 //! At most `MAX_EXECUTORS_GLOBAL` executor threads exist process-wide, across
-//! ALL instances. Hitting the cap never errors and never spins:
-//! the executor is created immediately (its mailbox accepts and buffers
-//! jobs), but its THREAD starts later — the boot request waits in a
-//! FIFO, and a dying executor's last act is handing its budget slot to
-//! the next waiter. Executors terminated while still waiting are skipped.
+//! ALL instances. Hitting the cap never spins: the executor is created
+//! immediately (its mailbox accepts and buffers jobs), but its THREAD starts
+//! later — the boot request waits in a FIFO, and a dying executor's last act
+//! is handing its budget slot to the next waiter. Executors terminated while
+//! still waiting are skipped. A thread is only freed when an executor ends,
+//! so a wait has a bound (`QUEUE_PATIENCE`): past it the executor is
+//! refused, and answers its jobs with an error that says how many threads are
+//! in use, since a hang must not be the answer to a budget that is spent.
 //!
 //! ## Terminate semantics
 //!
@@ -38,10 +41,14 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
+use std::time::{Duration, Instant};
 
 /// Hard cap on executor threads across the whole process. Far above what
 /// any sane workload runs concurrently, far below any OS thread limit.
 pub const MAX_EXECUTORS_GLOBAL: usize = 128;
+
+/// The longest a boot waits for a thread before it is refused.
+pub const QUEUE_PATIENCE: Duration = Duration::from_secs(10);
 
 // ── Global state: the table and the budget ─────────────────────────
 
@@ -59,6 +66,8 @@ struct PendingStart {
     key: u64,
     controller: Arc<ExecutorController>,
     mailbox: Receiver<Mail>,
+    /// When the boot is refused if no thread came free.
+    deadline: Instant,
 }
 
 struct Budget {
@@ -68,6 +77,10 @@ struct Budget {
     live: usize,
     /// Lanes waiting for a thread slot, strict FIFO.
     waiters: VecDeque<PendingStart>,
+    /// How long a waiter waits.
+    patience: Duration,
+    /// Whether the thread that refuses expired waiters is running.
+    watching: bool,
 }
 
 fn budget() -> &'static Mutex<Budget> {
@@ -77,23 +90,67 @@ fn budget() -> &'static Mutex<Budget> {
 
 impl Budget {
     fn new(limit: usize) -> Self {
-        Budget { limit, live: 0, waiters: VecDeque::new() }
+        Self::with_patience(limit, QUEUE_PATIENCE)
+    }
+
+    fn with_patience(limit: usize, patience: Duration) -> Self {
+        Budget { limit, live: 0, waiters: VecDeque::new(), patience, watching: false }
     }
 }
 
-/// Answers every job queued for an executor that never started with a
-/// cancelled post — EVERY accepted job posts exactly once, started executor
-/// or not. That post is the host's memory-safe signal to free the job's
-/// buffers.
-fn cancel_pending(p: PendingStart) {
+/// Answers every job queued for an executor that never started with `answer`
+/// — EVERY accepted job posts exactly once, started executor or not. That
+/// post is the host's memory-safe signal to free the job's buffers. No job
+/// can be queued after this: the mailbox is closed first, and a submit sends
+/// under its lock.
+fn answer_pending(p: PendingStart, answer: &[u8]) {
+    *p.controller.mailbox.lock().unwrap() = None;
     while let Ok(mail) = p.mailbox.try_recv() {
         let port = match mail {
             Mail::Job(job) => job.result_port,
             Mail::Reset { result_port } => result_port,
         };
-        post_result(port, ResponseWriter::cancelled());
+        post_result(port, answer.to_vec());
     }
     p.controller.cancel_flags.lock().unwrap().clear();
+}
+
+/// Refuses the waiters whose deadline passed, until none waits.
+fn watch_waiters(budget: &'static Mutex<Budget>) {
+    loop {
+        let (expired, live, patience) = {
+            let mut b = budget.lock().unwrap();
+            let Some(front) = b.waiters.front() else {
+                b.watching = false;
+                return;
+            };
+            // Every waiter waits the same time, so the front expires first.
+            let now = Instant::now();
+            if front.deadline > now {
+                let wait = front.deadline - now;
+                drop(b);
+                thread::sleep(wait);
+                continue;
+            }
+            let (live, patience) = (b.live, b.patience);
+            match b.waiters.pop_front() {
+                Some(p) => (p, live, patience),
+                None => continue,
+            }
+        };
+        if expired.controller.cancel.load(Ordering::SeqCst) {
+            answer_pending(expired, &ResponseWriter::cancelled());
+            continue;
+        }
+        let refusal = format!(
+            "no executor thread is free: {live} are in use, and none was freed within {} seconds",
+            patience.as_secs()
+        );
+        // Set before the mailbox closes, so a submit that finds it closed
+        // finds the reason.
+        let refusal = expired.controller.refusal.get_or_init(|| refusal).clone();
+        answer_pending(expired, &ResponseWriter::error(&refusal));
+    }
 }
 
 /// Returns the budget slot on thread exit — even on unwind, so a
@@ -109,7 +166,7 @@ impl Drop for SlotGuard {
                 // by `terminate_in`: answer its jobs, then hand the slot to
                 // the next waiter.
                 Some(p) if p.controller.cancel.load(Ordering::SeqCst) => {
-                    cancel_pending(p);
+                    answer_pending(p, &ResponseWriter::cancelled());
                     continue;
                 }
                 // Transfer the slot: `live` stays unchanged.
@@ -144,8 +201,9 @@ fn start_thread(
 // ── Public operations (called by the FFI surface and by tests) ─────
 
 /// Boot an executor. Returns its key immediately; the thread starts now
-/// (budget permitting) or when a slot frees (FIFO). Never blocks,
-/// never errors.
+/// (budget permitting) or when a slot frees (FIFO), and the executor is
+/// refused when none does within `QUEUE_PATIENCE`. Never blocks, never
+/// errors.
 pub fn boot() -> u64 {
     boot_in(budget())
 }
@@ -162,7 +220,15 @@ fn boot_in(budget: &'static Mutex<Budget>) -> u64 {
         b.live += 1;
         start_thread(budget, key, receiver, controller);
     } else {
-        b.waiters.push_back(PendingStart { key, controller, mailbox: receiver });
+        let deadline = Instant::now() + b.patience;
+        b.waiters.push_back(PendingStart { key, controller, mailbox: receiver, deadline });
+        if !b.watching {
+            b.watching = true;
+            thread::Builder::new()
+                .name("pdf-executor-watch".into())
+                .spawn(move || watch_waiters(budget))
+                .expect("failed to start the executor watch thread");
+        }
     }
 
     key
@@ -197,30 +263,30 @@ pub fn submit(executor_key: u64, lease: u64, job: Job) {
         return;
     }
 
-    let sender = controller.mailbox.lock().unwrap().clone();
-    match sender {
-        Some(sender) => {
-            let result_port = job.result_port;
-            let job_id = job.job_id;
-            if sender.send(Mail::Job(job)).is_err() {
-                // Receiver gone: the executor was terminated while waiting for a
-                // budget slot and its mailbox was discarded.
-                controller.cancel_flags.lock().unwrap().remove(&job_id);
-                post_result(result_port, ResponseWriter::cancelled());
-            }
+    // Sent under the mailbox lock: whoever closes the mailbox then drains it
+    // sees every job, so none is dropped without its post. The send never
+    // blocks.
+    let refused = {
+        let mailbox = controller.mailbox.lock().unwrap();
+        match mailbox.as_ref() {
+            Some(sender) => sender.send(Mail::Job(job)).err().map(|unsent| unsent.0),
+            None => Some(Mail::Job(job)),
         }
-        None => {
-            // Terminated, or stopped after a panic, between the table lookup
-            // and here.
-            controller.cancel_flags.lock().unwrap().remove(&job.job_id);
-            let bytes = if controller.dead.load(Ordering::SeqCst) {
-                ResponseWriter::error(ENGINE_DEAD_MESSAGE)
-            } else {
-                ResponseWriter::cancelled()
-            };
-            post_result(job.result_port, bytes);
-        }
-    }
+    };
+    let Some(Mail::Job(job)) = refused else {
+        return;
+    };
+    // Terminated, refused a thread, or stopped after a panic, between the
+    // table lookup and here.
+    controller.cancel_flags.lock().unwrap().remove(&job.job_id);
+    let bytes = if let Some(refusal) = controller.refusal.get() {
+        ResponseWriter::error(refusal)
+    } else if controller.dead.load(Ordering::SeqCst) {
+        ResponseWriter::error(ENGINE_DEAD_MESSAGE)
+    } else {
+        ResponseWriter::cancelled()
+    };
+    post_result(job.result_port, bytes);
 }
 
 /// Cancel one job. Instant, idempotent. Queued → it will be skipped
@@ -246,6 +312,10 @@ pub fn reset(executor_key: u64, lease: u64, result_port: i64) {
         post_result(result_port, ResponseWriter::cancelled());
         return;
     };
+    if let Some(refusal) = controller.refusal.get() {
+        post_result(result_port, ResponseWriter::error(refusal));
+        return;
+    }
     if let Err(refusal) = controller.request_reset(lease, result_port) {
         post_result(result_port, ResponseWriter::error(refusal));
     }
@@ -295,7 +365,7 @@ fn terminate_in(budget: &Mutex<Budget>, executor_key: u64) {
         b.waiters.iter().position(|p| p.key == executor_key).and_then(|at| b.waiters.remove(at))
     };
     if let Some(p) = waiting {
-        cancel_pending(p);
+        answer_pending(p, &ResponseWriter::cancelled());
     }
 }
 
@@ -427,6 +497,14 @@ pub extern "C" fn executor_heap_peak(executor_key: u64) -> u64 {
 #[no_mangle]
 pub extern "C" fn executor_terminate(executor_key: u64) {
     terminate(executor_key);
+}
+
+/// [`executor_terminate`] in the shape of a `Dart_HandleFinalizer`, so the
+/// host's finalizer ends the executors of an isolate that dies: the token is
+/// the executor's key. A key is a count from 1, so it fits a 32-bit pointer.
+#[no_mangle]
+pub extern "C" fn executor_terminate_token(token: *mut std::ffi::c_void) {
+    terminate(token as usize as u64);
 }
 
 /// Release one held channel (its handle was disposed). The caller
@@ -881,6 +959,57 @@ mod tests {
         assert!(wait_until(Duration::from_secs(5), || tickets_empty(&controller)));
         assert_eq!(controller.channels.live_count(), 1, "a stale reset dropped the current lease's channel");
         terminate(key);
+    }
+
+    /// A budget of its own, so a test can fill it without starving the others.
+    fn impatient_budget(limit: usize, patience: Duration) -> &'static Mutex<Budget> {
+        Box::leak(Box::new(Mutex::new(Budget::with_patience(limit, patience))))
+    }
+
+    #[test]
+    fn a_boot_that_waits_too_long_for_a_thread_answers_its_jobs() {
+        let budget = impatient_budget(1, Duration::from_millis(50));
+        let holder = boot_in(budget);
+        let queued = boot_in(budget);
+        let controller = controller_for(queued).unwrap();
+        let lease = begin_lease(queued);
+        assert_ne!(lease, 0, "a queued executor takes a lease while it waits");
+        submit(queued, lease, quiet_job(1));
+        assert!(!tickets_empty(&controller), "the job waits with the executor");
+
+        assert!(
+            wait_until(Duration::from_secs(5), || tickets_empty(&controller)),
+            "the job of a starved executor was never answered"
+        );
+        assert!(budget.lock().unwrap().waiters.is_empty());
+        let refusal = controller.refusal.get().unwrap();
+        assert!(refusal.contains("1 are in use"), "{refusal}");
+        assert_eq!(begin_lease(queued), 0, "a starved executor takes no new lease");
+        submit(queued, lease, quiet_job(2));
+        assert!(tickets_empty(&controller), "a later job is answered at once");
+        terminate_in(budget, queued);
+        terminate_in(budget, holder);
+    }
+
+    #[test]
+    fn a_queued_boot_whose_slot_frees_in_time_runs() {
+        let budget = impatient_budget(1, Duration::from_secs(30));
+        let holder = boot_in(budget);
+        let queued = boot_in(budget);
+        let controller = controller_for(queued).unwrap();
+        let lease = begin_lease(queued);
+        submit(queued, lease, quiet_job(1));
+        terminate_in(budget, holder);
+        assert!(wait_until(Duration::from_secs(10), || tickets_empty(&controller)));
+        assert!(controller.refusal.get().is_none());
+        terminate_in(budget, queued);
+    }
+
+    #[test]
+    fn the_terminate_token_is_the_key() {
+        let key = boot();
+        executor_terminate_token(key as usize as *mut std::ffi::c_void);
+        assert!(controller_for(key).is_none());
     }
 
     #[test]
