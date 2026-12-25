@@ -3933,7 +3933,7 @@ impl PageRenderer {
                     total += adv;
                 },
                 TextElement::Offset(offset) => {
-                    let shift = (-offset / 1000.0) * gs_local.font_size;
+                    let shift = crate::rendering::text_rasterizer::tj_shift(*offset, &gs_local);
                     gs_local.advance_text_matrix(shift);
                     total += shift;
                 },
@@ -4036,7 +4036,7 @@ impl PageRenderer {
                             let px = x_cursor * h_scale;
                             let glyph_transform = combined_base
                                 .pre_translate(px, gs.text_rise)
-                                .pre_scale(font_size, font_size)
+                                .pre_scale(font_size * h_scale, font_size)
                                 .pre_concat(font_matrix);
                             let _ = self.render_type3_glyph(
                                 pixmap,

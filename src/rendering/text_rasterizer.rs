@@ -423,6 +423,19 @@ fn paint_glyph(
     gs: &GraphicsState,
     scale: f32,
 ) {
+    // Th stretches the glyph itself, not only its place (§9.4.4). It is applied
+    // to the outline, so a stroked outline keeps the line width of the state.
+    let stretched;
+    let path = if gs.horizontal_scaling == 100.0 {
+        path
+    } else {
+        let th = gs.horizontal_scaling / 100.0;
+        let Some(path) = path.clone().transform(Transform::from_scale(th, 1.0)) else {
+            return;
+        };
+        stretched = path;
+        &stretched
+    };
     if !gs.stroke_glyph_outlines {
         guarded_fill_path(pixmap, path, paint, tiny_skia::FillRule::Winding, transform, clip_mask);
         return;
@@ -897,8 +910,7 @@ impl TextRasterizer {
                     // axis. The axis swap is applied by the caller via
                     // advance_text_matrix; here we just accumulate the
                     // scalar magnitude.
-                    let shift = (-offset / 1000.0) * gs.font_size;
-                    total += shift;
+                    total += tj_shift(*offset, gs);
                 },
             }
         }
@@ -953,7 +965,7 @@ impl TextRasterizer {
                     total_advance += advance;
                 },
                 TextElement::Offset(offset) => {
-                    let shift = (-offset / 1000.0) * current_gs.font_size;
+                    let shift = tj_shift(*offset, &current_gs);
                     current_gs.advance_text_matrix(shift);
                     total_advance += shift;
                 },
@@ -1581,7 +1593,8 @@ impl TextRasterizer {
         // this as a scalar; in vertical mode the cursor advances in y but
         // the magnitude is identically meaningful to the matrix-update
         // helper (which itself handles the axis swap).
-        Ok(if wmode == 0 { x_cursor } else { y_cursor })
+        // §9.4.4: tx = ((w0·Tfs)+Tc+Tw)·Th, ty has no Th factor.
+        Ok(if wmode == 0 { x_cursor * h_scale } else { y_cursor })
     }
     // ── pdf_manipulator patch: no shaper exists to bypass ──
     /// Render text using direct CID-to-GID mapping.
@@ -1769,7 +1782,7 @@ impl TextRasterizer {
             dropped.report(&font_info.base_font, self);
         }
 
-        Ok(if wmode == 0 { x_cursor } else { y_cursor })
+        Ok(if wmode == 0 { x_cursor * h_scale } else { y_cursor })
     }
 
     /// Paint a Tj / TJ string for an Adobe predefined CIDFont whose source
@@ -2007,9 +2020,9 @@ impl TextRasterizer {
         let h_scale = gs.horizontal_scaling / 100.0;
 
         for c in text.chars() {
-            x_cursor += (char_width + gs.char_space) / h_scale;
+            x_cursor += char_width + gs.char_space;
             if c == ' ' {
-                x_cursor += gs.word_space / h_scale;
+                x_cursor += gs.word_space;
             }
         }
 
@@ -2021,6 +2034,17 @@ impl TextRasterizer {
 impl Default for TextRasterizer {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// The movement of a `TJ` number: `-offset/1000 × Tfs` along the writing axis,
+/// stretched by Th when that axis is x (§9.4.4).
+pub(crate) fn tj_shift(offset: f32, gs: &GraphicsState) -> f32 {
+    let shift = (-offset / 1000.0) * gs.font_size;
+    if gs.text_wmode == 0 {
+        shift * gs.horizontal_scaling / 100.0
+    } else {
+        shift
     }
 }
 
