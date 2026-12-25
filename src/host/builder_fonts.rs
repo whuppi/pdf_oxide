@@ -307,6 +307,12 @@ pub(crate) fn set_building(op: &'static str) {
     BUILDING.with(|b| b.set(op));
 }
 
+/// Lets go of the env the advances were measured in, when the executor that
+/// measured them drops.
+pub(crate) fn forget_advances() {
+    ADVANCES.with(|cell| cell.borrow_mut().take());
+}
+
 /// The advance of `c` in em, in the face that draws it: the first candidate of
 /// the executor's env that covers it and may be embedded. Half an em when none
 /// does, which the build refuses. Layout measures text with this, so a line

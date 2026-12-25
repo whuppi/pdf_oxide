@@ -35,5 +35,5 @@ src/host/font_embed/faces.rs::DECODED  machine  the twelve shipped faces decoded
 src/host/font_env.rs::DB  machine  the face database of an env that holds the bundled faces alone, the same for every executor, built once; built in heap::process_owned
 src/rendering/text_rasterizer.rs::BUNDLED_FACES  machine  the bundled Liberation faces parsed, each once on first draw and read only
 src/rendering/text_rasterizer.rs::RENDER_CJK_FALLBACK_FACE  machine  the bundled CJK face, parsed once
-src/host/builder_fonts.rs::ADVANCES  thread  the advances of the characters the standard fonts cannot encode, measured in one env; dropped when the env is replaced
+src/host/builder_fonts.rs::ADVANCES  thread  the advances of the characters the standard fonts cannot encode, measured in one env; dropped when the env is replaced or the executor's state drops
 src/host/builder_fonts.rs::BUILDING  thread  the name of the op whose build is running, which a refused text names; set before each build

@@ -148,6 +148,11 @@ fn stored(index: usize) -> Result<Cow<'static, [u8]>, &'static str> {
 /// loaded ends the operation with an I/O error that names its file, never
 /// with a font reported as missing.
 fn decode(index: usize) -> Option<Vec<u8>> {
+    // A job whose source already failed asks the host for nothing more: each
+    // text run would otherwise ask for the same missing face again.
+    if crate::host::bridge_api::source_failure().is_some() {
+        return None;
+    }
     let loaded = stored(index).and_then(|stored| {
         let mut face = Vec::new();
         brotli::Decompressor::new(&*stored, 4096)

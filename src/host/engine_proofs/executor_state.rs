@@ -94,6 +94,20 @@ fn fonts_that_load_fonts_render_and_extract_inside_a_lane() {
 /// configuration to every lane, and which fonts a lane holds shows only in the
 /// font the engine embeds, which a form fixture would have to render to tell.
 #[test]
+fn an_executor_that_is_reset_keeps_nothing_of_its_fonts() {
+    use crate::host::font_env::{self, FontEnv, StandardFaces};
+    use std::sync::Arc;
+    let lane = EngineState::new();
+    font_env::install(FontEnv::new(StandardFaces::Bundled, Vec::new(), vec![Arc::from(vec![1, 2, 3])]));
+    let held = font_env::current();
+    // A character no standard encoding holds: its advance is measured and
+    // remembered with the env it was measured in.
+    crate::host::builder_fonts::advance_em('\u{3a9}');
+    drop(lane);
+    assert_eq!(Arc::strong_count(&held), 1, "the dropped executor's fonts are still held");
+}
+
+#[test]
 fn a_font_env_installed_twice_is_the_second() {
     use crate::host::font_env::{self, FontEnv, StandardFaces};
     use std::sync::Arc;
