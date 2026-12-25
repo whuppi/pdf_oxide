@@ -12,6 +12,7 @@ use crate::host::engine_state::EngineState;
 use crate::host::native::callback_reader::CallbackReader;
 use crate::host::native::callback_writer::CallbackWriter;
 use crate::host::native::cancel::CancelFlags;
+use crate::host::native::notify::Notify;
 use crate::host::native::shared_buffer::{self as sb, read_channel as rc, write_channel as wc};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
@@ -52,15 +53,15 @@ unsafe fn serve(which: usize) {
     sb::host_respond(channel, rc::OFFSET_REQUEST_SEQ, rc::OFFSET_RESPONSE, sb::FLAG_READY);
 }
 
-unsafe extern "C" fn serve_own() {
+unsafe extern "C" fn serve_own(_: i64) {
     serve(OWN);
 }
 
-unsafe extern "C" fn serve_data() {
+unsafe extern "C" fn serve_data(_: i64) {
     serve(DATA);
 }
 
-unsafe extern "C" fn take_chunk() {
+unsafe extern "C" fn take_chunk(_: i64) {
     let sink = SINK.load(Ordering::SeqCst);
     let length = sb::read_i64(sink, wc::OFFSET_CHUNK_LENGTH) as usize;
     let chunk = std::slice::from_raw_parts(sb::data_ptr(sink, wc::OFFSET_DATA), length);
@@ -100,11 +101,11 @@ fn channel(size: usize, sync_offset: usize) -> *mut u8 {
     ptr
 }
 
-fn reader(which: usize, notify: unsafe extern "C" fn()) -> CallbackReader {
+fn reader(which: usize, serve: unsafe extern "C" fn(i64)) -> CallbackReader {
     let buf = channel(rc::TOTAL_SIZE, rc::OFFSET_SYNC_PTR);
     CHANNEL[which].store(buf, Ordering::SeqCst);
     let len = SOURCE.lock().unwrap()[which].len() as u64;
-    unsafe { CallbackReader::new(buf, notify, len, CancelFlags::unconnected(), crate::host::read_blocks::Plan::native(1, rc::DATA_CAPACITY)) }
+    unsafe { CallbackReader::new(buf, Notify::calling(serve), len, CancelFlags::unconnected(), crate::host::read_blocks::Plan::native(1, rc::DATA_CAPACITY)) }
 }
 
 // ── Requests ──
@@ -420,7 +421,7 @@ fn run_op(scenario: Scenario, state: &mut EngineState, handle: i32, bad_trip: us
 fn sink() -> BoxedWriter {
     let buf = channel(wc::TOTAL_SIZE, wc::OFFSET_SYNC_PTR);
     SINK.store(buf, Ordering::SeqCst);
-    BoxedWriter::buffered(unsafe { CallbackWriter::new(buf, take_chunk, CancelFlags::unconnected()) })
+    BoxedWriter::buffered(unsafe { CallbackWriter::new(buf, Notify::calling(take_chunk), CancelFlags::unconnected()) })
 }
 
 /// What a caller sees of the handle: its saved bytes without the file

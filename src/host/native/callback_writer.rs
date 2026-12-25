@@ -21,16 +21,17 @@
 //! never touches), and the token + flag
 //! are re-checked before notifying, under the pair mutex the terminating caller
 //! must take first — so once a terminate returns, this writer will never
-//! invoke `notify_fn` again.
+//! wake the host again.
 
 use crate::host::native::cancel::CancelFlags;
+use crate::host::native::notify::Notify;
 use crate::host::native::shared_buffer::{self as sb, write_channel as wc};
 use std::io::{self, Write};
 
 /// Write+Seek implementation backed by shared-memory I/O with the host.
 pub struct CallbackWriter {
     buf: *mut u8,
-    notify_fn: unsafe extern "C" fn(),
+    notify: Notify,
     token: CancelFlags,
     pending: usize,
 }
@@ -43,14 +44,13 @@ impl CallbackWriter {
     ///
     /// - `buf` must point to a write-channel buffer (`wc::TOTAL_SIZE` bytes)
     ///   with sync initialized via `sb::init_sync`.
-    /// - `notify_fn` must be safe to call from any thread.
     /// - The buffer must outlive this writer.
     pub unsafe fn new(
         buf: *mut u8,
-        notify_fn: unsafe extern "C" fn(),
+        notify: Notify,
         token: CancelFlags,
     ) -> Self {
-        Self { buf, notify_fn, token, pending: 0 }
+        Self { buf, notify, token, pending: 0 }
     }
 
     fn is_cancelled(&self) -> bool {
@@ -82,7 +82,7 @@ impl CallbackWriter {
             return Err(crate::host::native::cancel::cancelled());
         }
 
-        unsafe { (self.notify_fn)(); }
+        self.notify.ring();
 
         let flags = sb::wait_for_response(
             pair,
@@ -165,7 +165,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    unsafe extern "C" fn noop_notify() {}
+    unsafe extern "C" fn noop_notify(_: i64) {}
 
     #[test]
     fn cancelled_write_returns_non_retryable_error() {
@@ -175,7 +175,7 @@ mod tests {
         let job = Arc::new(AtomicBool::new(true));
         let token = CancelFlags::new(Arc::new(AtomicBool::new(false)), job);
         let mut writer = unsafe {
-            CallbackWriter::new(buf.as_mut_ptr(), noop_notify, token)
+            CallbackWriter::new(buf.as_mut_ptr(), Notify::calling(noop_notify), token)
         };
         let err = writer.write(&[1, 2, 3]).unwrap_err();
         // Must NOT be Interrupted — std combinators retry that kind.
@@ -190,7 +190,7 @@ mod tests {
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
     /// The host's acknowledgement of the chunk just announced.
-    unsafe extern "C" fn acknowledging_notify() {
+    unsafe extern "C" fn acknowledging_notify(_: i64) {
         CHUNKS.fetch_add(1, Ordering::SeqCst);
         let buf = CHANNEL.load(Ordering::SeqCst);
         sb::host_respond(buf, wc::OFFSET_REQUEST_SEQ, wc::OFFSET_RESPONSE, sb::FLAG_ACK);
@@ -205,7 +205,7 @@ mod tests {
         CHANNEL.store(buf.as_mut_ptr(), Ordering::SeqCst);
         CHUNKS.store(0, Ordering::SeqCst);
         let mut writer = Some(unsafe {
-            CallbackWriter::new(buf.as_mut_ptr(), acknowledging_notify, CancelFlags::unconnected())
+            CallbackWriter::new(buf.as_mut_ptr(), Notify::calling(acknowledging_notify), CancelFlags::unconnected())
         });
         let outcome = catch_unwind(AssertUnwindSafe(|| body(&mut writer)));
         drop(writer);
@@ -252,7 +252,7 @@ mod tests {
     fn empty_write_returns_zero() {
         let mut writer = CallbackWriter {
             buf: std::ptr::null_mut(),
-            notify_fn: noop_notify,
+            notify: Notify::calling(noop_notify),
             token: CancelFlags::unconnected(),
             pending: 0,
         };

@@ -12,6 +12,7 @@ use crate::document::PdfDocument;
 use crate::editor::{DocumentEditor, SaveOptions};
 use crate::host::images::execute::reduce_images;
 use crate::host::images::policy::{Chroma, Policy};
+use crate::host::native::notify::Notify;
 use crate::host::native::cancel::CancelFlags;
 use crate::host::native::callback_reader::CallbackReader;
 use crate::host::native::shared_buffer::{self as sb, read_channel as rc};
@@ -28,7 +29,7 @@ static SOURCE: OnceLock<Vec<u8>> = OnceLock::new();
 
 /// The host side of a read, answered on the calling thread: counts the trip
 /// and fills the shared buffer the way the Dart handler does.
-unsafe extern "C" fn answer_read() {
+unsafe extern "C" fn answer_read(_: i64) {
     TRIPS.fetch_add(1, Ordering::Relaxed);
     let channel = CHANNEL.load(Ordering::Relaxed);
     let source = SOURCE.get().unwrap();
@@ -82,7 +83,7 @@ fn a_lossless_compress_reads_its_source_in_few_trips() {
     unsafe { sb::init_sync(channel.as_mut_ptr(), rc::OFFSET_SYNC_PTR) };
     CHANNEL.store(channel.as_mut_ptr(), Ordering::Relaxed);
     let reader = unsafe {
-        CallbackReader::new(channel.as_mut_ptr(), answer_read, source.len() as u64, CancelFlags::unconnected(), crate::host::read_blocks::Plan::native(1, rc::DATA_CAPACITY))
+        CallbackReader::new(channel.as_mut_ptr(), Notify::calling(answer_read), source.len() as u64, CancelFlags::unconnected(), crate::host::read_blocks::Plan::native(1, rc::DATA_CAPACITY))
     };
     let doc = PdfDocument::from_external_reader(Box::new(reader)).unwrap();
     let mut editor = DocumentEditor::from_document(doc).unwrap();

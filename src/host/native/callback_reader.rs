@@ -16,7 +16,7 @@
 //!   1. Lane thread locks the mutex
 //!   2. Lane thread numbers the request and writes (offset, count) to the
 //!      shared buffer
-//!   3. Lane thread calls notify_fn (wakes Dart listener)
+//!   3. Lane thread posts the host's wake-up
 //!   4. Lane thread blocks on condvar (atomically unlocks mutex + parks)
 //!   5. Dart reads from DataSource, writes the bytes and their length to the
 //!      shared buffer
@@ -33,18 +33,19 @@
 //! before notifying.
 //! Because the terminating caller takes this buffer's pair mutex before flagging,
 //! a terminate can never land between the re-check and the notify call —
-//! so once a terminate returns, this reader will never invoke `notify_fn`
+//! so once a terminate returns, this reader will never wake the host
 //! again.
 
 use crate::host::native::cancel::CancelFlags;
 use crate::host::read_blocks::{Blocks, Plan};
+use crate::host::native::notify::Notify;
 use crate::host::native::shared_buffer::{self as sb, read_channel as rc};
 use std::io::{self, Read, Seek, SeekFrom};
 
 /// Read+Seek implementation backed by shared-memory I/O with the host.
 pub struct CallbackReader {
     buf: *mut u8,
-    notify_fn: unsafe extern "C" fn(),
+    notify: Notify,
     token: CancelFlags,
     position: u64,
     length: u64,
@@ -64,16 +65,15 @@ impl CallbackReader {
     ///
     /// - `buf` must point to a read-channel buffer (`rc::TOTAL_SIZE` bytes)
     ///   with sync initialized via `sb::init_sync`.
-    /// - `notify_fn` must be safe to call from any thread.
     /// - The buffer must outlive this reader.
     pub(crate) unsafe fn new(
         buf: *mut u8,
-        notify_fn: unsafe extern "C" fn(),
+        notify: Notify,
         length: u64,
         token: CancelFlags,
         plan: Plan,
     ) -> Self {
-        Self { buf, notify_fn, token, position: 0, length, blocks: Blocks::new(plan) }
+        Self { buf, notify, token, position: 0, length, blocks: Blocks::new(plan) }
     }
 }
 
@@ -85,7 +85,7 @@ fn is_cancelled(buf: *mut u8, token: &CancelFlags) -> bool {
 /// waits for the answer and copies what came into `into`.
 fn trip(
     buf: *mut u8,
-    notify_fn: unsafe extern "C" fn(),
+    notify: Notify,
     token: &CancelFlags,
     offset: u64,
     count: usize,
@@ -104,12 +104,12 @@ fn trip(
 
     // Re-check after the request is written: FLAG_CANCELLED is
     // sticky, so both an executor terminate and a buffer-flag cancel are
-    // caught here — before notify_fn could ring a dead callback.
+    // caught here, before the host is woken for a read nobody wants.
     if is_cancelled(buf, token) {
         return Err(cancelled_read());
     }
 
-    unsafe { (notify_fn)(); }
+    notify.ring();
 
     let flags = sb::wait_for_response(
         pair,
@@ -162,10 +162,10 @@ impl Read for CallbackReader {
         // A block the host answered before is served as it is; a miss asks
         // for a whole aligned block, since the engine reads through a small
         // buffer and every trip costs a wake-up of the host, whatever its size.
-        let (buf, notify_fn) = (self.buf, self.notify_fn);
+        let (buf, notify) = (self.buf, self.notify);
         let token = &self.token;
         let n = self.blocks.read(self.position, out, self.length, |offset, count, into| {
-            trip(buf, notify_fn, token, offset, count, into)
+            trip(buf, notify, token, offset, count, into)
         })?;
         self.position += n as u64;
         Ok(n)
@@ -203,7 +203,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
-    unsafe extern "C" fn noop_notify() {}
+    unsafe extern "C" fn noop_notify(_: i64) {}
 
     #[test]
     fn seek_positions() {
@@ -211,7 +211,7 @@ mod tests {
         unsafe { sb::init_sync(buf.as_mut_ptr(), rc::OFFSET_SYNC_PTR); }
 
         let mut reader = unsafe {
-            CallbackReader::new(buf.as_mut_ptr(), noop_notify, 1000, CancelFlags::unconnected(), Plan::native(1, rc::DATA_CAPACITY))
+            CallbackReader::new(buf.as_mut_ptr(), Notify::calling(noop_notify), 1000, CancelFlags::unconnected(), Plan::native(1, rc::DATA_CAPACITY))
         };
 
         assert_eq!(reader.seek(SeekFrom::Start(500)).unwrap(), 500);
@@ -228,7 +228,7 @@ mod tests {
         unsafe { sb::init_sync(buf.as_mut_ptr(), rc::OFFSET_SYNC_PTR); }
 
         let mut reader = unsafe {
-            CallbackReader::new(buf.as_mut_ptr(), noop_notify, 0, CancelFlags::unconnected(), Plan::native(1, rc::DATA_CAPACITY))
+            CallbackReader::new(buf.as_mut_ptr(), Notify::calling(noop_notify), 0, CancelFlags::unconnected(), Plan::native(1, rc::DATA_CAPACITY))
         };
         let mut out = [0u8; 16];
         assert_eq!(reader.read(&mut out).unwrap(), 0);
@@ -244,7 +244,7 @@ mod tests {
         let job = Arc::new(AtomicBool::new(true));
         let token = CancelFlags::new(Arc::new(AtomicBool::new(false)), job);
         let mut reader = unsafe {
-            CallbackReader::new(buf.as_mut_ptr(), noop_notify, 1000, token, Plan::native(1, rc::DATA_CAPACITY))
+            CallbackReader::new(buf.as_mut_ptr(), Notify::calling(noop_notify), 1000, token, Plan::native(1, rc::DATA_CAPACITY))
         };
         let mut out = [0u8; 16];
         let err = reader.read(&mut out).unwrap_err();
@@ -262,7 +262,7 @@ mod tests {
         sb::set_cancelled(buf.as_mut_ptr(), rc::OFFSET_CANCEL);
 
         let mut reader = unsafe {
-            CallbackReader::new(buf.as_mut_ptr(), noop_notify, 1000, CancelFlags::unconnected(), Plan::native(1, rc::DATA_CAPACITY))
+            CallbackReader::new(buf.as_mut_ptr(), Notify::calling(noop_notify), 1000, CancelFlags::unconnected(), Plan::native(1, rc::DATA_CAPACITY))
         };
         let mut out = [0u8; 16];
         let err = reader.read(&mut out).unwrap_err();

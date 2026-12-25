@@ -32,6 +32,7 @@
 //! executor, and the Dart Router owns the completion of its pending jobs.
 
 use crate::host::binary_codec::ResponseWriter;
+use crate::host::native::notify::Notify;
 use crate::host::native::executor::{
     executor_main, post_result, Job, ExecutorController, Mail, SinkChannel, SourceChannel,
     ENGINE_DEAD_MESSAGE,
@@ -410,12 +411,12 @@ pub extern "C" fn executor_reset(executor_key: u64, lease: u64, result_port: i64
 /// Submit one job to an executor under `lease`. A lease that is not the executor's
 /// current one makes the executor post the stale-lease error and nothing else.
 ///
-/// Sources: parallel arrays of (buffer ptr, notify fn ptr, length,
-/// keep flag), `source_count` entries each. A keep flag of 1 marks a
+/// Sources: parallel arrays of (buffer ptr, host port, length, keep flag),
+/// `source_count` entries each. A port of 0 is an absent slot. A keep flag of 1 marks a
 /// channel that outlives the job (handle-creating ops move the
 /// source into the document) — it stays registered for terminate/cancel
 /// wakes until `executor_hold_release`. Sinks: parallel arrays of (buffer
-/// ptr, notify fn ptr), `sink_count` entries each. The result is
+/// ptr, host port), `sink_count` entries each. The result is
 /// posted to `result_port` exactly once.
 ///
 /// # Safety
@@ -432,12 +433,12 @@ pub unsafe extern "C" fn executor_submit(
     request_len: i32,
     source_count: i32,
     source_bufs: *const *mut u8,
-    source_notifys: *const Option<unsafe extern "C" fn()>,
+    source_ports: *const i64,
     source_lengths: *const i64,
     source_keeps: *const u8,
     sink_count: i32,
     sink_bufs: *const *mut u8,
-    sink_notifys: *const Option<unsafe extern "C" fn()>,
+    sink_ports: *const i64,
     result_port: i64,
 ) {
     let request = std::slice::from_raw_parts(request_ptr, request_len as usize).to_vec();
@@ -445,7 +446,7 @@ pub unsafe extern "C" fn executor_submit(
     let sources = (0..source_count as usize)
         .map(|i| SourceChannel {
             buf: *source_bufs.add(i) as usize,
-            notify: *source_notifys.add(i),
+            notify: wake_of(*source_ports.add(i)),
             length: *source_lengths.add(i),
             keep: *source_keeps.add(i) != 0,
         })
@@ -454,7 +455,7 @@ pub unsafe extern "C" fn executor_submit(
     let sinks = (0..sink_count as usize)
         .map(|i| SinkChannel {
             buf: *sink_bufs.add(i) as usize,
-            notify: *sink_notifys.add(i),
+            notify: wake_of(*sink_ports.add(i)),
         })
         .collect();
 
@@ -470,6 +471,11 @@ pub unsafe extern "C" fn executor_submit(
             cancel: Arc::new(AtomicBool::new(false)),
         },
     );
+}
+
+/// The wake-up of a channel whose host port is `port`; 0 is no channel.
+fn wake_of(port: i64) -> Option<Notify> {
+    (port != 0).then(|| Notify::port(port))
 }
 
 /// Cancel one job on an executor. Returns 1 when the job had not started and
@@ -701,7 +707,7 @@ mod tests {
         bytes
     }
 
-    unsafe extern "C" fn noop_notify() {}
+    unsafe extern "C" fn noop_notify(_: i64) {}
 
     /// A fresh executor and the first lease on it.
     fn spawn_leased() -> (u64, u64) {
@@ -727,7 +733,7 @@ mod tests {
         fn channel(&mut self) -> SourceChannel {
             SourceChannel {
                 buf: self.buf.as_mut_ptr() as usize,
-                notify: Some(noop_notify),
+                notify: Some(Notify::calling(noop_notify)),
                 length: 1024,
                 keep: false,
             }
@@ -809,7 +815,7 @@ mod tests {
     static REFUSING: std::sync::atomic::AtomicPtr<u8> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
     /// A host whose source fails every read.
-    unsafe extern "C" fn refuse_the_read() {
+    unsafe extern "C" fn refuse_the_read(_: i64) {
         sb::host_respond(
             REFUSING.load(Ordering::SeqCst),
             sb::read_channel::OFFSET_REQUEST_SEQ,
@@ -825,7 +831,7 @@ mod tests {
         let mut source = ParkedSource::new();
         REFUSING.store(source.buf.as_mut_ptr(), Ordering::SeqCst);
         let mut job = kept_job(1, &mut source);
-        job.sources[0].notify = Some(refuse_the_read);
+        job.sources[0].notify = Some(Notify::calling(refuse_the_read));
 
         submit(key, lease, job);
         assert!(wait_until(Duration::from_secs(5), || tickets_empty(&controller)));

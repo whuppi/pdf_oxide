@@ -10,6 +10,7 @@
 //! - `cancel`          — CancelFlags (executor terminate + per-job cancel)
 //! - `executor`        — the executor body: thread + mailbox + owned state
 //! - `executor_table`  — key registry, thread budget, FFI surface
+//! - `notify`          — the post that wakes the host for a channel
 //! - `shared_buffer`   — shared memory byte layout (Rust ↔ Dart)
 
 pub mod callback_reader;
@@ -17,4 +18,5 @@ pub mod callback_writer;
 pub mod cancel;
 pub mod executor;
 pub mod executor_table;
+pub mod notify;
 pub mod shared_buffer;
