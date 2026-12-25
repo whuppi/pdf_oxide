@@ -75,6 +75,20 @@ pub trait FontMetrics {
         code == 32
     }
 
+    /// The width and the vertical ink of each code of `codes` in `font`, given
+    /// to `each` in order: what [`Self::width`] and [`Self::glyph_box`] say, and
+    /// `None` for the ink where the box of a glyph is not its advance across.
+    fn measure(
+        &self,
+        font: &str,
+        codes: &[(u32, Vec<u8>)],
+        each: &mut dyn FnMut(Option<f32>, Option<InkExtent>),
+    ) {
+        for (code, _) in codes {
+            each(self.width(font, *code), None);
+        }
+    }
+
     /// Whether per-glyph boxes for `font` can be reconstructed reliably
     /// (single-byte simple fonts). Composite/Type0/CID or unknown fonts
     /// return `false`: the engine then **refuses** the redaction rather
@@ -522,9 +536,15 @@ impl<'a> TextPass<'a> {
         let mut glyphs: Vec<Glyph> = Vec::with_capacity(decoded.len());
         let state = self.stack.current_mut();
         let advance = state.show_advance(glyph_to_text);
-        for (code, bytes) in decoded {
+        let mut measured: Vec<(Option<f32>, Option<InkExtent>)> = Vec::with_capacity(decoded.len());
+        if deciding {
+            fonts.measure(font, &decoded, &mut |width, ink| measured.push((width, ink)));
+        } else {
+            // Without a region only the codes are asked for, not their places.
+            measured.resize(decoded.len(), (Some(0.0), None));
+        }
+        for ((code, bytes), (stated, ink)) in decoded.into_iter().zip(measured) {
             let tm = state.text_matrix;
-            let stated = fonts.width(font, code);
             let width = stated.unwrap_or(UNSTATED_EMS / glyph_to_text.abs());
             let bbox = if deciding {
                 let rendering = text_rendering_matrix(
@@ -534,7 +554,10 @@ impl<'a> TextPass<'a> {
                     &tm,
                     &state.ctm,
                 );
-                let ink = fonts.glyph_box(font, code, width * glyph_to_text)?;
+                let ink = match ink {
+                    Some(ink) => ink_box(ink, width * glyph_to_text),
+                    None => fonts.glyph_box(font, code, width * glyph_to_text)?,
+                };
                 let placed = super::classify::transform_bbox(&ink, &rendering);
                 if self.slack != 0.0 {
                     let rendering = text_rendering_matrix(
