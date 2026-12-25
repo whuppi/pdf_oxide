@@ -284,20 +284,20 @@ pub fn kind_of(e: &crate::Error) -> ErrorKind {
         | Error::ObjectNotFound(_, _)
         | Error::InvalidObjectType { .. }
         | Error::CircularReference(_)
-        | Error::RecursionLimitExceeded(_)
         | Error::Decode(_) => ErrorKind::Corrupted,
         Error::Io(_) => ErrorKind::Io,
         Error::Unsupported(_)
         | Error::UnsupportedFilter(_)
         | Error::UnsupportedVersion(_) => ErrorKind::Unsupported,
+        // ── pdf_manipulator patch: a limit of ours is an unsupported file, not a damaged one ──
+        Error::ResourceLimit(_) | Error::RecursionLimitExceeded(_) => ErrorKind::Unsupported,
+        // ── end pdf_manipulator patch ──
         Error::EncryptedPdf => ErrorKind::PasswordRequired,
         Error::InvalidOperation(_) => ErrorKind::InvalidArgument,
         Error::FontMissing { .. } => ErrorKind::FontMissing,
         Error::PdfARefused(_) => ErrorKind::PdfARefused,
         Error::FontNotEmbeddable { .. } => ErrorKind::FontNotEmbeddable,
-        // An image size limit reaches the caller as an engine failure, as the
-        // `Image` error it replaced did: it is no I/O failure of the file.
-        Error::Image(_) | Error::ResourceLimit(_) => ErrorKind::Engine,
+        Error::Image(_) => ErrorKind::Engine,
         _ => ErrorKind::Engine,
     }
 }

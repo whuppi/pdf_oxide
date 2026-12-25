@@ -467,10 +467,9 @@ fn a_cancel_and_a_size_limit_still_fail_the_call() {
     let limited = extract_images_streamed(&doc, &[0], &mut out, &CancelCheck::none());
     let Err(limit) = &limited else { panic!("the call must fail: {limited:?}") };
     assert!(matches!(limit, crate::error::Error::ResourceLimit(_)), "{limit:?}");
-    // The caller is told what an `Image` error told it before the limit had
-    // a variant of its own: an engine failure, never an I/O failure.
-    assert_eq!(kind_of(limit) as u8, kind_of(&crate::error::Error::Image(String::new())) as u8);
-    assert_eq!(kind_of(limit) as u8, ErrorKind::Engine as u8);
+    // A limit of ours: an unsupported file, never an I/O failure or a failure
+    // of the engine.
+    assert_eq!(kind_of(limit) as u8, ErrorKind::Unsupported as u8);
 }
 
 /// The one-image page the colour space proofs draw: the image is object 5,

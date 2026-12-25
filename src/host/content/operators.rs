@@ -433,6 +433,7 @@ impl<R: Read, N: Lexical> Operators<R, N> {
             Token::Value(object) => self.push(object),
             // A content stream does not decide how deep the objects it builds nest.
             Token::ArrayStart | Token::DictStart if self.stack.len() >= crate::host::depth::MAX_FILE_DEPTH => {
+                crate::host::heap::note_refusal(crate::host::heap::Refusal::Depth);
                 // Reading on from the next byte would nest as deep again.
                 self.lexer.give_up();
                 self.stack.clear();

@@ -247,13 +247,13 @@ pub(crate) fn handle_request(
     let cancelled_read = CANCELLED_READ.with(|seen| seen.replace(false));
     let failure = take_source_failure();
     let refused = crate::host::heap::take_refusal();
-    if cancelled_read || failure.is_some() || refused {
+    if cancelled_read || failure.is_some() || refused.is_some() {
         if cancelled_read {
             response = ResponseWriter::cancelled();
         } else if response != ResponseWriter::cancelled() {
             response = match failure {
                 Some(message) => ResponseWriter::error_of(&crate::Error::Io(std::io::Error::other(message))),
-                None => ResponseWriter::error_of(&crate::host::heap::past_limit()),
+                None => ResponseWriter::error_of(&refused.unwrap_or(crate::host::heap::Refusal::Size).error()),
             };
             crate::host::heap::take_refusal();
         }

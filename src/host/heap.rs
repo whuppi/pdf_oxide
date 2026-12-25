@@ -56,34 +56,52 @@ pub const KEEP_BYTES: usize = 32 * 1024 * 1024;
 pub const EXPANSION_LIMIT_BYTES: usize = 1024 * 1024 * 1024;
 
 std::thread_local! {
-    /// Whether the running job refused a stream or object for its size.
-    static REFUSED: Cell<bool> = const { Cell::new(false) };
+    /// The limit the running job met, when it met one.
+    static REFUSED: Cell<Option<Refusal>> = const { Cell::new(None) };
 }
 
-/// Records a refusal for size. The code above one may read it as damage and
-/// read on, which would change what the file means; the request door answers
-/// the refusal instead.
-pub(crate) fn note_refusal() {
-    REFUSED.with(|refused| refused.set(true));
+/// The limit a job met.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    /// A stream or object past [`EXPANSION_LIMIT_BYTES`].
+    Size,
+    /// An object nested past [`crate::host::depth::MAX_FILE_DEPTH`].
+    Depth,
 }
 
-/// Whether the running job has refused anything for its size.
+impl Refusal {
+    pub(crate) fn error(self) -> crate::error::Error {
+        match self {
+            Refusal::Size => crate::error::Error::ResourceLimit(format!(
+                "a stream or object of the file expands past {} MiB",
+                EXPANSION_LIMIT_BYTES / (1024 * 1024)
+            )),
+            Refusal::Depth => crate::error::Error::RecursionLimitExceeded(crate::host::depth::MAX_FILE_DEPTH as u32),
+        }
+    }
+}
+
+/// Records a refusal. The code above one may read it as damage and read on,
+/// which would change what the file means; the request door answers the
+/// refusal instead.
+pub(crate) fn note_refusal(refusal: Refusal) {
+    REFUSED.with(|refused| refused.set(Some(refusal)));
+}
+
+/// Whether the running job has refused anything.
 pub(crate) fn refused() -> bool {
-    REFUSED.with(Cell::get)
+    REFUSED.with(Cell::get).is_some()
 }
 
-/// [`refused`], forgetting it: the start and the end of a job.
-pub(crate) fn take_refusal() -> bool {
-    REFUSED.with(|refused| refused.replace(false))
+/// What the running job refused, forgetting it: the start and the end of a job.
+pub(crate) fn take_refusal() -> Option<Refusal> {
+    REFUSED.with(|refused| refused.replace(None))
 }
 
 /// The refusal of a stream or object past [`EXPANSION_LIMIT_BYTES`].
 pub fn past_limit() -> crate::error::Error {
-    note_refusal();
-    crate::error::Error::ResourceLimit(format!(
-        "a stream or object of the file expands past {} MiB",
-        EXPANSION_LIMIT_BYTES / (1024 * 1024)
-    ))
+    note_refusal(Refusal::Size);
+    Refusal::Size.error()
 }
 
 /// Whether what began when the thread held `base` bytes may grow by `extra`.

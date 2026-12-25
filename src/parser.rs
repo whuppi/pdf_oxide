@@ -202,6 +202,7 @@ fn parse_nested<N: crate::host::file_facts::Lexical>(input: &[u8], at: Nest) -> 
     let (input, tok) = token(input)?;
     // ── pdf_manipulator patch: a file does not decide how deep the parser recurses ──
     if at.depth >= crate::host::depth::MAX_FILE_DEPTH && matches!(tok, Token::ArrayStart | Token::DictStart) {
+        crate::host::heap::note_refusal(crate::host::heap::Refusal::Depth);
         return Err(nom::Err::Failure(nom::error::Error::new(input, nom::error::ErrorKind::TooLarge)));
     }
     // ── end pdf_manipulator patch ──
@@ -520,7 +521,7 @@ fn parse_array<N: crate::host::file_facts::Lexical>(input: &[u8], at: Nest) -> I
 pub(crate) const PAST_LIMIT: nom::error::ErrorKind = nom::error::ErrorKind::ManyMN;
 
 fn past_limit(at: &[u8]) -> nom::Err<nom::error::Error<&[u8]>> {
-    crate::host::heap::note_refusal();
+    crate::host::heap::note_refusal(crate::host::heap::Refusal::Size);
     nom::Err::Failure(nom::error::Error::new(at, PAST_LIMIT))
 }
 // ── end pdf_manipulator patch ──
