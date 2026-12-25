@@ -1,8 +1,9 @@
 //! What a destructive redaction scrubs beyond the page's content.
 //!
-//! A removed glyph leaves two traces outside the content stream: the width of
-//! its code in the font's `/Widths` and the text of its code in the font's
-//! `/ToUnicode` CMap (and, in a Type 3 font, its glyph procedure), and the
+//! A removed glyph leaves two traces outside the content stream: what the font
+//! says of its code (the width in `/Widths`, the text in the `/ToUnicode` CMap,
+//! the name in `/Differences` and `/CharSet`, the glyph procedure of a Type 3
+//! font; the outline in an embedded font program stays), and the
 //! `/ActualText`, `/Alt` and `/E` strings of the structure elements that own
 //! the marked content that lost a mark. This module decides both for a save
 //! and hands the writer the objects to write.
@@ -58,10 +59,9 @@ struct Rewritten {
     dict: HashMap<String, Object>,
     /// The new `/ToUnicode` CMap, when the font had one.
     to_unicode: Option<Vec<u8>>,
-    /// The entries of `/CharProcs` that become an empty procedure.
-    procs: Vec<String>,
-    /// The `/CharProcs` dictionary the entries above are set in.
-    char_procs: Option<HashMap<String, Object>>,
+    /// The font's descriptor when it changes: an object of the font's own,
+    /// since other fonts may share the source's.
+    descriptor: Option<HashMap<String, Object>>,
     /// Source objects the font no longer names.
     orphans: Vec<u32>,
     /// The CID font a Type 0 font names, rewritten, when its object is
@@ -74,6 +74,8 @@ struct Descendant {
     /// The source object, which an in-place scrub overrides.
     reference: ObjectRef,
     dict: HashMap<String, Object>,
+    /// Its descriptor when it changes, as [`Rewritten::descriptor`].
+    descriptor: Option<HashMap<String, Object>>,
 }
 
 /// What a save's scrub decided, before any object has an id.
@@ -88,7 +90,7 @@ struct Computed {
     structure: HashMap<u32, Object>,
 }
 
-/// A new stream: a CMap or an empty glyph procedure.
+/// A new stream: a CMap.
 pub(super) struct NewStream {
     pub id: u32,
     pub length_id: u32,
@@ -388,8 +390,9 @@ impl Counter<'_> {
     }
 }
 
-/// Reads the font `/Widths`, `/ToUnicode` and glyph procedures of `font` and
-/// rewrites those of the codes in `removed` and not in `surviving`. `None`
+/// Reads what `font` says of its codes, the widths, the CMap, the glyph names
+/// and procedures, and takes out the codes in `removed` and not in
+/// `surviving`. `None`
 /// when no code of the font needs it. A `/ToUnicode` that cannot be decoded
 /// is dropped: the font keeps no mapping rather than a mapping that cannot be
 /// scrubbed.
@@ -461,81 +464,51 @@ fn rewrite_font(
     }
     let to_unicode_len = to_unicode.len();
 
+    let doomed: BTreeSet<u32> = removed.iter().filter(|code| !surviving.contains(*code)).collect();
     let subtype = dict.get("Subtype").and_then(Object::as_name).map(str::to_string);
-    let mut procs = Vec::new();
-    let mut char_procs = None;
-    if subtype.as_deref() == Some("Type3") {
-        let mut names: HashMap<u32, String> = HashMap::new();
-        let mut base = None;
-        if let Some(encoding) = dict.get("Encoding") {
-            let encoding = source.resolve_object(encoding)?;
-            if let Some(name) = encoding.as_name() {
-                base = Some(name.to_string());
-            }
-            if let Some(name) = encoding.as_dict().and_then(|d| d.get("BaseEncoding")) {
-                base = source.resolve_object(name)?.as_name().map(str::to_string);
-            }
-            if let Some(differences) = encoding.as_dict().and_then(|d| d.get("Differences")) {
-                let differences = source.resolve_object(differences)?;
-                let mut code = 0u32;
-                for item in differences.as_array().into_iter().flatten() {
-                    match item {
-                        Object::Integer(n) => code = (*n).clamp(0, i64::from(u16::MAX)) as u32,
-                        Object::Name(name) => {
-                            names.insert(code, name.clone());
-                            code += 1;
-                        },
-                        _ => {},
-                    }
-                }
+    let mut names_scrubbed = false;
+    let mut descriptor = None;
+    if subtype.as_deref() != Some("Type0") {
+        let names = GlyphNames::of(source, &dict)?;
+        if subtype.as_deref() == Some("Type3") {
+            // A code that reaches no name has a procedure that cannot be found,
+            // so it cannot be shown to be gone.
+            if let Some(code) = doomed.iter().find(|code| names.get(**code).is_none()) {
+                return Err(Error::Unsupported(format!(
+                    "the Type 3 font shows code {code}, which its /Encoding does not name; \
+                     refusing to redact a glyph whose procedure cannot be found"
+                )));
             }
         }
-        // A code no /Differences entry names reaches its procedure through the
-        // base encoding, as a renderer reads it. A code that reaches no name
-        // has a procedure that cannot be found, so it cannot be shown to be gone.
-        for code in removed.iter().chain(surviving.iter()) {
-            if names.contains_key(&code) {
-                continue;
-            }
-            match type3_base_name(base.as_deref(), code) {
-                Some(name) => {
-                    names.insert(code, name.to_string());
-                },
-                None if removed.contains(code) && !surviving.contains(code) => {
-                    return Err(Error::Unsupported(format!(
-                        "the Type 3 font shows code {code}, which its /Encoding does not name; \
-                         refusing to redact a glyph whose procedure cannot be found"
-                    )));
-                },
-                None => {},
-            }
-        }
-        let kept: HashSet<&String> = surviving.iter().filter_map(|c| names.get(&c)).collect();
-        let doomed: BTreeSet<String> = removed
+        let kept: HashSet<&str> = surviving.iter().filter_map(|code| names.get(code)).collect();
+        let gone: HashSet<&str> = doomed
             .iter()
-            .filter(|c| !surviving.contains(*c))
-            .filter_map(|c| names.get(&c))
+            .filter_map(|code| names.get(*code))
             .filter(|name| !kept.contains(name))
-            .cloned()
             .collect();
-        if !doomed.is_empty() {
-            if let Some(value) = dict.get("CharProcs") {
-                if let Some(r) = value.as_reference() {
-                    orphans.push(r.id);
-                }
-                let resolved = source.resolve_object(value)?;
-                let mut table = resolved.as_dict().cloned().unwrap_or_default();
-                for name in &doomed {
-                    if let Some(Object::Reference(r)) = table.get(name) {
+        if subtype.as_deref() == Some("Type3") && !gone.is_empty() {
+            if let Some(value) = dict.get("CharProcs").cloned() {
+                let mut table =
+                    source.resolve_object(&value)?.as_dict().cloned().unwrap_or_default();
+                let before = table.len();
+                for name in &gone {
+                    if let Some(Object::Reference(r)) = table.remove(*name) {
                         orphans.push(r.id);
                     }
-                    if table.contains_key(name) {
-                        procs.push(name.clone());
-                    }
                 }
-                char_procs = Some(std::mem::take(&mut table));
+                if table.len() != before {
+                    orphans.extend(value.as_reference().map(|r| r.id));
+                    dict.insert("CharProcs".to_string(), Object::Dictionary(table));
+                    names_scrubbed = true;
+                }
             }
         }
+        if let Some(encoding) = encoding_without(source, &dict, &doomed)? {
+            dict.insert("Encoding".to_string(), encoding);
+            names_scrubbed = true;
+        }
+        descriptor = descriptor_without(source, &dict, |set| char_set_without(set, &gone))?;
+        names_scrubbed |= descriptor.is_some();
     }
 
     let mut descendant = None;
@@ -543,10 +516,17 @@ fn rewrite_font(
     if let Some(value) = dict.get("DescendantFonts").cloned() {
         if let Some(found) = rewrite_descendant(source, &value, removed, surviving)? {
             cid_widths_scrubbed = true;
-            orphans.extend(found.orphans);
+            orphans.extend(found.orphans.iter().copied());
             match found.reference {
-                Some(reference) => descendant = Some(Descendant { reference, dict: found.dict }),
+                Some(reference) => {
+                    descendant =
+                        Some(Descendant { reference, dict: found.dict, descriptor: found.descriptor });
+                },
                 None => {
+                    let mut found = found;
+                    if let Some(descriptor) = found.descriptor.take() {
+                        found.dict.insert("FontDescriptor".to_string(), Object::Dictionary(descriptor));
+                    }
                     if let Some(list) = value.as_reference() {
                         orphans.push(list.id);
                     }
@@ -567,7 +547,7 @@ fn rewrite_font(
         removed_codes: removed.to_set(),
         surviving_codes: surviving.to_set(),
     });
-    if result.codes_scrubbed == 0 && procs.is_empty() && !cid_widths_scrubbed {
+    if result.codes_scrubbed == 0 && !names_scrubbed && !cid_widths_scrubbed {
         return Ok(None);
     }
     if result.widths != widths {
@@ -586,12 +566,135 @@ fn rewrite_font(
             cmap = Some(cmap_bytes(&result.to_unicode, code_width, wmode));
         }
     }
-    Ok(Some(Rewritten { dict, to_unicode: cmap, procs, char_procs, orphans, descendant }))
+    Ok(Some(Rewritten { dict, to_unicode: cmap, descriptor, orphans, descendant }))
 }
 
-/// The glyph name the base encoding `base` (a Type 3 font's `/Encoding` name
+/// The glyph names a simple font's `/Encoding` gives its codes.
+struct GlyphNames {
+    /// Those `/Differences` lists.
+    listed: HashMap<u32, String>,
+    /// The base encoding, which names the other codes.
+    base: Option<String>,
+}
+
+impl GlyphNames {
+    fn of(source: &Reader, font: &HashMap<String, Object>) -> Result<Self> {
+        let mut names = Self { listed: HashMap::new(), base: None };
+        let Some(encoding) = font.get("Encoding") else { return Ok(names) };
+        let encoding = source.resolve_object(encoding)?;
+        names.base = encoding.as_name().map(str::to_string);
+        let Some(encoding) = encoding.as_dict() else { return Ok(names) };
+        if let Some(name) = encoding.get("BaseEncoding") {
+            names.base = source.resolve_object(name)?.as_name().map(str::to_string);
+        }
+        for (code, name) in differences_of(source, encoding)?.unwrap_or_default() {
+            names.listed.insert(code, name);
+        }
+        Ok(names)
+    }
+
+    fn get(&self, code: u32) -> Option<&str> {
+        match self.listed.get(&code) {
+            Some(name) => Some(name),
+            None => base_name(self.base.as_deref(), code),
+        }
+    }
+}
+
+/// The `/Differences` of an encoding dictionary as its codes and their names,
+/// in the array's order.
+fn differences_of(
+    source: &Reader,
+    encoding: &HashMap<String, Object>,
+) -> Result<Option<Vec<(u32, String)>>> {
+    let Some(list) = encoding.get("Differences") else { return Ok(None) };
+    let list = source.resolve_object(list)?;
+    let mut out = Vec::new();
+    let mut code = 0u32;
+    for item in list.as_array().into_iter().flatten() {
+        match source.resolve_object(item)? {
+            Object::Integer(n) => code = n.clamp(0, i64::from(u16::MAX)) as u32,
+            Object::Name(name) => {
+                out.push((code, name));
+                code += 1;
+            },
+            _ => {},
+        }
+    }
+    Ok(Some(out))
+}
+
+/// The font's `/Encoding` as a dictionary of its own whose `/Differences` name
+/// no code of `doomed`: a subset numbers its codes in the order its letters
+/// were used, so the names spell the removed text. `None` when it names none.
+fn encoding_without(
+    source: &Reader,
+    font: &HashMap<String, Object>,
+    doomed: &BTreeSet<u32>,
+) -> Result<Option<Object>> {
+    let Some(encoding) = font.get("Encoding") else { return Ok(None) };
+    let encoding = source.resolve_object(encoding)?;
+    let Some(encoding) = encoding.as_dict() else { return Ok(None) };
+    let names = differences_of(source, encoding)?.unwrap_or_default();
+    if !names.iter().any(|(code, _)| doomed.contains(code)) {
+        return Ok(None);
+    }
+    let mut list = Vec::new();
+    let mut next = None;
+    for (code, name) in names.into_iter().filter(|(code, _)| !doomed.contains(code)) {
+        if next != Some(code) {
+            list.push(Object::Integer(i64::from(code)));
+        }
+        list.push(Object::Name(name));
+        next = Some(code + 1);
+    }
+    let mut encoding = encoding.clone();
+    encoding.insert("Differences".to_string(), Object::Array(list));
+    Ok(Some(Object::Dictionary(encoding)))
+}
+
+/// The font's descriptor without what names the removed glyphs: its `/CharSet`
+/// as `char_set` rewrites it, and no `/CIDSet`. `None` when it stays as it is.
+fn descriptor_without(
+    source: &Reader,
+    font: &HashMap<String, Object>,
+    char_set: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
+) -> Result<Option<HashMap<String, Object>>> {
+    let Some(descriptor) = font.get("FontDescriptor") else { return Ok(None) };
+    let descriptor = source.resolve_object(descriptor)?;
+    let Some(descriptor) = descriptor.as_dict() else { return Ok(None) };
+    let mut out = descriptor.clone();
+    let mut changed = out.remove("CIDSet").is_some();
+    if let Some(value) = descriptor.get("CharSet") {
+        if let Object::String(set) = source.resolve_object(value)? {
+            if let Some(set) = char_set(&set) {
+                out.insert("CharSet".to_string(), Object::String(set));
+                changed = true;
+            }
+        }
+    }
+    Ok(changed.then_some(out))
+}
+
+/// The `/CharSet` string `set` without the names in `gone`, or `None` when it
+/// holds none of them.
+fn char_set_without(set: &[u8], gone: &HashSet<&str>) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(set.len());
+    let mut changed = false;
+    for name in set.split(|byte| *byte == b'/').skip(1) {
+        if std::str::from_utf8(name.trim_ascii()).is_ok_and(|name| gone.contains(name)) {
+            changed = true;
+            continue;
+        }
+        out.push(b'/');
+        out.extend_from_slice(name);
+    }
+    changed.then_some(out)
+}
+
+/// The glyph name the base encoding `base` (a simple font's `/Encoding` name
 /// or `/BaseEncoding`; `StandardEncoding` when it names none) gives `code`.
-fn type3_base_name(base: Option<&str>, code: u32) -> Option<&'static str> {
+fn base_name(base: Option<&str>, code: u32) -> Option<&'static str> {
     use crate::fonts::cff_encoding::{mac_roman_byte_to_name, standard_encoding_byte_to_name};
     let byte = u8::try_from(code).ok()?;
     match base {
@@ -606,14 +709,16 @@ struct RewrittenDescendant {
     /// The font's object when `DescendantFonts` names it indirectly.
     reference: Option<ObjectRef>,
     dict: HashMap<String, Object>,
+    /// Its descriptor when it changes, as [`Rewritten::descriptor`].
+    descriptor: Option<HashMap<String, Object>>,
     /// Source objects the rewritten font no longer names.
     orphans: Vec<u32>,
 }
 
 /// The descendant font `fonts` (a Type 0 font's `/DescendantFonts`) names,
 /// with the `/W` entries of the codes in `removed` and not in `surviving`
-/// left out, which reads them as `/DW`. `None` when no width of such a code
-/// is listed.
+/// left out, which reads them as `/DW`, and without the `/CIDSet` of its
+/// descriptor. `None` when neither lists such a code.
 ///
 /// # Errors
 /// [`Error::Unsupported`] when the `/W` array cannot be read: a width that
@@ -633,8 +738,18 @@ fn rewrite_descendant(
     let Some(font) = font.as_dict() else {
         return Ok(None);
     };
-    let Some(widths) = font.get("W") else {
+    let doomed: BTreeSet<u32> = removed.iter().filter(|code| !surviving.contains(*code)).collect();
+    if doomed.is_empty() {
         return Ok(None);
+    }
+    let descriptor = descriptor_without(source, font, |_| None)?;
+    let Some(widths) = font.get("W") else {
+        return Ok(descriptor.map(|descriptor| RewrittenDescendant {
+            reference,
+            dict: font.clone(),
+            descriptor: Some(descriptor),
+            orphans: Vec::new(),
+        }));
     };
     let unreadable = || {
         Error::Unsupported(
@@ -646,10 +761,6 @@ fn rewrite_descendant(
     let widths_ref = widths.as_reference();
     let widths = source.resolve_object(widths)?;
     let items = widths.as_array().ok_or_else(unreadable)?;
-    let doomed: BTreeSet<u32> = removed.iter().filter(|code| !surviving.contains(*code)).collect();
-    if doomed.is_empty() {
-        return Ok(None);
-    }
     let cid = |item: &Object| -> Result<u32> {
         let value = source.resolve_object(item)?.as_integer().ok_or_else(unreadable)?;
         Ok(value.clamp(0, i64::from(u16::MAX)) as u32)
@@ -712,15 +823,20 @@ fn rewrite_descendant(
             }
         }
     }
-    if !changed {
+    if !changed && descriptor.is_none() {
         return Ok(None);
     }
     let mut dict = font.clone();
-    dict.insert("W".to_string(), Object::Array(out));
+    let mut orphans = Vec::new();
+    if changed {
+        dict.insert("W".to_string(), Object::Array(out));
+        orphans.extend(widths_ref.map(|r| r.id));
+    }
     Ok(Some(RewrittenDescendant {
         reference,
         dict,
-        orphans: widths_ref.map(|r| r.id).into_iter().collect(),
+        descriptor,
+        orphans,
     }))
 }
 
@@ -1163,23 +1279,24 @@ impl DocumentEditor {
     fn rewrite_flat_font(&mut self, id: u32, mut rewritten: Rewritten) {
         let old_cmap = rewritten.dict.get("ToUnicode").and_then(Object::as_reference);
         let mut replacements: Vec<(u32, Object)> = Vec::new();
+        let mut descriptors = Vec::new();
         if let Some(descendant) = rewritten.descendant.take() {
+            let named = descendant.dict.get("FontDescriptor").and_then(Object::as_reference);
+            descriptors.extend(named.zip(descendant.descriptor));
             replacements.push((descendant.reference.id, Object::Dictionary(descendant.dict)));
+        }
+        let named = rewritten.dict.get("FontDescriptor").and_then(Object::as_reference);
+        descriptors.extend(named.zip(rewritten.descriptor.take()));
+        for (reference, descriptor) in descriptors {
+            replacements.push((reference.id, Object::Dictionary(descriptor)));
         }
         if let (Some(bytes), Some(old)) = (rewritten.to_unicode.take(), old_cmap) {
             let mut dict = HashMap::new();
             dict.insert("Length".to_string(), Object::Integer(bytes.len() as i64));
             replacements.push((old.id, Object::stream(dict, bytes::Bytes::from(bytes))));
         }
-        // A Type 3 font loses the entries of the glyphs only the removed text
-        // showed, and the streams of those procedures (and any object the
-        // rewritten font no longer names) are not written.
-        if let Some(mut table) = rewritten.char_procs.take() {
-            for name in &rewritten.procs {
-                table.remove(name);
-            }
-            rewritten.dict.insert("CharProcs".to_string(), Object::Dictionary(table));
-        }
+        // The objects the rewritten font no longer names are not written: the
+        // procedures of the glyphs only the removed text showed.
         for orphan in std::mem::take(&mut rewritten.orphans) {
             if Some(orphan) == old_cmap.map(|r| r.id) {
                 continue;
@@ -1213,7 +1330,10 @@ impl DocumentEditor {
         prune: &mut PagePrune,
         scrub: &mut Scrub,
     ) {
-        let Some(descendant) = rewritten.descendant.take() else { return };
+        let Some(mut descendant) = rewritten.descendant.take() else { return };
+        if let Some(descriptor) = descendant.descriptor.take() {
+            self.place_descriptor(&mut descendant.dict, descriptor, scrub);
+        }
         let font = Object::Dictionary(descendant.dict);
         if in_place {
             prune.overrides.insert(descendant.reference.id, font);
@@ -1237,14 +1357,21 @@ impl DocumentEditor {
                 .insert("ToUnicode".to_string(), Object::Reference(ObjectRef::new(id, 0)));
             scrub.streams.push(NewStream { id, length_id, dict: HashMap::new(), bytes });
         }
-        if let Some(mut table) = rewritten.char_procs.take() {
-            let (id, length_id) = (self.allocate_object_id(), self.allocate_object_id());
-            for name in &rewritten.procs {
-                table.insert(name.clone(), Object::Reference(ObjectRef::new(id, 0)));
-            }
-            rewritten.dict.insert("CharProcs".to_string(), Object::Dictionary(table));
-            scrub.streams.push(NewStream { id, length_id, dict: HashMap::new(), bytes: Vec::new() });
+        if let Some(descriptor) = rewritten.descriptor.take() {
+            self.place_descriptor(&mut rewritten.dict, descriptor, scrub);
         }
+    }
+
+    /// Writes `descriptor` as a new object and points `font` at it.
+    fn place_descriptor(
+        &mut self,
+        font: &mut HashMap<String, Object>,
+        descriptor: HashMap<String, Object>,
+        scrub: &mut Scrub,
+    ) {
+        let id = self.allocate_object_id();
+        scrub.objects.push((id, Object::Dictionary(descriptor)));
+        font.insert("FontDescriptor".to_string(), Object::Reference(ObjectRef::new(id, 0)));
     }
 
     /// Counts, for every font of `states`, the codes the rest of the document

@@ -167,7 +167,7 @@ fn a_font_the_acroform_offers_is_copied_for_the_redacted_page() {
 /// A Type 3 font whose glyph `a` only the secret used: its procedure leaves
 /// the file and the glyph `b` the public text uses keeps its own.
 #[test]
-fn a_type3_glyph_only_the_secret_used_becomes_an_empty_procedure() {
+fn a_type3_glyph_only_the_secret_used_loses_its_procedure() {
     let source = write_pdf(&[
         obj(1, "<< /Type /Catalog /Pages 2 0 R >>"),
         obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
