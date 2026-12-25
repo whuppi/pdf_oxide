@@ -3,7 +3,10 @@
 
 use std::sync::atomic::Ordering;
 
-use super::support::{obj, open_editor_from_bytes, stream_object, write_pdf};
+use super::support::{obj, write_pdf};
+#[cfg(all(feature = "pdfa", feature = "rendering"))]
+use super::support::{open_editor_from_bytes, stream_object};
+#[cfg(all(feature = "pdfa", feature = "rendering"))]
 use crate::cancel::CancelCheck;
 use crate::host::heap;
 use crate::PdfDocument;
