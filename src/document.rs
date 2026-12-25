@@ -4098,13 +4098,13 @@ impl PdfDocument {
                 .and_then(|at| (self.source.read_at(at, &mut before).ok()? == 1).then_some(before[0]));
             facts.bad_number_start = !crate::host::file_facts::number_starts_line(prior);
         });
-        let mut scanned = content_start;
+        let mut scan = BodyScan::new(content_start);
         let end = loop {
-            if let Some(end) = find_body_end(&window.buf, content_start, &mut scanned) {
+            if let Some(end) = scan.find(&window.buf) {
                 break Some(end);
             }
             if !window.grow()? {
-                break None;
+                break find_body_end_by_bytes(&window.buf, content_start);
             }
         };
 
@@ -26918,31 +26918,128 @@ enum BodyEnd {
     Stream(usize),
 }
 
-/// The first `endobj`, or `stream` after a dictionary's `>>`, in
-/// `buf[*scanned..]`, judged only where the whole six-byte keyword is in
-/// the window. `*scanned` moves past the bytes judged, so a window that grows
-/// is never rescanned; `content_start` bounds the look back from `stream`.
-fn find_body_end(buf: &[u8], content_start: usize, scanned: &mut usize) -> Option<BodyEnd> {
-    let last = buf.len().checked_sub(6)?;
-    let mut i = *scanned;
-    while i <= last {
-        match buf[i] {
-            b'e' if buf[i..].starts_with(b"endobj") => return Some(BodyEnd::EndObj(i)),
-            b's' if buf[i..].starts_with(b"stream")
-                && buf[content_start..i]
-                    .iter()
-                    .rev()
-                    .find(|&&b| !(b.is_ascii_whitespace() || b == 0))
-                    == Some(&b'>') =>
-            {
-                return Some(BodyEnd::Stream(i));
-            },
-            _ => {},
-        }
-        i += 1;
+/// A scan for where an object's body ends: at the `endobj` keyword, or at
+/// `stream` after a dictionary's `>>`. Strings, hex strings, comments and names
+/// are read as such, so the bytes of a keyword inside one end nothing (ISO
+/// 32000-1:2008 §7.2). It keeps its place as the window grows.
+struct BodyScan {
+    at: usize,
+    /// The last byte that was neither space nor comment.
+    last: u8,
+    inside: Inside,
+}
+
+enum Inside {
+    Code,
+    Literal { depth: u32, escaped: bool },
+    Hex,
+    Comment,
+    Name,
+}
+
+impl BodyScan {
+    fn new(content_start: usize) -> Self {
+        BodyScan { at: content_start, last: 0, inside: Inside::Code }
     }
-    *scanned = i;
-    None
+
+    /// The end of the body, when `buf` reaches it.
+    fn find(&mut self, buf: &[u8]) -> Option<BodyEnd> {
+        while let Some(&byte) = buf.get(self.at) {
+            match &mut self.inside {
+                Inside::Literal { depth, escaped } => {
+                    if std::mem::take(escaped) {
+                    } else if byte == b'\\' {
+                        *escaped = true;
+                    } else if byte == b'(' {
+                        *depth += 1;
+                    } else if byte == b')' {
+                        *depth -= 1;
+                        if *depth == 0 {
+                            self.inside = Inside::Code;
+                            self.last = byte;
+                        }
+                    }
+                },
+                Inside::Hex => {
+                    if byte == b'>' {
+                        self.inside = Inside::Code;
+                        self.last = byte;
+                    }
+                },
+                Inside::Comment => {
+                    if byte == b'\r' || byte == b'\n' {
+                        self.inside = Inside::Code;
+                    }
+                },
+                Inside::Name => {
+                    if byte.is_ascii_whitespace() || byte == 0 || b"()<>[]{}/%".contains(&byte) {
+                        self.inside = Inside::Code;
+                        continue;
+                    }
+                    self.last = byte;
+                },
+                Inside::Code => match byte {
+                    b'(' => self.inside = Inside::Literal { depth: 1, escaped: false },
+                    b'<' => {
+                        // `<<` opens a dictionary, `<` a hex string.
+                        if *buf.get(self.at + 1)? == b'<' {
+                            self.last = byte;
+                            self.at += 1;
+                        } else {
+                            self.inside = Inside::Hex;
+                        }
+                    },
+                    b'%' => self.inside = Inside::Comment,
+                    b'/' => {
+                        self.last = byte;
+                        self.inside = Inside::Name;
+                    },
+                    b'e' | b's' => {
+                        let word: &[u8] = if byte == b'e' { b"endobj" } else { b"stream" };
+                        let rest = &buf[self.at..];
+                        // A keyword cut by the window is judged once it is whole.
+                        if rest.len() < word.len() && word.starts_with(rest) {
+                            return None;
+                        }
+                        if rest.starts_with(word) {
+                            if byte == b'e' {
+                                return Some(BodyEnd::EndObj(self.at));
+                            }
+                            if self.last == b'>' {
+                                return Some(BodyEnd::Stream(self.at));
+                            }
+                        }
+                        self.last = byte;
+                    },
+                    _ => {
+                        if !(byte.is_ascii_whitespace() || byte == 0) {
+                            self.last = byte;
+                        }
+                    },
+                },
+            }
+            self.at += 1;
+        }
+        None
+    }
+}
+
+/// The first `endobj`, or `stream` after a `>`, by the bytes alone: for a body
+/// that does not tokenise to an end, such as one with a string never closed.
+fn find_body_end_by_bytes(buf: &[u8], content_start: usize) -> Option<BodyEnd> {
+    (content_start..buf.len()).find_map(|i| {
+        if buf[i..].starts_with(b"endobj") {
+            return Some(BodyEnd::EndObj(i));
+        }
+        let after_angle = || {
+            buf[content_start..i]
+                .iter()
+                .rev()
+                .find(|&&b| !(b.is_ascii_whitespace() || b == 0))
+                == Some(&b'>')
+        };
+        (buf[i..].starts_with(b"stream") && after_angle()).then_some(BodyEnd::Stream(i))
+    })
 }
 // ── end pdf_manipulator patch ──
 

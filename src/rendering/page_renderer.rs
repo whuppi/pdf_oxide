@@ -378,16 +378,7 @@ pub(crate) const MAX_TYPE3_DEPTH: u32 = 8;
 pub(crate) const MAX_FORM_DEPTH: u32 = 16;
 
 // ── pdf_manipulator patch: a page's draws inside its forms are bounded ──
-/// The draws a page may make from inside its forms, the same as the image
-/// inventory's `MAX_DRAWS_IN_FORMS`, which this becomes one constant with
-/// where both are present. A form drawn many times multiplies the draws
-/// inside it, so a few kilobytes can ask for more work than ever ends. Tests
-/// take a smaller one.
-const MAX_DRAWS_IN_FORMS: usize = if cfg!(test) { 20_000 } else { 1_000_000 };
-
-fn too_many_draws() -> Error {
-    crate::host::images::limit(format!("a page draws more than {MAX_DRAWS_IN_FORMS} times inside its forms"))
-}
+use crate::host::images::inventory::{too_many_draws, MAX_DRAWS_IN_FORMS};
 // ── end pdf_manipulator patch ──
 
 /// Maximum tiling-pattern nesting depth. Same hazard as

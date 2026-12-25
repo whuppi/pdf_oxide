@@ -639,7 +639,11 @@ fn parse_traditional_xref<R: Read + Seek>(reader: &mut R, offset: u64) -> Result
 
         // Validate reasonable count to prevent memory exhaustion
         if count > 1_000_000 {
-            return Err(Error::InvalidPdf("xref subsection count exceeds limit".to_string()));
+            // ── pdf_manipulator patch: more entries than are read is a limit of ours ──
+            return Err(Error::ResourceLimit(
+                "an xref table section holds more than 1000000 entries".to_string(),
+            ));
+            // ── end pdf_manipulator patch ──
         }
 
         // Parse entries in this subsection

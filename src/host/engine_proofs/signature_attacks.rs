@@ -286,7 +286,7 @@ fn a_forged_signature_entry_is_never_valid() {
 /// is honest, so only the gap can tell.
 #[test]
 fn bytes_in_the_gap_beside_the_signature_are_never_valid() {
-    for (what, in_gap) in [("an object in a comment", "\n% 9 0 obj (unsigned)\n"), ("one byte", " ")] {
+    for (what, in_gap) in [("an object in a comment", "\n% 9 0 obj (unsigned) endobj\n"), ("the keyword in a string", " /X (endobj)"), ("one byte", " ")] {
         must_be(signed(Layout { in_gap, ..Default::default() }), "invalid", what);
     }
 }

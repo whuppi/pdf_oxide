@@ -23,6 +23,7 @@ mod fuzz_finds;
 mod packed_limits;
 mod image_limits;
 #[cfg(feature = "office")]
+mod object_end;
 mod office_depth;
 #[cfg(feature = "rendering")]
 mod render_limits;

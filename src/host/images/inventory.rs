@@ -15,6 +15,19 @@ use crate::document::PdfDocument;
 use crate::error::Result;
 use crate::object::{Object, ObjectRef};
 
+// ── pdf_manipulator patch: a page's draws inside its forms are bounded ──
+/// The draws a page may make from inside its forms: ten times and more the
+/// most any page of the test corpus makes. A form drawn many times multiplies
+/// the draws inside it, so a file of a few kilobytes can ask for more work
+/// than ever ends. Tests take a smaller one.
+pub(crate) const MAX_DRAWS_IN_FORMS: usize = if cfg!(test) { 20_000 } else { 100_000 };
+
+/// The refusal of a page past [`MAX_DRAWS_IN_FORMS`].
+pub(crate) fn too_many_draws() -> crate::error::Error {
+    crate::host::images::limit(format!("a page draws more than {MAX_DRAWS_IN_FORMS} times inside its forms"))
+}
+// ── end pdf_manipulator patch ──
+
 /// One painted image XObject and every place it is drawn.
 pub struct Entry {
     /// The image XObject.
