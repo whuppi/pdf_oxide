@@ -6,7 +6,7 @@ use super::support::{obj, open_editor_from_bytes, stream_object, write_pdf};
 use crate::annotation_types::AnnotationSubtype;
 use crate::editor::{DocumentEditor, SaveOptions};
 use crate::extractors::forms::FormExtractor;
-use crate::host::dispatch::{edit_add_image_stamp, edit_flatten_forms, edit_remove_form_field};
+use crate::host::dispatch::{edit_flatten_forms, edit_remove_form_field};
 use crate::PdfDocument;
 use std::sync::atomic::Ordering;
 
@@ -180,18 +180,6 @@ fn a_group_that_loses_its_only_field_goes_with_it() {
     assert!(!holds(&bytes, "Group[0]"), "the empty group stays in the form");
 }
 
-#[test]
-fn a_form_that_loses_every_field_has_none() {
-    let names: Vec<String> = ["f1_01[0]", "f1_02[0]", "Group[0].f1_03[0]", "keep[0]"]
-        .iter()
-        .map(|leaf| format!("{PAGE1}.{leaf}"))
-        .collect();
-    let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    let (document, bytes) = removed_from_hierarchy(&names);
-    assert!(fields(&document).is_empty(), "{:?}", fields(&document));
-    assert!(!holds(&bytes, "topmostSubform"), "the empty form stays");
-}
-
 /// What a removal knows it keeps: a flatten page by page after one reads the
 /// form no more often than without one.
 #[test]
@@ -222,34 +210,4 @@ fn a_removed_field_is_not_drawn_by_a_flatten() {
     assert!(!text.contains("SECRET"), "the removed value is drawn into the page: {text:?}");
     assert!(document.extract_text(1).expect("page text").contains("PUBLIC"), "the other field is drawn");
     assert!(fields(&document).is_empty(), "{:?}", fields(&document));
-}
-
-#[test]
-fn a_removed_field_is_gone_beside_a_flatten_of_another_page() {
-    let mut editor = editor();
-    edit_remove_form_field(&mut editor, "other").expect("removes");
-    editor.flatten_forms_on_page(0).expect("flattens");
-    let document = saved(&mut editor);
-    assert!(!fields(&document).contains(&"other".to_string()), "{:?}", fields(&document));
-    assert_eq!(widgets(&document, 1), 0, "the removed field's widget is still on its page");
-}
-
-#[test]
-fn a_stamp_staged_on_the_page_stays_beside_a_removed_field() {
-    let image = image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 20, 20, 255]));
-    let mut png = std::io::Cursor::new(Vec::new());
-    image.write_to(&mut png, image::ImageFormat::Png).expect("the PNG encodes");
-
-    let mut editor = editor();
-    edit_add_image_stamp(&mut editor, &[0], png.into_inner(), 200.0, 10.0, 40.0, 40.0, 1.0).expect("stamps");
-    edit_remove_form_field(&mut editor, "ssn").expect("removes");
-    let document = saved(&mut editor);
-    assert_eq!(widgets(&document, 0), 0, "the removed field's widget is still on its page");
-    let stamps = document
-        .get_annotations(0)
-        .expect("the annotations read")
-        .iter()
-        .filter(|a| a.subtype_enum == AnnotationSubtype::Stamp)
-        .count();
-    assert_eq!(stamps, 1, "the stamp is gone");
 }

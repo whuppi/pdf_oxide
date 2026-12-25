@@ -254,6 +254,8 @@ fn every_edit_after_a_flatten_drops_what_it_read() {
     assert!(wrong.is_empty(), "the reading survived, or a flatten dropped it: {wrong:?}");
 }
 
+/// No Dart call shows what an editor holds of an earlier flatten, and none
+/// takes a mark back.
 #[test]
 fn a_mark_taken_back_drops_what_was_read() {
     let mut editor = open_editor_from_bytes(&document(3), "flatten_reading");
@@ -346,6 +348,8 @@ fn parses_page_by_page(pages: usize) -> usize {
     editor.source().annotation_parses.load(Ordering::Relaxed) - before
 }
 
+/// No Dart battery can count the parses: the saved file is the same however
+/// many pages were read.
 #[test]
 fn a_flatten_reads_the_pages_it_marks_and_no_others() {
     assert_eq!(parses_page_by_page(20), 2 * parses_page_by_page(10));
@@ -412,6 +416,8 @@ fn polls(squares: usize) -> usize {
     counting.polls()
 }
 
+/// No Dart battery can count the polls of a job, and a cancel timed from
+/// outside cannot be aimed inside one page.
 #[test]
 fn a_flatten_asks_to_stop_for_every_annotation_of_a_page() {
     assert!(polls(100) - polls(10) >= 90, "{} and {} polls", polls(10), polls(100));

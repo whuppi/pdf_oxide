@@ -1335,6 +1335,7 @@ pub struct ModifiedPageProps {
     // ── end pdf_manipulator patch ──
 }
 
+// ── pdf_manipulator patch: an added annotation gets an appearance its build does not make ──
 /// The dictionary of an added annotation. Types whose build emits no `/AP`
 /// (stamp) get one from the appearance generator, as an inline stream: without
 /// it the annotation is viewer-synthesized at best and flattening finds
@@ -9758,7 +9759,7 @@ impl DocumentEditor {
             return Err(merged_flatten_refusal(page, "flattening forms"));
         }
         let source_page = self.source_page_for(page, "flattening forms")?;
-        self.edit.mark_forms([source_page]);
+        self.edit.mark_forms([source_page])?;
         Ok(())
     }
 
@@ -9787,7 +9788,7 @@ impl DocumentEditor {
                 keys.push(source_page);
             }
         }
-        self.edit.mark_forms(keys);
+        self.edit.mark_forms(keys)?;
         // ── end pdf_manipulator patch ──
         self.remove_acroform = true;
         Ok(())
