@@ -2413,8 +2413,8 @@ pub fn edit_add_stamp(
     for &page in pages {
         crate::cancel::poll()?;
         let mut annot = crate::writer::StampAnnotation::new(rect, st.clone());
-        if opacity > 0.0 && opacity < 1.0 {
-            annot.opacity = Some(opacity);
+        if opacity < 1.0 {
+            annot = annot.with_opacity(opacity);
         }
         let mut pg = editor.get_page(page)?;
         pg.add_annotation(annot);
@@ -2482,6 +2482,7 @@ fn stage_image_stamps(
     // Form XObject (appearance stream) — draws the image scaled to rect
     // A viewer ignores the annotation's /CA when it has an appearance, so the
     // appearance applies the opacity itself.
+    let opacity = opacity.clamp(0.0, 1.0);
     let graphics_state = if opacity < 1.0 { "/GS0 gs\n" } else { "" };
     let content = format!("q\n{graphics_state}{} 0 0 {} 0 0 cm\n/Im0 Do\nQ\n", w, h);
 

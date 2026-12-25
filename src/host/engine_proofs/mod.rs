@@ -213,3 +213,5 @@ mod editor_redact_overlay;
 mod pdfa_widths_kept;
 #[cfg(all(feature = "rendering", feature = "office"))]
 mod office_run_faces;
+#[cfg(feature = "rendering")]
+mod stamp_opacity;

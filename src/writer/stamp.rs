@@ -126,6 +126,7 @@ impl StampAnnotation {
             &self.display_label(),
             crate::annotation_types::AnnotationColor::red(),
         )
+        .with_opacity(self.opacity.unwrap_or(1.0))
         .build()
     }
 

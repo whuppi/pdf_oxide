@@ -620,6 +620,21 @@ impl AppearanceStreamBuilder {
         builder
     }
 
+    // ── pdf_manipulator patch: an appearance carries its own opacity ──
+    /// Paints the whole appearance at `opacity`, stroking and filling alike:
+    /// ISO 32000-1 Table 170 has a viewer ignore the annotation's `/CA` when it
+    /// has an appearance.
+    pub(crate) fn with_opacity(mut self, opacity: f32) -> Self {
+        if opacity < 1.0 {
+            let mut content = b"/GS1 gs\n".to_vec();
+            content.append(&mut self.content);
+            self.content = content;
+            self.add_ext_gstate("GS1", opacity.max(0.0));
+        }
+        self
+    }
+    // ── end pdf_manipulator patch ──
+
     /// Add an extended graphics state resource.
     fn add_ext_gstate(&mut self, name: &str, opacity: f32) {
         let mut gs_dict = HashMap::new();
