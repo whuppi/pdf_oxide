@@ -134,6 +134,38 @@ fn a_cancel_ends_forms_that_multiply() {
     );
 }
 
+/// Battery: a render that never returns has no result to observe.
+#[test]
+fn forms_that_multiply_are_refused_without_a_cancel() {
+    let bytes = forms_drawn_four_times();
+    let (done, result) = mpsc::channel();
+    std::thread::spawn(move || done.send(rendered(bytes)));
+    refused(result.recv_timeout(Duration::from_secs(60)).expect("the render ends"), "4^15 draws");
+}
+
+/// A form that draws another `times` times, and the page that draws it once.
+fn a_form_that_draws(times: usize) -> Vec<u8> {
+    let outer = format!(
+        "/Type /XObject /Subtype /Form /BBox [0 0 9 9] /Resources << /XObject << /B 6 0 R >> >>"
+    );
+    let inner = "/Type /XObject /Subtype /Form /BBox [0 0 9 9] /Resources << >>";
+    page(
+        "0 0 10 10",
+        "<< /XObject << /A 5 0 R >> >>",
+        "/A Do",
+        vec![
+            (5, stream_object(5, &outer, "/B Do ".repeat(times).as_bytes())),
+            (6, stream_object(6, inner, b"0 0 1 1 re f")),
+        ],
+    )
+}
+
+#[test]
+fn draws_inside_forms_up_to_the_limit_render() {
+    rendered(a_form_that_draws(20_000)).expect("at the limit");
+    refused(rendered(a_form_that_draws(20_001)), "one past the limit");
+}
+
 /// Battery: the row it refuses is 1.6 GB.
 #[test]
 fn a_page_wider_than_a_row_may_be_is_refused() {

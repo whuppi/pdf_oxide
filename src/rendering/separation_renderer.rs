@@ -187,6 +187,12 @@ pub struct SeparationPlate {
 /// paint operations to all referenced plates in parallel. Form XObjects
 /// are also recursed into once per page. Unreferenced inks short-circuit
 /// to an all-zero plate before any pixmap is allocated.
+// ── pdf_manipulator patch: what this renderer holds, unbounded ──
+// pdf_manipulator does not call it (the Python binding does). It is not banded
+// and has no limit: for each ink it holds one RGBA pixmap of the whole page and
+// one plate byte per pixel, so page size times resolution times inks, and its
+// walk of the forms has no draw budget.
+// ── end pdf_manipulator patch ──
 pub fn render_separations(
     doc: &PdfDocument,
     page_num: usize,

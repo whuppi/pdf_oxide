@@ -253,6 +253,10 @@ pub struct PageRenderer {
 
     /// Current Form XObject nesting depth; see [`MAX_FORM_DEPTH`].
     form_depth: u32,
+    // ── pdf_manipulator patch: a page's draws inside its forms are bounded ──
+    /// Draws made inside forms in the band being painted.
+    form_draws: usize,
+    // ── end pdf_manipulator patch ──
 
     /// Current tiling-pattern nesting depth; see [`MAX_PATTERN_DEPTH`].
     pattern_depth: u32,
@@ -373,6 +377,19 @@ pub(crate) const MAX_TYPE3_DEPTH: u32 = 8;
 /// and tiling patterns were the two that were not.
 pub(crate) const MAX_FORM_DEPTH: u32 = 16;
 
+// ── pdf_manipulator patch: a page's draws inside its forms are bounded ──
+/// The draws a page may make from inside its forms, the same as the image
+/// inventory's `MAX_DRAWS_IN_FORMS`, which this becomes one constant with
+/// where both are present. A form drawn many times multiplies the draws
+/// inside it, so a few kilobytes can ask for more work than ever ends. Tests
+/// take a smaller one.
+const MAX_DRAWS_IN_FORMS: usize = if cfg!(test) { 20_000 } else { 1_000_000 };
+
+fn too_many_draws() -> Error {
+    crate::host::images::limit(format!("a page draws more than {MAX_DRAWS_IN_FORMS} times inside its forms"))
+}
+// ── end pdf_manipulator patch ──
+
 /// Maximum tiling-pattern nesting depth. Same hazard as
 /// [`MAX_FORM_DEPTH`]: a `/PatternType 1` content stream may set the very
 /// pattern it is painting.
@@ -391,6 +408,9 @@ impl PageRenderer {
             icc_transform_cache: IccTransformCache::new(),
             smask_depth: 0,
             form_depth: 0,
+            // ── pdf_manipulator patch: a page's draws inside its forms are bounded ──
+            form_draws: 0,
+            // ── end pdf_manipulator patch ──
             pattern_depth: 0,
             cmyk_sidecar: None,
             force_cmyk_sidecar: false,
@@ -779,6 +799,10 @@ impl PageRenderer {
 
             let band_transform = transform;
 
+            // ── pdf_manipulator patch: a page's draws inside its forms are bounded ──
+            // Every band walks the page's operators again.
+            self.form_draws = 0;
+            // ── end pdf_manipulator patch ──
             let mut stream = doc.page_operators(page_num)?.with_cancel_every(cancel.clone(), 1);
             let mut operators = std::iter::from_fn(|| {
                 stream
@@ -800,6 +824,13 @@ impl PageRenderer {
             if self.options.render_annotations {
                 self.render_annotations(&mut pixmap, band_transform, doc, page_num)?;
             }
+
+            // ── pdf_manipulator patch: a page's draws inside its forms are bounded ──
+            // An annotation's appearance drops the errors of what it draws.
+            if self.form_draws > MAX_DRAWS_IN_FORMS {
+                return Err(too_many_draws());
+            }
+            // ── end pdf_manipulator patch ──
 
             on_band(top, &mut pixmap)?;
         }
@@ -3514,6 +3545,14 @@ impl PageRenderer {
                         let transform = combine_transforms(base_transform, &gs_clone.ctm);
                         let clip = clip_stack.last().and_then(|c| c.as_deref());
                         log::debug!("Do: rendering XObject '{}'", name);
+                        // ── pdf_manipulator patch: a page's draws inside its forms are bounded ──
+                        if self.form_depth > 0 {
+                            self.form_draws += 1;
+                            if self.form_draws > MAX_DRAWS_IN_FORMS {
+                                return Err(too_many_draws());
+                            }
+                        }
+                        // ── end pdf_manipulator patch ──
                         // §11.4.7 + §11.7.4 + §11.4 cycle: the entire
                         // XObject paint (Form or Image) sits inside the
                         // snapshot bracket so a /SMask attached via
@@ -4940,7 +4979,7 @@ impl PageRenderer {
                                         // initial graphics state is inherited
                                         // from the state in effect at `Do`.
                                         let invoking = gs.clone();
-                                        if let Err(e) = self.render_form_xobject(
+                                        let drawn = self.render_form_xobject(
                                             pixmap,
                                             &dict,
                                             // ── pdf_manipulator patch: a form's content is read as operators, never decoded whole ──
@@ -4952,12 +4991,17 @@ impl PageRenderer {
                                             form_resources,
                                             clip_mask,
                                             Some(&invoking),
-                                        ) {
-                                            log::warn!(
+                                        );
+                                        match drawn {
+                                            // ── pdf_manipulator patch: a page's draws inside its forms are bounded ──
+                                            Err(e @ Error::ResourceLimit(_)) => return Err(e),
+                                            // ── end pdf_manipulator patch ──
+                                            Err(e) => log::warn!(
                                                 "Skipping malformed Form XObject '{}': {}",
                                                 name,
                                                 e
-                                            );
+                                            ),
+                                            Ok(()) => {},
                                         }
 
                                         // Restore caches
