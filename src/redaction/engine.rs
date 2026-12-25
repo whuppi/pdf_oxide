@@ -26,7 +26,7 @@ pub struct ShownFont {
     pub type3: Option<Type3Glyphs>,
     /// The width and the ink of each single-byte code, worked out when the
     /// code is first shown.
-    codes: OnceLock<Box<[OnceLock<(Option<f32>, GlyphInk)>; 256]>>,
+    codes: OnceLock<Box<[OnceLock<(Option<f32>, Option<GlyphInk>)>; 256]>>,
 }
 
 impl ShownFont {
@@ -35,8 +35,9 @@ impl ShownFont {
         Self { info: Arc::new(info), missing_width, type3, codes: OnceLock::new() }
     }
 
-    /// The width the file states for `code`, and the ink of its glyph.
-    fn glyph(&self, code: u32) -> (Option<f32>, GlyphInk) {
+    /// The width the file states for `code`, and the ink of its glyph: `None`
+    /// when the embedded program cannot be read, and in a Type 3 font.
+    fn glyph(&self, code: u32) -> (Option<f32>, Option<GlyphInk>) {
         match u8::try_from(code) {
             Ok(byte) if self.info.subtype != "Type0" => {
                 let codes = self.codes.get_or_init(|| Box::new([const { OnceLock::new() }; 256]));
@@ -46,11 +47,11 @@ impl ShownFont {
         }
     }
 
-    fn read_glyph(&self, code: u32) -> (Option<f32>, GlyphInk) {
-        let Ok(code) = u16::try_from(code) else { return (None, GlyphInk::EM) };
+    fn read_glyph(&self, code: u32) -> (Option<f32>, Option<GlyphInk>) {
+        let Ok(code) = u16::try_from(code) else { return (None, Some(GlyphInk::EM)) };
         let ink = match self.type3 {
-            Some(_) => GlyphInk::EM,
-            None => self.info.glyph_band(code),
+            Some(_) => None,
+            None => self.info.glyph_band(code).ok(),
         };
         (self.info.stated_width(code).or(self.missing_width), ink)
     }
@@ -136,7 +137,7 @@ impl FontMetrics for FontInfoMetrics {
             match font {
                 Some(font) => {
                     let (width, ink) = font.glyph(*code);
-                    each(width, font.type3.is_none().then_some(ink));
+                    each(width, ink);
                 },
                 None => each(None, None),
             }
@@ -153,7 +154,7 @@ impl FontMetrics for FontInfoMetrics {
     fn glyph_box(&self, font: &str, code: u32, advance: f32) -> Option<Rect> {
         let font = self.fonts.get(font)?;
         let Some(glyphs) = &font.type3 else {
-            return Some(font.glyph(code).1.placed(advance));
+            return Some(font.glyph(code).1?.placed(advance));
         };
         let ink = super::classify::transform_bbox(&glyphs.glyph_box(code)?, &glyphs.matrix);
         Some(Rect::from_points(

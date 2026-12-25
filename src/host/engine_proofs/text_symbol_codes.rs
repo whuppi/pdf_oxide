@@ -8,6 +8,9 @@
 //! `a` names). Three glyphs of Symbol have two characters in Unicode's file of
 //! Adobe's encoding (`MAPPINGS/VENDORS/ADOBE/symbol.txt`), a Greek letter and a
 //! sign: Delta, Omega and mu read as the letters.
+//!
+//! Poppler reads this page the same but for two things: it gives the signs for
+//! those three, and nothing for the Euro at A0, which its table does not have.
 
 use super::redact_save::{obj, stream, write_pdf};
 use crate::PdfDocument;

@@ -17,15 +17,19 @@
 //! The outline cannot be read, and the box is [`InkExtent::EM`] by the advance, for
 //! - a font with no embedded program that is not one of the standard 14: what a
 //!   reader draws it with is not known;
-//! - an embedded Type 1 program (`/FontFile`), which no reader here outlines,
-//!   and any program that does not parse;
 //! - a code no rule leads from to a glyph of the program;
 //! - a Type 3 font, whose glyph procedures the redaction boxes itself.
+//!
+//! An embedded program that cannot be read, or a glyph of one that fails, has
+//! no box at all ([`Unreadable`]): readers draw what they can of it, and a
+//! redaction refuses the page. Extraction takes the em, since a wrong box
+//! there hides nothing.
 
 use super::font_dict::{glyph_name_to_unicode, standard_encoding_lookup, CIDToGIDMap, Encoding, FontInfo};
 use crate::fonts::unicode_decode::TextCharIter;
 use crate::geometry::Rect;
 use super::standard_overhang::overhang;
+use super::type1_program::{Type1Program, Unreadable};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use ttf_parser::{Face, GlyphId};
@@ -174,24 +178,29 @@ pub(crate) fn standard_vertical(base_font: &str) -> Option<&'static StandardVert
     STANDARD.iter().find(|font| font.name == name)
 }
 
+/// What the outlines of a code say: its ink, `None` when it inks nothing.
+type Ink = Result<Option<GlyphInk>, Unreadable>;
+
 /// The extents a font has been asked for, each worked out once.
 #[derive(Debug, Default)]
 pub struct InkMemo {
     /// By single-byte code.
-    simple: OnceLock<Box<[OnceLock<Option<GlyphInk>>; 256]>>,
+    simple: OnceLock<Box<[OnceLock<Ink>; 256]>>,
     /// By CID.
-    composite: Mutex<HashMap<u16, Option<GlyphInk>>>,
+    composite: Mutex<HashMap<u16, Ink>>,
     band: OnceLock<InkExtent>,
+    /// The embedded program, when it is a Type 1 one.
+    type1: OnceLock<Result<Type1Program, Unreadable>>,
     /// The file embeds a program that could not be loaded, so a standard name
     /// says nothing of the outlines.
     unread_program: bool,
 }
 
 impl InkMemo {
-    /// The memo of a font that embeds a program or not, and whose program was
-    /// loaded or not.
-    pub(crate) fn of(embeds: bool, loaded: bool) -> Self {
-        Self { unread_program: embeds && !loaded, ..Self::default() }
+    /// The memo of a font; `unread_program` when it embeds one that could not be
+    /// loaded.
+    pub(crate) fn of(unread_program: bool) -> Self {
+        Self { unread_program, ..Self::default() }
     }
 }
 
@@ -202,9 +211,20 @@ impl Clone for InkMemo {
 }
 
 impl FontInfo {
+    /// The embedded Type 1 program, read once; `None` when the font embeds no
+    /// program or another kind of one.
+    pub(crate) fn type1_program(&self) -> Option<Result<&Type1Program, Unreadable>> {
+        let data = self.embedded_font_data.as_ref().filter(|data| Type1Program::claims(data))?;
+        Some(self.ink.type1.get_or_init(|| Type1Program::read(data)).as_ref().map_err(|e| *e))
+    }
+
     /// The ink of the glyph `code` shows, or `None` when it inks nothing, as a
-    /// space does.
+    /// space does. The em where it cannot be read.
     pub(crate) fn ink_of(&self, code: u16) -> Option<GlyphInk> {
+        self.known_ink(code).unwrap_or(Some(GlyphInk::EM))
+    }
+
+    fn known_ink(&self, code: u16) -> Ink {
         match u8::try_from(code) {
             Ok(byte) if self.subtype != "Type0" => {
                 let codes = self
@@ -227,9 +247,10 @@ impl FontInfo {
 
     /// The ink a redaction tests the glyph `code` by: its own and, across the
     /// line, the band of the font's basic letters.
-    pub(crate) fn glyph_band(&self, code: u16) -> GlyphInk {
+    pub(crate) fn glyph_band(&self, code: u16) -> Result<GlyphInk, Unreadable> {
+        let own = self.known_ink(code)?;
         let band = GlyphInk::inside(*self.ink.band.get_or_init(|| self.read_band()));
-        self.ink_of(code).map_or(band, |ink| ink.join(band))
+        Ok(own.map_or(band, |ink| ink.join(band)))
     }
 
     /// The ink of the string `text` as this font shows it, or `None` when it
@@ -248,16 +269,25 @@ impl FontInfo {
         chars.next().filter(|_| chars.next().is_none())
     }
 
-    fn read_ink(&self, code: u16) -> Option<GlyphInk> {
+    fn read_ink(&self, code: u16) -> Ink {
         if self.subtype == "Type3" {
-            return Some(GlyphInk::EM);
+            return Ok(Some(GlyphInk::EM));
+        }
+        if let Some(program) = self.type1_program() {
+            return self.type1_ink(program?, code);
         }
         if let Some(data) = &self.embedded_font_data {
-            return self.outlines(data, code).unwrap_or(Some(GlyphInk::EM));
+            let face = Face::parse(data, 0).map_err(|_| Unreadable)?;
+            return Ok(self.outlines(&face, code).unwrap_or(Some(GlyphInk::EM)));
         }
         if self.ink.unread_program {
-            return Some(GlyphInk::EM);
+            return Err(Unreadable);
         }
+        Ok(self.standard_ink(code))
+    }
+
+    /// The ink of a glyph of a font the file does not embed.
+    fn standard_ink(&self, code: u16) -> Option<GlyphInk> {
         let Some(font) = standard_vertical(&self.base_font) else { return Some(GlyphInk::EM) };
         let shown = self.one_char(code);
         if shown == Some(' ') {
@@ -274,9 +304,76 @@ impl FontInfo {
         Some(GlyphInk { across, left, right })
     }
 
+    /// The ink of the glyph of `program` at `code`: the one `/Differences` names,
+    /// or else each one a reader may take, by the character of the encoding the
+    /// font states and by the program's own encoding.
+    fn type1_ink(&self, program: &Type1Program, code: u16) -> Ink {
+        let Ok(byte) = u8::try_from(code) else { return Ok(Some(GlyphInk::EM)) };
+        let named = self.diff_glyph_names.get(&byte).and_then(|name| program.glyph_named(name));
+        let glyphs = match named {
+            Some(glyph) => [Some(glyph), None, None],
+            None => [
+                program.glyph_at(byte),
+                self.one_char(code).and_then(|c| program.glyph_of_char(c)),
+                self.encoded_char(byte).and_then(|c| program.glyph_of_char(c)),
+            ],
+        };
+        if glyphs.iter().all(Option::is_none) {
+            return Ok(Some(GlyphInk::EM));
+        }
+        let em = program.units_per_em();
+        let mut ink: Option<GlyphInk> = None;
+        for glyph in glyphs.into_iter().flatten() {
+            if let Some([left, bottom, right, top]) = program.bounds(glyph)? {
+                let own = GlyphInk {
+                    across: InkExtent::new(bottom / em, top / em),
+                    left: left / em,
+                    right: right / em,
+                };
+                ink = Some(ink.map_or(own, |ink| ink.join(own)));
+            }
+        }
+        Ok(ink)
+    }
+
+    /// The character the font's stated encoding has at `byte`.
+    fn encoded_char(&self, byte: u8) -> Option<char> {
+        match &self.encoding {
+            Encoding::Standard(name) => {
+                standard_encoding_lookup(name, byte).and_then(|text| text.chars().next())
+            },
+            Encoding::Custom(map) => map.get(&byte).copied(),
+            Encoding::Identity => None,
+        }
+    }
+
+    /// The band of a Type 1 program: the ink of its letters, by name or, when it
+    /// has none, of every glyph its codes lead to. A glyph that fails is left
+    /// out: a page that shows it is refused.
+    fn type1_band(&self, program: &Type1Program) -> InkExtent {
+        let em = program.units_per_em();
+        let letters = ('A'..='Z').chain('a'..='z').filter_map(|c| {
+            let glyph = program.glyph_named(c.encode_utf8(&mut [0; 4]))?;
+            let [_, bottom, _, top] = program.bounds(glyph).ok()??;
+            Some(InkExtent::new(bottom / em, top / em))
+        });
+        letters
+            .reduce(InkExtent::join)
+            .or_else(|| {
+                (0u16..256)
+                    .filter_map(|code| Some(self.known_ink(code).ok()??.across))
+                    .filter(|ink| *ink != InkExtent::EM)
+                    .reduce(InkExtent::join)
+            })
+            .unwrap_or(InkExtent::EM)
+    }
+
     /// The ink of the ASCII letters the font has or, with none, of every glyph
     /// its codes lead to.
     fn read_band(&self) -> InkExtent {
+        if let Some(program) = self.type1_program() {
+            return program.map_or(InkExtent::EM, |program| self.type1_band(program));
+        }
         if self.embedded_font_data.is_none() {
             return match standard_vertical(&self.base_font) {
                 Some(font) if !self.ink.unread_program && self.subtype != "Type3" => font.ascii,
@@ -291,9 +388,10 @@ impl FontInfo {
         } else {
             (0..256).collect()
         };
-        let Some(data) = &self.embedded_font_data else { return InkExtent::EM };
+        let face = self.embedded_font_data.as_ref().and_then(|data| Face::parse(data, 0).ok());
+        let Some(face) = face else { return InkExtent::EM };
         let joined = |codes: &mut dyn Iterator<Item = u16>| {
-            codes.filter_map(|code| Some(self.outlines(data, code)??.across)).reduce(InkExtent::join)
+            codes.filter_map(|code| Some(self.outlines(&face, code)??.across)).reduce(InkExtent::join)
         };
         let is_letter =
             |code: &u16| self.one_char(*code).is_some_and(|c| c.is_ascii_alphabetic());
@@ -308,12 +406,11 @@ impl FontInfo {
         joined(&mut codes.iter().copied()).unwrap_or(InkExtent::EM)
     }
 
-    /// The ink of every glyph of the program `data` a reader may draw for
+    /// The ink of every glyph of the program `face` a reader may draw for
     /// `code`: readers follow different rules to the glyph, and the extent holds
     /// whichever this one follows. `Some(None)` when those glyphs ink nothing,
     /// `None` when no rule leads to a glyph.
-    fn outlines(&self, data: &[u8], code: u16) -> Option<Option<GlyphInk>> {
-        let face = Face::parse(data, 0).ok()?;
+    fn outlines(&self, face: &Face<'_>, code: u16) -> Option<Option<GlyphInk>> {
         let em = f32::from(face.units_per_em()).max(1.0);
         let mut ink: Option<GlyphInk> = None;
         let mut found = false;
@@ -351,14 +448,7 @@ impl FontInfo {
                 }
             }
             draw(self.one_char(code).and_then(by_char));
-            let encoded = match &self.encoding {
-                Encoding::Standard(name) => {
-                    standard_encoding_lookup(name, byte).and_then(|text| text.chars().next())
-                },
-                Encoding::Custom(map) => map.get(&byte).copied(),
-                Encoding::Identity => None,
-            };
-            draw(encoded.and_then(by_char));
+            draw(self.encoded_char(byte).and_then(by_char));
             if let Some(name) = self.diff_glyph_names.get(&byte) {
                 draw(face.glyph_index_by_name(name).map(|glyph| glyph.0));
                 draw(glyph_name_to_unicode(name).and_then(by_char));

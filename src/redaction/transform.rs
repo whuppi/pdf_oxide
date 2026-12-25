@@ -1475,8 +1475,8 @@ impl<'a> RedactPass<'a> {
 fn unsupported_font() -> Error {
     Error::Unsupported(
         "the page shows text in a font the engine cannot place glyph by glyph (a composite \
-         encoding, a Type 3 matrix or box, or a width it does not state); refusing rather than \
-         risk leaving recoverable text"
+         encoding, a Type 3 matrix or box, an embedded program it cannot read, or a width it does \
+         not state); refusing rather than risk leaving recoverable text"
             .to_string(),
     )
 }

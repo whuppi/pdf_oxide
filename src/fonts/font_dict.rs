@@ -1316,6 +1316,11 @@ impl FontInfo {
             let _ = truetype_cmap_lock.set(Some(desc_cmap));
         }
 
+        // ── pdf_manipulator patch: no bytes are no program ──
+        // A reference to an object the file does not have decodes to none.
+        let embedded_font_data = embedded_font_data.filter(|data| !data.is_empty());
+        // ── end pdf_manipulator patch ──
+
         // Parse CFF GID mapping ONLY for simple (non-Type0) fonts with embedded CFF data.
         // Type0/CID fonts use Identity-H encoding and CIDToGIDMap, not CFF Standard Encoding.
         //
@@ -1362,7 +1367,9 @@ impl FontInfo {
             None
         };
 
-        let ink = super::ink::InkMemo::of(has_font_program, embedded_font_data.is_some());
+        let ink = super::ink::InkMemo::of(
+            has_font_program && embedded_font_data.is_none() && Self::names_a_program(font_dict, doc),
+        );
 
         // Normalize ascent/descent from 1000ths-of-em to fraction-of-em.
         // PDF spec says these are in 1/1000 of em (glyph space units).
@@ -2048,6 +2055,31 @@ impl FontInfo {
         (read_f32("Ascent"), read_f32("Descent"))
     }
 
+    // ── pdf_manipulator patch: a reference to no object embeds nothing ──
+    /// Whether the descriptor of the font or of its descendant names a program
+    /// that is in the file. A reference to an object the file does not have is
+    /// null, and an entry whose value is null is no entry (ISO 32000-1 §7.3.9 and
+    /// §7.3.10).
+    fn names_a_program(font_dict: &HashMap<String, Object>, doc: &PdfDocument) -> bool {
+        let descendant = font_dict
+            .get("DescendantFonts")
+            .and_then(|fonts| doc.resolve_object(fonts).ok())
+            .and_then(|fonts| doc.resolve_object(fonts.as_array()?.first()?).ok());
+        let descriptor = |font: &HashMap<String, Object>| {
+            font.get("FontDescriptor").and_then(|descriptor| doc.resolve_object(descriptor).ok())
+        };
+        [descriptor(font_dict), descendant.as_ref().and_then(Object::as_dict).and_then(descriptor)]
+            .iter()
+            .flatten()
+            .filter_map(Object::as_dict)
+            .flat_map(|descriptor| ["FontFile", "FontFile2", "FontFile3"].map(|key| descriptor.get(key)))
+            .flatten()
+            .any(|program| {
+                !matches!(doc.resolve_object(program), Ok(Object::Null) | Err(Error::ObjectNotFound(..)))
+            })
+    }
+    // ── end pdf_manipulator patch ──
+
     /// Extract embedded font data from a font dictionary's /FontDescriptor.
     /// Checks FontFile2 (TrueType), FontFile3 (CFF/OpenType), and FontFile (Type 1).
     fn extract_embedded_font_from_descriptor(
@@ -2080,20 +2112,12 @@ impl FontInfo {
             .any(|key| desc_dict.contains_key(*key));
         for key in &font_file_keys {
             if let Some(ff_obj) = desc_dict.get(*key) {
-                let ff_ref = match ff_obj.as_reference() {
-                    Some(r) => r,
-                    None => continue,
-                };
-                let ff_stream = match doc.load_object(ff_ref) {
+                // ── pdf_manipulator patch: a font not yet written has its program inline ──
+                let ff_stream = match doc.resolve_object(ff_obj) {
+                // ── end pdf_manipulator patch ──
                     Ok(obj) => obj,
                     Err(e) => {
-                        log::warn!(
-                            "Font '{}': Failed to load {} {:?}: {}",
-                            base_font,
-                            key,
-                            ff_ref,
-                            e
-                        );
+                        log::warn!("Font '{}': Failed to load {}: {}", base_font, key, e);
                         continue;
                     },
                 };

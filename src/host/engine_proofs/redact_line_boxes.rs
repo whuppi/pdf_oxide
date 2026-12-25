@@ -6,6 +6,7 @@
 
 use super::redact_path_save::RED;
 use super::redact_save::{obj, write_pdf};
+use super::redact_type1::{block, font_objects, program};
 use super::support::{open_editor_from_bytes, stream_object};
 use crate::host::font_embed::standard_text_face;
 use crate::PdfDocument;
@@ -31,12 +32,44 @@ fn standard(name: &'static str, ascent: f32, descent: f32, ink: (f32, f32)) -> F
     Font { name, objects: vec![obj(5, &dict)], ascent, descent, ink }
 }
 
-fn fonts() -> [Font; 3] {
+fn fonts() -> [Font; 4] {
     [
         standard("Helvetica", 0.718, -0.207, (-0.225, 0.775)),
         standard("Times-Roman", 0.683, -0.217, (-0.218, 0.782)),
         embedded(),
+        type1(),
     ]
+}
+
+/// A Type 1 program whose glyphs are rectangles where the letters of the
+/// bundled face of Helvetica ink.
+fn type1() -> Font {
+    let source = standard_text_face("Helvetica").unwrap();
+    let face = ttf_parser::Face::parse(&source, 0).unwrap();
+    let em = f32::from(face.units_per_em());
+    let units = |v: i16| f32::from(v) * 1000.0 / em;
+    let names: Vec<(char, String)> = ('A'..='Z')
+        .chain('a'..='z')
+        .map(|c| (c, c.to_string()))
+        .chain([(' ', "space".to_string()), ('\u{C5}', "Aring".to_string())])
+        .collect();
+    let mut ink = (0.0f32, 0.0f32);
+    let mut widths = Vec::new();
+    let mut glyphs = Vec::new();
+    for (c, name) in &names {
+        let glyph = face.glyph_index(*c).unwrap();
+        let width = units(face.glyph_hor_advance(glyph).unwrap() as i16).round() as i32;
+        let bounds = face.glyph_bounding_box(glyph).map_or([0; 4], |b| {
+            [units(b.x_min), units(b.y_min), units(b.x_max), units(b.y_max)].map(|v| v.round() as i32)
+        });
+        if c.is_ascii() {
+            ink = (ink.0.min(bounds[1] as f32 / 1000.0), ink.1.max(bounds[3] as f32 / 1000.0));
+        }
+        widths.push((*c as u8, width));
+        glyphs.push((name.as_str(), block(width, bounds)));
+    }
+    let objects = font_objects(&program(&[], &[], &glyphs), "/Encoding /WinAnsiEncoding", &widths);
+    Font { name: "Type 1", objects, ascent: 0.7, descent: -0.2, ink }
 }
 
 /// The bundled face of Helvetica, embedded with its own metrics.
