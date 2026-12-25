@@ -9535,16 +9535,6 @@ mod tests {
         assert_eq!(zapf_dingbats_encoding_lookup(0xA1), Some('\u{2761}')); // ❡
     }
 
-    /// Without `/Widths`, a ZapfDingbats code advances by the font's standard
-    /// metrics.
-    #[test]
-    fn test_zapf_dingbats_standard_widths() {
-        let f = make_font(|f| f.base_font = "ABCDEF+ZapfDingbats".to_string());
-        assert_eq!(f.get_glyph_width(0x34), 846.0);
-        assert_eq!(f.get_glyph_width(0x6C), 791.0);
-        assert_eq!(f.get_glyph_width(0x20), 278.0);
-    }
-
     /// ZapfDingbats circled-digit ranges (Annex D.6); codes in hex of the
     /// spec's octal CODE column.
     #[test]

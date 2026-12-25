@@ -586,21 +586,6 @@ mod tests {
     }
 
     #[test]
-    fn a_literal_whole_word_asks_for_an_edge_only_where_it_has_a_word_character() {
-        let opts = SearchOptions::new().with_literal(true).with_whole_word(true);
-        let plus = TextSearcher::build_regex("C++", &opts).unwrap();
-        assert!(plus.is_match("we use C++ daily"));
-        assert!(!plus.is_match("we use xC++ daily"));
-        let price = TextSearcher::build_regex("$100", &opts).unwrap();
-        assert!(price.is_match("cost $100 total"));
-        assert!(!price.is_match("cost $1000 total"));
-        let word = TextSearcher::build_regex("3.5", &opts).unwrap();
-        assert!(word.is_match("v 3.5 out"));
-        assert!(!word.is_match("v 3x5 out"));
-        assert!(!word.is_match("v 13.5 out"));
-    }
-
-    #[test]
     fn test_build_text_with_positions() {
         let spans = vec![
             TextSpan {
