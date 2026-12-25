@@ -1,5 +1,6 @@
 // Builder-handle ops: create pages from scratch. Core — always built.
 
+use crate::writer::{display_size, jpeg_header, png_orientation};
 use crate::host::binary_codec::{ErrorKind, FieldValue, Request, ResponseWriter};
 use crate::host::bridge_api::{BoxedReader, BoxedWriter};
 use crate::host::dispatch;
@@ -127,53 +128,21 @@ fn handle_builder_add_page(state: &mut EngineState, req: &Request<'_>) -> Vec<u8
     ok_flag("added")
 }
 
-/// Image pixel dimensions read straight from the file header — no decode.
-/// A PNG's IHDR carries width/height at bytes 16/20; a JPEG's first SOFn
-/// frame (C0–CF but DHT C4 / JPG C8 / DAC CC) does after its payload length.
+/// The size an image is shown at, read from its header, no pixel decoded:
+/// the stored size, turned as its EXIF orientation says.
 pub(crate) fn image_pixel_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     const PNG_MAGIC: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
     if data.len() >= 24 && data[..8] == PNG_MAGIC && data[12..16] == *b"IHDR" {
         let w = u32::from_be_bytes(data[16..20].try_into().ok()?);
         let h = u32::from_be_bytes(data[20..24].try_into().ok()?);
-        return if w > 0 && h > 0 { Some((w, h)) } else { None };
-    }
-    if data.len() > 4 && data[0] == 0xFF && data[1] == 0xD8 {
-        let mut i = 2;
-        while i + 4 <= data.len() {
-            if data[i] != 0xFF {
-                i += 1;
-                continue;
-            }
-            while i < data.len() && data[i] == 0xFF {
-                i += 1;
-            }
-            if i >= data.len() {
-                break;
-            }
-            let marker = data[i];
-            i += 1;
-            match marker {
-                // Start / end of image and one byte standalone markers.
-                0xD8 | 0xD9 | 0x01 => continue,
-                0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) => {
-                    if i + 7 > data.len() {
-                        break;
-                    }
-                    let h = u16::from_be_bytes(data[i + 5..i + 7].try_into().ok()?) as u32;
-                    let w = u16::from_be_bytes(data[i + 7..i + 9].try_into().ok()?) as u32;
-                    return if w > 0 && h > 0 { Some((w, h)) } else { None };
-                }
-                _ => {
-                    if i + 2 > data.len() {
-                        break;
-                    }
-                    let payload = u16::from_be_bytes(data[i..i + 2].try_into().ok()?) as usize;
-                    i += payload;
-                }
-            }
+        if w == 0 || h == 0 {
+            return None;
         }
+        return Some(display_size(png_orientation(std::io::Cursor::new(data)), w, h));
     }
-    None
+    let header = jpeg_header(&mut std::io::Cursor::new(data)).ok()??;
+    header.color_space()?;
+    Some(display_size(header.orientation, header.width, header.height))
 }
 
 /// What a page op that places an image says of bytes that are no image.

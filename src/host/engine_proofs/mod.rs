@@ -63,6 +63,7 @@ mod extract_jbig2_gray;
 #[cfg(feature = "rendering")]
 mod jbig2_rows;
 #[cfg(feature = "rendering")]
+mod image_placement;
 mod jpeg_hostile;
 mod jpeg_rows;
 #[cfg(feature = "rendering")]

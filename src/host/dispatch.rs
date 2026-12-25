@@ -2473,6 +2473,7 @@ pub fn edit_add_image_stamp(
             let img = ImageData::from_bytes(&bytes)
                 .map_err(|e| Error::InvalidPdf(format!("invalid image: {e}")))?;
             crate::host::image_embed::Staged {
+                orientation: img.orientation,
                 image: (img.build_xobject_dict(), img.data.clone().into()),
                 mask: img.build_soft_mask_dict().zip(img.soft_mask.clone()).map(|(dict, data)| (dict, data.into())),
             }
@@ -2513,7 +2514,8 @@ fn stage_image_stamps(
     // A viewer ignores the annotation's /CA when it has an appearance, so the
     // appearance applies the opacity itself.
     let graphics_state = if opacity < 1.0 { "/GS0 gs\n" } else { "" };
-    let content = format!("q\n{graphics_state}{} 0 0 {} 0 0 cm\n/Im0 Do\nQ\n", w, h);
+    let [a, b, c, d, e, f] = crate::writer::oriented_matrix(staged.orientation, 0.0, 0.0, w, h);
+    let content = format!("q\n{graphics_state}{a} {b} {c} {d} {e} {f} cm\n/Im0 Do\nQ\n");
 
     let mut xobjects = std::collections::HashMap::new();
     xobjects.insert("Im0".into(), Object::Reference(

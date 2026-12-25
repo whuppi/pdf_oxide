@@ -15058,6 +15058,7 @@ mod tests {
             horizontal_dpi: None,
             vertical_dpi: None,
             soft_mask: None,
+            orientation: 1,
             matrix: None,
             is_artifact: false,
             // ── pdf_manipulator patch: the image streams from its source ──
@@ -15091,6 +15092,7 @@ mod tests {
             horizontal_dpi: None,
             vertical_dpi: None,
             soft_mask: None,
+            orientation: 1,
             matrix: None,
             is_artifact: false,
             // ── pdf_manipulator patch: the image streams from its source ──
@@ -15124,6 +15126,7 @@ mod tests {
             horizontal_dpi: None,
             vertical_dpi: None,
             soft_mask: None,
+            orientation: 1,
             matrix: None,
             is_artifact: false,
             // ── pdf_manipulator patch: the image streams from its source ──
@@ -15157,6 +15160,7 @@ mod tests {
             horizontal_dpi: None,
             vertical_dpi: None,
             soft_mask: None,
+            orientation: 1,
             matrix: None,
             is_artifact: false,
             // ── pdf_manipulator patch: the image streams from its source ──
@@ -15190,6 +15194,7 @@ mod tests {
             horizontal_dpi: None,
             vertical_dpi: None,
             soft_mask: None,
+            orientation: 1,
             matrix: None,
             is_artifact: false,
             // ── pdf_manipulator patch: the image streams from its source ──
@@ -15223,6 +15228,7 @@ mod tests {
             horizontal_dpi: None,
             vertical_dpi: None,
             soft_mask: None,
+            orientation: 1,
             matrix: None,
             is_artifact: false,
             // ── pdf_manipulator patch: the image streams from its source ──

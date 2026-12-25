@@ -467,6 +467,7 @@ fn paint_page<'sty>(
                     // writer can emit a real /SMask XObject; without
                     // this the transparency is silently dropped.
                     soft_mask: img.data.soft_mask.clone(),
+                    orientation: img.data.orientation,
                     matrix: None,
                     is_artifact: false,
                     // ── pdf_manipulator patch: the image streams from its source ──

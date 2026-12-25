@@ -562,12 +562,18 @@ impl ContentStreamBuilder {
         width: f32,
         height: f32,
     ) -> &mut Self {
+        self.draw_image_matrix(resource_id, [width, 0.0, 0.0, height, x, y])
+    }
+
+    /// Draws the image `resource_id` with the matrix that places its unit
+    /// square, in a graphics state of its own.
+    fn draw_image_matrix(&mut self, resource_id: &str, [a, b, c, d, e, f]: [f32; 6]) -> &mut Self {
         // End any open text object
         self.end_text();
 
         // Save graphics state, apply transform, draw image, restore state
         self.op(ContentStreamOp::SaveState);
-        self.op(ContentStreamOp::Transform(width, 0.0, 0.0, height, x, y));
+        self.op(ContentStreamOp::Transform(a, b, c, d, e, f));
         self.op(ContentStreamOp::PaintXObject(resource_id.to_string()));
         self.op(ContentStreamOp::RestoreState);
         self
@@ -1343,14 +1349,16 @@ impl ContentStreamBuilder {
             resource_id: resource_id.clone(),
         });
 
-        // Draw the image using the transformation matrix
-        self.draw_image(
-            &resource_id,
+        // Draw the image using the transformation matrix, turned as its file
+        // says it is shown.
+        let [a, b, c, d, e, f] = crate::writer::oriented_matrix(
+            image.orientation,
             image.bbox.x,
             image.bbox.y,
             image.bbox.width,
             image.bbox.height,
         );
+        self.draw_image_matrix(&resource_id, [a, b, c, d, e, f]);
 
         if had_matrix {
             self.op(ContentStreamOp::RestoreState);
@@ -2073,6 +2081,7 @@ mod tests {
 
         // Create a test image
         let image = ImageContent {
+            orientation: 1,
             bbox: Rect::new(100.0, 500.0, 200.0, 150.0),
             format: ImageFormat::Jpeg,
             data: vec![0xFF, 0xD8, 0xFF, 0xE0], // JPEG magic bytes
@@ -2144,6 +2153,7 @@ mod tests {
 
         // Add image
         let image = ImageContent {
+            orientation: 1,
             bbox: Rect::new(72.0, 400.0, 100.0, 100.0),
             format: ImageFormat::Png,
             data: vec![0x89, 0x50, 0x4E, 0x47], // PNG magic bytes
@@ -2181,6 +2191,7 @@ mod tests {
         use crate::elements::{ColorSpace, ImageContent, ImageFormat};
 
         let image = ImageContent {
+            orientation: 1,
             bbox: Rect::new(0.0, 0.0, 100.0, 100.0),
             format: ImageFormat::Jpeg,
             data: vec![0xFF, 0xD8],

@@ -2107,6 +2107,7 @@ impl<'a> PageBuilder<'a> {
         let mut content = ImageContent::new(rect, format, data.data, data.width, data.height);
         content.color_space = color_space;
         content.bits_per_component = data.bits_per_component;
+        content.orientation = data.orientation;
         if let Some(mask) = data.soft_mask {
             content = content.with_soft_mask(mask);
         }
@@ -2127,6 +2128,7 @@ impl<'a> PageBuilder<'a> {
         let (width, height) = image.size();
         let mut content = ImageContent::new(rect, EImageFormat::Raw, Vec::new(), width, height);
         content.color_space = EColorSpace::RGB;
+        content.orientation = image.orientation();
         content.streamed = Some(image);
         self.place_image(content, alt_text, is_artifact)
     }
