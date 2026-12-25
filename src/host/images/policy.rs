@@ -129,6 +129,8 @@ pub enum KeepReason {
     WithinResolution,
     /// Nothing was asked that could make it smaller.
     AlreadyOptimal,
+    /// More than 8 bits a sample, which no lossless rewrite holds.
+    DeeperThan8Bits,
     /// Re-encoding did not save `Policy::min_savings` of the stored bytes.
     BelowMinSavings,
     /// The stored samples could not be decoded.
@@ -189,7 +191,7 @@ pub fn decide(kind: &Kind, uses: &[Use], policy: &Policy) -> Decision {
     // Every rewrite holds 8 bits a sample: a deeper image would lose half of
     // what it stores, which a lossless policy does not allow.
     if !policy.allow_lossy && kind.bits > 8 {
-        return Decision::Keep(KeepReason::AlreadyOptimal);
+        return Decision::Keep(KeepReason::DeeperThan8Bits);
     }
     if let Some(target) = target_ppi(kind, policy) {
         if ppi > target * policy.downsample_threshold {
@@ -516,9 +518,15 @@ mod tests {
         for uses in [[placed(64.0)], [placed(8.0)]] {
             assert_eq!(
                 decide(&deep, &uses, &lossless()),
-                Decision::Keep(KeepReason::AlreadyOptimal)
+                Decision::Keep(KeepReason::DeeperThan8Bits)
             );
         }
+    }
+
+    #[test]
+    fn a_kept_sixteen_bit_image_is_not_called_optimal() {
+        let deep = kind(Encoding::Raw, ColorModel::Gray, 16, 64, 64);
+        assert_ne!(decide(&deep, &[placed(64.0)], &lossless()), Decision::Keep(KeepReason::AlreadyOptimal));
     }
 
     #[test]

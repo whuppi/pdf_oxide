@@ -112,6 +112,7 @@ impl KeepReason {
             KeepReason::NoPlacement => "noPlacement",
             KeepReason::WithinResolution => "withinResolution",
             KeepReason::AlreadyOptimal => "alreadyOptimal",
+            KeepReason::DeeperThan8Bits => "deeperThan8Bits",
             KeepReason::BelowMinSavings => "belowMinSavings",
             KeepReason::Undecodable => "undecodable",
         }
