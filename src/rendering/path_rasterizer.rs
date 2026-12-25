@@ -2,10 +2,10 @@
 
 use super::{
     create_fill_paint, create_stroke_paint, guarded_fill_path, guarded_stroke_path,
-    paint_with_nonsep_blend, pdf_blend_mode_is_nonseparable,
+    paint_with_nonsep_blend, pdf_blend_mode_is_nonseparable, stroke_of,
 };
 use crate::content::GraphicsState;
-use tiny_skia::{FillRule, LineCap, LineJoin, Path, Pixmap, Stroke, Transform};
+use tiny_skia::{FillRule, Path, Pixmap, Transform};
 
 /// Rasterizer for PDF path operations.
 pub struct PathRasterizer {
@@ -43,19 +43,7 @@ impl PathRasterizer {
     ) {
         let paint = create_stroke_paint(gs, &gs.blend_mode);
 
-        let dash = if !gs.dash_pattern.0.is_empty() {
-            tiny_skia::StrokeDash::new(gs.dash_pattern.0.clone(), gs.dash_pattern.1)
-        } else {
-            None
-        };
-
-        let stroke = Stroke {
-            width: gs.line_width,
-            line_cap: self.pdf_line_cap_to_skia(gs.line_cap),
-            line_join: self.pdf_line_join_to_skia(gs.line_join),
-            miter_limit: gs.miter_limit,
-            dash,
-        };
+        let stroke = stroke_of(gs);
 
         guarded_stroke_path(pixmap, path, &paint, &stroke, transform, None);
     }
@@ -127,19 +115,7 @@ impl PathRasterizer {
             );
         }
 
-        let dash = if !gs.dash_pattern.0.is_empty() {
-            tiny_skia::StrokeDash::new(gs.dash_pattern.0.clone(), gs.dash_pattern.1)
-        } else {
-            None
-        };
-
-        let stroke = Stroke {
-            width: gs.line_width,
-            line_cap: self.pdf_line_cap_to_skia(gs.line_cap),
-            line_join: self.pdf_line_join_to_skia(gs.line_join),
-            miter_limit: gs.miter_limit,
-            dash,
-        };
+        let stroke = stroke_of(gs);
 
         // §11.3.5.3 non-separable blend modes go through the
         // out-of-band scratch + HSL/HSY compose path.
@@ -153,26 +129,6 @@ impl PathRasterizer {
 
         let paint = create_stroke_paint(gs, &gs.blend_mode);
         guarded_stroke_path(pixmap, path, &paint, &stroke, transform, clip_mask);
-    }
-
-    /// Convert PDF line cap style to tiny-skia.
-    fn pdf_line_cap_to_skia(&self, cap: u8) -> LineCap {
-        match cap {
-            0 => LineCap::Butt,
-            1 => LineCap::Round,
-            2 => LineCap::Square,
-            _ => LineCap::Butt,
-        }
-    }
-
-    /// Convert PDF line join style to tiny-skia.
-    fn pdf_line_join_to_skia(&self, join: u8) -> LineJoin {
-        match join {
-            0 => LineJoin::Miter,
-            1 => LineJoin::Round,
-            2 => LineJoin::Bevel,
-            _ => LineJoin::Miter,
-        }
     }
 }
 
@@ -188,25 +144,6 @@ mod tests {
 
     #[test]
     fn test_path_rasterizer_new() {
-        let rasterizer = PathRasterizer::new();
-        // Just verify it can be created
-        assert_eq!(rasterizer.pdf_line_cap_to_skia(0), LineCap::Butt);
-    }
-
-    #[test]
-    fn test_line_cap_conversion() {
-        let rasterizer = PathRasterizer::new();
-        assert_eq!(rasterizer.pdf_line_cap_to_skia(0), LineCap::Butt);
-        assert_eq!(rasterizer.pdf_line_cap_to_skia(1), LineCap::Round);
-        assert_eq!(rasterizer.pdf_line_cap_to_skia(2), LineCap::Square);
-        assert_eq!(rasterizer.pdf_line_cap_to_skia(99), LineCap::Butt); // Unknown defaults to Butt
-    }
-
-    #[test]
-    fn test_line_join_conversion() {
-        let rasterizer = PathRasterizer::new();
-        assert_eq!(rasterizer.pdf_line_join_to_skia(0), LineJoin::Miter);
-        assert_eq!(rasterizer.pdf_line_join_to_skia(1), LineJoin::Round);
-        assert_eq!(rasterizer.pdf_line_join_to_skia(2), LineJoin::Bevel);
+        let _ = PathRasterizer::new();
     }
 }

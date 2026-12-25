@@ -215,3 +215,5 @@ mod pdfa_widths_kept;
 mod office_run_faces;
 #[cfg(feature = "rendering")]
 mod stamp_opacity;
+#[cfg(feature = "rendering")]
+mod odd_dash;
