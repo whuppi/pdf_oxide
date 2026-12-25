@@ -50,6 +50,11 @@ fn stored_planes() -> Vec<u8> {
     out
 }
 
+/// The planes of the fixture and the JPEG that stores them unconverted.
+pub(super) fn planes_and_stored() -> (Vec<u8>, Vec<u8>) {
+    (picture(3), stored_planes())
+}
+
 /// The segments of a JPEG up to its first scan header, as `(marker, payload)`,
 /// and the offset of that header.
 fn segments(jpeg: &[u8]) -> (Vec<(u8, Vec<u8>)>, usize) {
@@ -153,6 +158,7 @@ fn the_colour_of_a_jpeg_is_decided_as_libjpeg_decides_it() {
         ("ColorTransform 0", retagged(&stored, [1, 2, 3], false, None), transform_0),
         ("Adobe transform 0", retagged(&stored, [1, 2, 3], false, Some(0)), ""),
         ("Adobe transform 0, ids RGB", retagged(&stored, *b"RGB", false, Some(0)), ""),
+        ("ColorTransform 0 over JFIF", retagged(&stored, [1, 2, 3], true, None), transform_0),
     ];
     for (name, jpeg, parms) in &kept {
         let got = extracted(&image_document(jpeg, "/DeviceRGB", parms)).unwrap();
@@ -163,12 +169,27 @@ fn the_colour_of_a_jpeg_is_decided_as_libjpeg_decides_it() {
         ("ids 123, no marker", retagged(&stored, [1, 2, 3], false, None), ""),
         ("JFIF before the ids", retagged(&stored, *b"RGB", true, None), ""),
         ("Adobe transform 1 before the ids", retagged(&stored, *b"RGB", false, Some(1)), ""),
-        ("JFIF before ColorTransform", retagged(&stored, [1, 2, 3], true, None), transform_0),
     ];
     for (name, jpeg, parms) in &converted {
         let got = extracted(&image_document(jpeg, "/DeviceRGB", parms)).unwrap();
         let (_, mean) = mean_difference(&got, &planes);
         assert!(mean > 20.0, "{name}: read as RGB, mean {mean:.3}");
+    }
+}
+
+/// `djpeg` (libjpeg-turbo) decoded these files, written by `cjpeg`, to the
+/// pixels beside them.
+#[test]
+fn the_colour_of_a_jpeg_matches_djpeg() {
+    for (jpeg, ppm) in [
+        (&include_bytes!("fixtures/colour_rgb_adobe.jpg")[..], &include_bytes!("fixtures/colour_rgb_adobe.ppm")[..]),
+        (&include_bytes!("fixtures/colour_ycc_jfif.jpg")[..], &include_bytes!("fixtures/colour_ycc_jfif.ppm")[..]),
+    ] {
+        let got = extracted(&image_document(jpeg, "/DeviceRGB", "")).unwrap();
+        // A binary PPM: three header lines, then the pixels.
+        let pixels = &ppm[ppm.iter().enumerate().filter(|(_, &b)| b == b'\n').nth(2).unwrap().0 + 1..];
+        let (largest, mean) = mean_difference(&got, pixels);
+        assert!(largest <= 2 && mean < 0.5, "largest {largest}, mean {mean:.3}");
     }
 }
 
@@ -252,6 +273,44 @@ fn a_reduced_decode_covers_the_target_both_ways() {
     let object = doc.load_object(ObjectRef::new(4, 0)).unwrap();
     let image = extract_image_from_xobject_at(Some(&doc), &object, None, None, Some((40, 6))).unwrap();
     assert!(image.width() >= 40 && image.height() >= 6, "{}x{}", image.width(), image.height());
+}
+
+/// A four-component file goes to the other decoder, which counts no scans: the
+/// limit holds before it.
+#[test]
+fn a_cmyk_jpeg_of_thousands_of_scans_is_a_limit() {
+    let mut jpeg = Vec::new();
+    let mut encoder = Encoder::new(&mut jpeg, 80);
+    encoder.set_progressive(true);
+    encoder.encode(&[0u8; 16 * 16 * 4], 16, 16, ColorType::Cmyk).unwrap();
+    let (_, scan) = segments(&jpeg);
+    let mut many = jpeg[..scan].to_vec();
+    for _ in 0..10_000 {
+        many.extend_from_slice(&[0xFF, 0xDA, 0, 8, 1, 0, 0, 0, 0, 0]);
+    }
+    many.extend_from_slice(&[0xFF, 0xD9]);
+    let got = extracted(&image_document(&many, "/DeviceCMYK", ""));
+    assert!(matches!(got, Err(crate::error::Error::ResourceLimit(_))), "{:?}", got.map(|p| p.len()));
+    let raw = crate::extractors::images::decode_cmyk_jpeg_to_raw_cmyk(&many);
+    assert!(matches!(raw, Err(crate::error::Error::ResourceLimit(_))), "{:?}", raw.map(|p| p.len()));
+}
+
+/// An Adobe transform of 1 on four components is read as YCCK, as libjpeg
+/// assumes, and its samples are inverted as every other YCCK's are.
+#[test]
+fn a_four_component_jpeg_with_transform_one_is_read_as_ycck() {
+    let pixels: Vec<u8> = [200u8, 40, 90, 10].repeat(16 * 16);
+    let mut jpeg = Vec::new();
+    Encoder::new(&mut jpeg, 95).encode(&pixels, 16, 16, ColorType::CmykAsYcck).unwrap();
+    let at = jpeg.windows(5).position(|w| w == b"Adobe").unwrap() + 11;
+    assert_eq!(jpeg[at], 2);
+    let decoded = |jpeg: &[u8]| {
+        let doc = image_document(jpeg, "/DeviceCMYK", "");
+        extracted(&doc).unwrap()
+    };
+    let two = decoded(&jpeg);
+    jpeg[at] = 1;
+    assert_eq!(decoded(&jpeg), two);
 }
 
 /// A file of many scans opens one decoder each, so past the scans a real file

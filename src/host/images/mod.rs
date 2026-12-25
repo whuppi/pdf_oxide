@@ -79,14 +79,16 @@ pub(crate) struct JpegColorFacts {
 }
 
 impl JpegColorFacts {
-    /// Decided as libjpeg-turbo decides it (`default_decompress_parms` in
+    /// The markers and ids are decided as libjpeg-turbo decides them, the PDF's
+    /// `/ColorTransform` as PDFium, MuPDF and pdf.js read it: with no Adobe
+    /// marker, 0 is RGB, JFIF or not (ISO 32000-1 Table 13 gives the entry to
+    /// the marker alone). libjpeg (`default_decompress_parms` in
     /// `src/jdapimin.c`): for three components a JFIF marker means YCbCr; else
     /// an Adobe marker decides, "case 0: JCS_RGB", "case 1: JCS_YCbCr", any
     /// other transform YCbCr; else component ids 1, 2, 3 are YCbCr, ids 'R',
     /// 'G', 'B' are RGB, and any other ids YCbCr. For four components an Adobe
     /// transform of 0 is CMYK and any other is YCCK, and with no marker the
-    /// inks are CMYK. A PDF's `/ColorTransform` (ISO 32000-1 Table 13) speaks
-    /// only where no marker does.
+    /// inks are CMYK, unless `/ColorTransform` says YCCK.
     pub(crate) fn color(&self) -> JpegColor {
         match self.ids.len() {
             1 => JpegColor::Gray,
@@ -96,8 +98,9 @@ impl JpegColorFacts {
                 (None, _) => JpegColor::Cmyk,
             },
             _ => match (self.jfif, self.adobe, self.color_transform) {
+                (_, None, Some(0)) => JpegColor::Rgb,
                 (true, _, _) => JpegColor::YCbCr,
-                (false, Some(0), _) | (false, None, Some(0)) => JpegColor::Rgb,
+                (false, Some(0), _) => JpegColor::Rgb,
                 (false, Some(_), _) => JpegColor::YCbCr,
                 (false, None, _) if self.ids == [b'R', b'G', b'B'] => JpegColor::Rgb,
                 (false, None, _) => JpegColor::YCbCr,
