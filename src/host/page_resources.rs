@@ -6,15 +6,14 @@ use crate::document::PdfDocument;
 use crate::object::Object;
 use std::collections::HashMap;
 
-/// The longest /Parent chain followed; a longer one is a cycle.
-const MAX_DEPTH: usize = 64;
-
 /// `page` with an empty /Resources when it has none of its own and `source`
 /// finds none on its ancestors. A page that is not a dictionary, or has a
-/// /Resources of any kind, is returned as it is.
-pub(crate) fn complete(source: &PdfDocument, page: Object) -> Object {
+/// /Resources of any kind, is returned as it is. `known` keeps what each
+/// ancestor was found to hand down, so the pages of one save walk each node
+/// once.
+pub(crate) fn complete(source: &PdfDocument, page: Object, known: &mut HashMap<u32, bool>) -> Object {
     let Object::Dictionary(mut dict) = page else { return page };
-    if !dict.contains_key("Resources") && !inherited(source, &dict) {
+    if !dict.contains_key("Resources") && !inherited(source, &dict, known) {
         dict.insert("Resources".to_string(), Object::Dictionary(HashMap::new()));
     }
     Object::Dictionary(dict)
@@ -28,16 +27,24 @@ pub(crate) fn complete_own(page: Object) -> Object {
     Object::Dictionary(dict)
 }
 
-fn inherited(source: &PdfDocument, page: &HashMap<String, Object>) -> bool {
+fn inherited(source: &PdfDocument, page: &HashMap<String, Object>, known: &mut HashMap<u32, bool>) -> bool {
     let mut parent = page.get("Parent").and_then(|p| p.as_reference());
-    for _ in 0..MAX_DEPTH {
-        let Some(reference) = parent else { return false };
-        let Ok(node) = source.load_object(reference) else { return false };
-        let Some(dict) = node.as_dict() else { return false };
+    let mut walked = std::collections::HashSet::new();
+    let found = loop {
+        let Some(reference) = parent else { break false };
+        if let Some(&found) = known.get(&reference.id) {
+            break found;
+        }
+        // A chain that returns to itself holds what it would inherit.
+        if !walked.insert(reference.id) {
+            break true;
+        }
+        let Ok(Some(dict)) = source.inherited_node(reference) else { break false };
         if dict.contains_key("Resources") {
-            return true;
+            break true;
         }
         parent = dict.get("Parent").and_then(|p| p.as_reference());
-    }
-    true
+    };
+    known.extend(walked.into_iter().map(|id| (id, found)));
+    found
 }

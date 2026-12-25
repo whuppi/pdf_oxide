@@ -125,34 +125,6 @@ fn an_object_that_nests_too_deep_is_refused_when_the_file_is_opened() {
     }
 }
 
-/// Battery: a stack overflow ends the process under any observer.
-#[test]
-fn a_page_tree_deeper_than_the_limit_is_refused() {
-    let mut pages = chain(
-        3,
-        DEEP,
-        |next| format!("<< /Type /Pages /Kids [{next} 0 R] /Count 1 >>"),
-        "<< /Type /Page /MediaBox [0 0 10 10] >>",
-    );
-    let mut objects = vec![
-        object(1, "<< /Type /Catalog /Pages 2 0 R /StructTreeRoot << /K 2 0 R >> >>"),
-        object(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
-    ];
-    objects.append(&mut pages);
-    let bytes = write_pdf(&objects);
-    on_job_stack(move || {
-        let doc = PdfDocument::from_bytes(bytes).expect("opens");
-        let _ = doc.page_count();
-        let _ = doc.get_page_content_data(0);
-        assert!(doc.get_page_ref(0).is_err());
-        assert!(matches!(
-            doc.all_page_refs(),
-            Err(crate::error::Error::RecursionLimitExceeded(_))
-        ));
-        let _ = crate::structure::parse_structure_tree(&doc);
-    });
-}
-
 #[cfg(feature = "rendering")]
 /// Battery: a stack overflow ends the process under any observer.
 #[test]

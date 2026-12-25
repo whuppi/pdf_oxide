@@ -27,6 +27,7 @@
 //!   catalog, applied by [`PagePrune::tidy_catalog`].
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::document::PdfDocument;
 use crate::editor::{PageKey, PageSlot};
@@ -37,6 +38,10 @@ type Dict = HashMap<String, Object>;
 
 /// Page attributes a page inherits from its ancestors (ISO 32000-1 §7.7.3.4).
 const INHERITABLE: [&str; 4] = ["Resources", "MediaBox", "CropBox", "Rotate"];
+
+// ── pdf_manipulator patch: what each inner /Pages node hands down, found once ──
+type Handed = HashMap<u32, Rc<Vec<(&'static str, Object)>>>;
+// ── end pdf_manipulator patch ──
 
 /// The plan for one full rewrite. See the module docs.
 #[derive(Default)]
@@ -217,12 +222,13 @@ impl Planner<'_> {
         self.out.excluded.extend(self.dropped_annots.iter().copied());
 
         let mut seen = HashSet::new();
+        let mut known = Handed::new();
         for r in &kept {
             if self.cancel.is_cancelled() {
                 return;
             }
             if seen.insert(r.id) {
-                self.reparent(*r, root, &inner);
+                self.reparent(*r, root, &inner, &mut known);
             }
         }
 
@@ -390,7 +396,7 @@ impl Planner<'_> {
 
     /// Points a kept page's `/Parent` at the root, first copying onto it
     /// each inheritable attribute it only had through an inner node.
-    fn reparent(&mut self, page: ObjectRef, root: ObjectRef, inner: &HashSet<u32>) {
+    fn reparent(&mut self, page: ObjectRef, root: ObjectRef, inner: &HashSet<u32>, known: &mut Handed) {
         // A malformed tree whose root is itself the only page has no parent to point at.
         if page.id == root.id {
             return;
@@ -402,28 +408,55 @@ impl Planner<'_> {
         if parent.map(|p| p.id) == Some(root.id) {
             return;
         }
-        let mut node = parent;
-        let mut guard = 0;
-        while let Some(r) = node {
-            guard += 1;
-            if guard > 64 || !inner.contains(&r.id) {
-                break;
-            }
-            let Some(Object::Dictionary(anc)) = self.load(r) else {
-                break;
-            };
-            for key in INHERITABLE {
-                if !dict.contains_key(key) {
-                    if let Some(v) = anc.get(key) {
-                        dict.insert(key.to_string(), v.clone());
-                    }
+        // ── pdf_manipulator patch: each inner node is read once, however deep the tree ──
+        if let Some(parent) = parent {
+            let handed = self.handed_down(parent, inner, known);
+            for (key, value) in handed.iter() {
+                if !dict.contains_key(*key) {
+                    dict.insert(key.to_string(), value.clone());
                 }
             }
-            node = anc.get("Parent").and_then(|p| p.as_reference());
         }
+        // ── end pdf_manipulator patch ──
         dict.insert("Parent".to_string(), Object::Reference(root));
         self.out.overrides.insert(page.id, Object::Dictionary(dict));
     }
+
+    // ── pdf_manipulator patch: each inner node is read once, however deep the tree ──
+    /// The inheritable attributes `node` and the inner nodes above it hand
+    /// down, the nearest node's value winning.
+    fn handed_down(&self, node: ObjectRef, inner: &HashSet<u32>, known: &mut Handed) -> Rc<Vec<(&'static str, Object)>> {
+        let mut walked = Vec::new();
+        let mut seen = HashSet::new();
+        let mut at = Some(node);
+        let mut handed = Rc::new(Vec::new());
+        while let Some(r) = at {
+            if let Some(known) = known.get(&r.id) {
+                handed = known.clone();
+                break;
+            }
+            if !inner.contains(&r.id) || !seen.insert(r.id) {
+                break;
+            }
+            let Some(Object::Dictionary(dict)) = self.load(r) else { break };
+            at = dict.get("Parent").and_then(|p| p.as_reference());
+            let own: Vec<(&'static str, Object)> = INHERITABLE
+                .into_iter()
+                .filter_map(|key| Some((key, dict.get(key)?.clone())))
+                .collect();
+            walked.push((r.id, own));
+        }
+        for (id, own) in walked.into_iter().rev() {
+            if !own.is_empty() {
+                let mut merged: Vec<_> = handed.iter().filter(|(key, _)| own.iter().all(|(k, _)| k != key)).cloned().collect();
+                merged.extend(own);
+                handed = Rc::new(merged);
+            }
+            known.insert(id, handed.clone());
+        }
+        handed
+    }
+    // ── end pdf_manipulator patch ──
 
     fn annot_refs(&self, page: ObjectRef) -> Vec<ObjectRef> {
         self.load(page)

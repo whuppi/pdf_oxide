@@ -92,11 +92,12 @@ pub(crate) fn inherited_resources(
     source: &PdfDocument,
     page_ref: ObjectRef,
 ) -> Result<Option<HashMap<String, Object>>> {
-    let mut node = source.load_object(page_ref)?;
-    // A cycle in /Parent is malformed; the page tree is never deeper than
-    // this in practice, and the bound keeps a hostile file finite.
-    for _ in 0..64 {
-        let Some(dict) = node.as_dict() else {
+    // ── pdf_manipulator patch: a /Pages node is read once, not once per page under it ──
+    // `seen` ends a `/Parent` chain that returns to itself.
+    let mut seen = std::collections::HashSet::new();
+    let mut at = page_ref;
+    loop {
+        let Some(dict) = source.inherited_node(at)? else {
             return Ok(None);
         };
         if let Some(resources) = dict.get("Resources") {
@@ -104,11 +105,11 @@ pub(crate) fn inherited_resources(
             return Ok(resolved.as_dict().cloned());
         }
         match dict.get("Parent").and_then(|p| p.as_reference()) {
-            Some(parent) => node = source.load_object(parent)?,
-            None => return Ok(None),
+            Some(parent) if seen.insert(parent.id) => at = parent,
+            _ => return Ok(None),
         }
     }
-    Ok(None)
+    // ── end pdf_manipulator patch ──
 }
 
 pub(crate) fn xobject_dict(source: &PdfDocument, value: &Object) -> Option<HashMap<String, Object>> {

@@ -15,6 +15,7 @@ mod cancel_job;
 mod cancel_polls;
 mod content_inline;
 mod content_stream;
+mod deep_page_tree;
 mod depth_limits;
 #[cfg(feature = "signatures")]
 mod signature_attacks;
