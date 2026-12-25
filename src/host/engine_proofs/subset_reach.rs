@@ -8,7 +8,9 @@ use std::collections::BTreeSet;
 
 use super::support::{page_with, stream_object};
 use crate::editor::{DocumentEditor, SaveOptions};
+use crate::fonts::FontInfo;
 use crate::host::font_embed::{mac_cmap, standard_text_face, with_cmap};
+use crate::host::font_subset::{keeps_outlines, truetype, Kind};
 use crate::object::ObjectRef;
 use crate::PdfDocument;
 
@@ -36,18 +38,35 @@ fn program() -> (Vec<u8>, u16) {
     (with_cmap(&subset, &mac_cmap(&glyphs)).unwrap(), acute)
 }
 
-#[test]
-fn the_glyph_the_renderer_draws_for_a_shown_code_is_kept() {
-    let (program, acute) = program();
+/// The `/F` font over `program`, as the renderer reads it.
+fn source(program: &[u8]) -> Vec<u8> {
     let widths = vec!["500"; 224].join(" ");
     let font = format!("5 0 obj\n<< /Type /Font /Subtype /TrueType /BaseFont /Mac /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 255 /Widths [{widths}] /FontDescriptor 6 0 R >>\nendobj\n");
     let descriptor = "6 0 obj\n<< /Type /FontDescriptor /FontName /Mac /Flags 32 /FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 900 /Descent -200 /CapHeight 700 /StemV 80 /FontFile2 7 0 R >>\nendobj\n";
-    let source = page_with(
+    page_with(
         "BT /F 40 Tf 10 40 Td <E9> Tj ET",
         "/Font << /F 5 0 R >>",
-        &[font.into_bytes(), descriptor.as_bytes().to_vec(), stream_object(7, "", &program)],
-    );
-    let saved = DocumentEditor::from_bytes(source)
+        &[font.into_bytes(), descriptor.as_bytes().to_vec(), stream_object(7, "", program)],
+    )
+}
+
+/// The wall behind the lookups: a cut that leaves a shown code's glyph without
+/// its outline is not taken.
+#[test]
+fn a_cut_that_blanks_a_shown_code_is_refused() {
+    let (program, acute) = program();
+    let doc = PdfDocument::from_bytes(source(&program)).unwrap();
+    let font = doc.load_object(ObjectRef::new(5, 0)).unwrap();
+    let info = FontInfo::from_dict(&font, &doc).unwrap();
+    let cut = |keep: &[u16]| truetype::subset(&program, &keep.iter().copied().collect()).unwrap();
+    assert!(keeps_outlines(&info, Kind::TrueTypeSimple, &[0xE9], &program, &cut(&[0, acute])));
+    assert!(!keeps_outlines(&info, Kind::TrueTypeSimple, &[0xE9], &program, &cut(&[0])));
+}
+
+#[test]
+fn the_glyph_the_renderer_draws_for_a_shown_code_is_kept() {
+    let (program, acute) = program();
+    let saved = DocumentEditor::from_bytes(source(&program))
         .unwrap()
         .save_to_bytes_with_options(SaveOptions { prune_resources: true, ..SaveOptions::full_rewrite() })
         .unwrap();

@@ -1657,31 +1657,21 @@ impl TextRasterizer {
             //   §9.6.6.4).
             // - Default: identity mapping.
             let gid = if font_info.subtype == "Type0" {
-                match &font_info.cid_to_gid_map {
-                    Some(crate::fonts::CIDToGIDMap::Identity) => char_code,
-                    Some(crate::fonts::CIDToGIDMap::Explicit(map)) => {
-                        *map.get(char_code as usize).unwrap_or(&0)
-                    },
-                    // §9.7.4.2 (`docs/spec/pdf.md`:18641-18644): when the
-                    // embedded CFF's Top DICT uses CIDFont operators, "the CIDs
-                    // shall be used to determine the GID value for the glyph
-                    // procedure using the charset table in the CFF program",
-                    // and the NOTE at :18646 warns the two "may differ". Only
-                    // when it does NOT use those operators (:18649-18650) may
-                    // "the CIDs be used directly as GID values".
-                    //
-                    // Treating the CID as the GID unconditionally blanked every
-                    // glyph of a CID-keyed subset whose charset renumbers: one
-                    // headline asked for GID 13391 where the font maps that CID
-                    // to GID 107, and 13391 is past the end of a 315-glyph
-                    // CharStrings INDEX, so all 23 glyphs resolved to no
-                    // outline and the line rendered blank.
-                    None => font_info
-                        .cff_cid_to_gid
-                        .as_ref()
-                        .and_then(|m| m.get(&char_code).copied())
-                        .unwrap_or(char_code),
-                }
+                // §9.7.4.2 (`docs/spec/pdf.md`:18641-18644): when the
+                // embedded CFF's Top DICT uses CIDFont operators, "the CIDs
+                // shall be used to determine the GID value for the glyph
+                // procedure using the charset table in the CFF program",
+                // and the NOTE at :18646 warns the two "may differ". Only
+                // when it does NOT use those operators (:18649-18650) may
+                // "the CIDs be used directly as GID values".
+                //
+                // Treating the CID as the GID unconditionally blanked every
+                // glyph of a CID-keyed subset whose charset renumbers: one
+                // headline asked for GID 13391 where the font maps that CID
+                // to GID 107, and 13391 is past the end of a 315-glyph
+                // CharStrings INDEX, so all 23 glyphs resolved to no
+                // outline and the line rendered blank.
+                crate::host::named_glyphs::cid_glyph(font_info, char_code, font_info.cff_cid_to_gid.as_ref())
             } else if let Some(cff_map) = &font_info.cff_gid_map {
                 *cff_map.get(&(char_code as u8)).unwrap_or(&0)
             // ── pdf_manipulator patch: a simple TrueType code reaches its glyph through the tables ISO 32000-2, 9.6.5.4 names ──

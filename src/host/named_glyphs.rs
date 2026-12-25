@@ -4,10 +4,22 @@
 //! nothing here shapes, substitutes or reorders.
 
 use crate::fonts::font_dict::{glyph_name_to_unicode, standard_encoding_lookup};
-use crate::fonts::{Encoding, FontInfo};
+use crate::fonts::{CIDToGIDMap, Encoding, FontInfo};
 use ttf_parser::{Face, PlatformId};
 
 const NONSYMBOLIC: i32 = 0x20;
+
+/// The glyph of a CID of a composite font: by the `/CIDToGIDMap` of a
+/// CIDFontType2, else by the charset of a CID-keyed CFF program, else the CID
+/// itself (ISO 32000-1 §9.7.4.2). The renderer draws this glyph and the font
+/// subset keeps it.
+pub(crate) fn cid_glyph(font: &FontInfo, cid: u16, charset: Option<&std::collections::HashMap<u16, u16>>) -> u16 {
+    match &font.cid_to_gid_map {
+        Some(CIDToGIDMap::Identity) => cid,
+        Some(CIDToGIDMap::Explicit(map)) => *map.get(usize::from(cid)).unwrap_or(&0),
+        None => charset.and_then(|map| map.get(&cid).copied()).unwrap_or(cid),
+    }
+}
 
 /// The glyph id `code` names in a simple TrueType font, 0 when no table gives one.
 ///

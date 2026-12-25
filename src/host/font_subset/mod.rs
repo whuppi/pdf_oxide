@@ -52,7 +52,7 @@ use crate::content::operators::{Operator, TextElement};
 use crate::document::PdfDocument;
 use crate::error::Result;
 use crate::fonts::unicode_decode::TextCharIter;
-use crate::fonts::{CIDToGIDMap, FontInfo};
+use crate::fonts::FontInfo;
 use crate::host::content::parts::decoded_reader;
 use crate::object::{Object, ObjectRef};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -64,7 +64,7 @@ pub(crate) type Dict = HashMap<String, Object>;
 pub(crate) type CodeSet = [u64; 4];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Kind {
+pub(crate) enum Kind {
     TrueTypeSimple,
     TrueTypeCid,
     CffCid,
@@ -575,14 +575,28 @@ impl<'a> Collector<'a> {
             {
                 continue;
             }
-            if let Some(replacement) = self.subset(id, kind, set, level) {
+            let shown: Vec<(&FontInfo, Vec<u16>)> = self
+                .fonts
+                .values()
+                .flatten()
+                .filter(|e| aliases.get(&e.file).copied().unwrap_or(e.file) == id)
+                .map(|e| (&e.info, e.memo.keys().copied().collect()))
+                .collect();
+            if let Some(replacement) = self.subset(id, kind, set, &shown, level) {
                 out.insert(id, replacement);
             }
         }
         out
     }
 
-    fn subset(&self, id: u32, kind: Kind, set: &BTreeSet<u16>, level: u32) -> Option<Object> {
+    fn subset(
+        &self,
+        id: u32,
+        kind: Kind,
+        set: &BTreeSet<u16>,
+        shown: &[(&FontInfo, Vec<u16>)],
+        level: u32,
+    ) -> Option<Object> {
         let Object::Stream { dict, body } = self.read(id)? else { return None };
         let mut program = Vec::new();
         decoded_reader(&Object::Stream { dict: dict.clone(), body: body.clone() })
@@ -593,6 +607,11 @@ impl<'a> Collector<'a> {
             Kind::TrueTypeSimple | Kind::TrueTypeCid => truetype::subset(&program, set)?,
             Kind::CffCid => cff::subset(&program, set)?,
         };
+        // The wall: a code whose glyph the renderer drew keeps one, or the
+        // program stays whole.
+        if shown.iter().any(|(info, codes)| !keeps_outlines(info, kind, codes, &program, &cut)) {
+            return None;
+        }
         // What the save stores for the program without the plan: what the
         // source holds, or the program deflated, whichever is smaller.
         let deflated = |bytes: &[u8]| -> Option<Vec<u8>> {
@@ -618,6 +637,54 @@ impl<'a> Collector<'a> {
     }
 }
 
+/// Whether every one of `codes` whose glyph has an outline in `before`, by the
+/// renderer's own route to it, has one in `after`.
+pub(crate) fn keeps_outlines(info: &FontInfo, kind: Kind, codes: &[u16], before: &[u8], after: &[u8]) -> bool {
+    let drawn = |program: &[u8]| -> Vec<bool> {
+        match kind {
+            Kind::CffCid => {
+                let table = ttf_parser::cff::Table::parse(program);
+                let charset = crate::fonts::cff_encoding::parse_cff_cid_to_gid(program);
+                codes
+                    .iter()
+                    .map(|&code| {
+                        let gid = crate::host::named_glyphs::cid_glyph(info, code, charset.as_ref());
+                        table.as_ref().is_some_and(|t| t.outline(ttf_parser::GlyphId(gid), &mut NoOutline).is_ok())
+                    })
+                    .collect()
+            },
+            Kind::TrueTypeSimple | Kind::TrueTypeCid => {
+                let face = ttf_parser::Face::parse(program, 0).ok();
+                codes
+                    .iter()
+                    .map(|&code| {
+                        let Some(face) = &face else { return false };
+                        let gid = match (kind, u8::try_from(code)) {
+                            (Kind::TrueTypeSimple, Ok(code)) => {
+                                crate::host::named_glyphs::simple_truetype_gid(info, face, code)
+                            },
+                            _ => crate::host::named_glyphs::cid_glyph(info, code, None),
+                        };
+                        face.outline_glyph(ttf_parser::GlyphId(gid), &mut NoOutline).is_some()
+                    })
+                    .collect()
+            },
+        }
+    };
+    drawn(before).into_iter().zip(drawn(after)).all(|(had, has)| !had || has)
+}
+
+/// An outline nobody reads: only whether there is one counts.
+struct NoOutline;
+
+impl ttf_parser::OutlineBuilder for NoOutline {
+    fn move_to(&mut self, _: f32, _: f32) {}
+    fn line_to(&mut self, _: f32, _: f32) {}
+    fn quad_to(&mut self, _: f32, _: f32, _: f32, _: f32) {}
+    fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
+    fn close(&mut self) {}
+}
+
 impl Entry {
     /// Every glyph `code` can show in this font.
     fn reach(&mut self, code: u16) -> Vec<u16> {
@@ -627,16 +694,9 @@ impl Entry {
         let mut out: BTreeSet<u16> = BTreeSet::new();
         let info = &self.info;
         if self.kind != Kind::TrueTypeSimple {
-            let spec = match &info.cid_to_gid_map {
-                Some(CIDToGIDMap::Identity) => code,
-                Some(CIDToGIDMap::Explicit(map)) => *map.get(code as usize).unwrap_or(&code),
-                None => info
-                    .cff_cid_to_gid
-                    .as_ref()
-                    .and_then(|m| m.get(&code).copied())
-                    .unwrap_or(code),
-            };
-            out.insert(spec);
+            // The renderer's glyph of the CID, and the CID itself, which a
+            // reader that skips the map draws.
+            out.insert(crate::host::named_glyphs::cid_glyph(info, code, info.cff_cid_to_gid.as_ref()));
             out.insert(code);
         }
         if self.kind != Kind::CffCid {
