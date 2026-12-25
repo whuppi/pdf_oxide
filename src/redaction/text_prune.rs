@@ -75,6 +75,10 @@ pub struct TextPruneResult {
 impl TextPruneResult {
     /// Appends the result of the next string of the same show.
     pub fn absorb(&mut self, next: TextPruneResult) {
+        if self.removed_codes.is_empty() && self.surviving_codes.is_empty() {
+            *self = next;
+            return;
+        }
         for code in next.removed_codes {
             if !self.removed_codes.contains(&code) {
                 self.removed_codes.push(code);

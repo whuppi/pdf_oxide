@@ -10,7 +10,7 @@ use crate::content::graphics_state::Matrix;
 use crate::fonts::{Encoding, FontInfo};
 use crate::geometry::Rect;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 // ── pdf_manipulator patch: the font metrics the redaction pass reads ──
 
@@ -23,6 +23,32 @@ pub struct ShownFont {
     pub missing_width: Option<f32>,
     /// The glyph geometry of a Type 3 font.
     pub type3: Option<Type3Glyphs>,
+    /// The width of each single-byte code, worked out at the first show.
+    widths: OnceLock<Box<[Option<f32>; 256]>>,
+}
+
+impl ShownFont {
+    /// A font of the metrics `info`, with what the pass reads beside them.
+    pub fn new(info: FontInfo, missing_width: Option<f32>, type3: Option<Type3Glyphs>) -> Self {
+        Self { info: Arc::new(info), missing_width, type3, widths: OnceLock::new() }
+    }
+
+    /// The width the file states for `code`.
+    fn width(&self, code: u32) -> Option<f32> {
+        if self.info.subtype != "Type0" {
+            if let Ok(byte) = u8::try_from(code) {
+                let widths = self
+                    .widths
+                    .get_or_init(|| Box::new(std::array::from_fn(|code| self.stated(code as u16))));
+                return widths[usize::from(byte)];
+            }
+        }
+        self.stated(u16::try_from(code).ok()?)
+    }
+
+    fn stated(&self, code: u16) -> Option<f32> {
+        self.info.stated_width(code).or(self.missing_width)
+    }
 }
 
 /// The glyph geometry of a Type 3 font, whose glyph space is its own.
@@ -91,9 +117,7 @@ impl FontInfoMetrics {
 
 impl FontMetrics for FontInfoMetrics {
     fn width(&self, font: &str, code: u32) -> Option<f32> {
-        let font = self.fonts.get(font)?;
-        let code = u16::try_from(code).ok()?;
-        font.info.stated_width(code).or(font.missing_width)
+        self.fonts.get(font)?.width(code)
     }
 
     fn glyph_to_text(&self, font: &str) -> f32 {
@@ -101,6 +125,10 @@ impl FontMetrics for FontInfoMetrics {
             .get(font)
             .and_then(|font| font.type3.as_ref())
             .map_or(0.001, |glyphs| glyphs.matrix.a)
+    }
+
+    fn has_em_boxes(&self, font: &str) -> bool {
+        self.fonts.get(font).is_none_or(|font| font.type3.is_none())
     }
 
     fn glyph_box(&self, font: &str, code: u32, advance: f32) -> Option<Rect> {
@@ -154,7 +182,7 @@ impl FontMetrics for FontInfoMetrics {
         // single-byte code 32. It never applies to a byte value of 32 that
         // is part of a multi-byte code, so Identity-H glyphs never trigger
         // it. Simple fonts keep the single-byte-32 rule.
-        !self.is_identity_h(font) && code == 32
+        code == 32 && !self.is_identity_h(font)
     }
 
     fn redaction_safe_show(&self, font: &str, bytes: &[u8]) -> bool {

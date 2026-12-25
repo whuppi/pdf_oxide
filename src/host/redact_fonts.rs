@@ -15,7 +15,6 @@ use crate::host::state_fonts::number;
 use crate::object::Object;
 use crate::redaction::engine::{ShownFont, Type3Glyphs};
 use std::collections::HashMap;
-use std::sync::Arc;
 
 /// How many operators of a glyph procedure are read to find its `d0` or `d1`,
 /// which the format puts first.
@@ -47,7 +46,7 @@ pub(crate) fn shown_font(source: &PdfDocument, object: &Object, boxes: bool) -> 
     } else {
         None
     };
-    Some(ShownFont { info: Arc::new(info), missing_width, type3 })
+    Some(ShownFont::new(info, missing_width, type3))
 }
 
 fn numbers<const N: usize>(source: &PdfDocument, object: &Object) -> Option<[f32; N]> {

@@ -50,6 +50,11 @@ pub trait FontMetrics {
         0.001
     }
 
+    /// Whether [`Self::glyph_box`] is [`em_box`] for every code of `font`.
+    fn has_em_boxes(&self, _font: &str) -> bool {
+        true
+    }
+
     /// The box `code` may ink, in ems from its origin, when it advances
     /// `advance` ems. `None` when nothing bounds it. A superset is safe, a box
     /// too small under-redacts.
@@ -418,11 +423,17 @@ impl<'a> TextPass<'a> {
     /// Decides the show `op`, whose strings and offsets are `shown`, from the
     /// text matrix the pass is at: the start of the next line for `'` and `"`.
     fn show(&mut self, op: &Operator, shown: &[Shown], out: &mut Vec<Operator>) {
-        let state = self.stack.current();
-        let start = state.text_matrix;
+        // The name is lent out of the state while the show moves its matrix.
+        let font = self.stack.current_mut().font_name.take();
+        self.show_in(font.as_deref().unwrap_or_default(), op, shown, out);
+        self.stack.current_mut().font_name = font;
+    }
+
+    /// [`Self::show`] in the font `font`.
+    fn show_in(&mut self, font: &str, op: &Operator, shown: &[Shown], out: &mut Vec<Operator>) {
+        let start = self.stack.current().text_matrix;
         let placed = self.slack == 0.0;
-        let font = state.font_name.clone().unwrap_or_default();
-        if !self.regions.is_empty() && !self.fonts.can_prune(&font) {
+        if !self.regions.is_empty() && !self.fonts.can_prune(font) {
             return self.refuse(op, out);
         }
         let mut pruned = TextPruneResult::default();
@@ -431,7 +442,7 @@ impl<'a> TextPass<'a> {
             match element {
                 Shown::Text(text) => {
                     length += text.len();
-                    match self.prune(&font, text) {
+                    match self.prune(font, text) {
                         Some(part) => pruned.absorb(part),
                         None => return self.refuse(op, out),
                     }
@@ -443,7 +454,7 @@ impl<'a> TextPass<'a> {
                 },
             }
         }
-        account(&mut self.result, &font, length, &pruned);
+        account(&mut self.result, font, length, &pruned);
         if pruned.glyphs_removed == 0 {
             if !self.synced && !placed {
                 return self.refuse(op, out);
@@ -513,6 +524,7 @@ impl<'a> TextPass<'a> {
         }
         let id = font_id(font);
         let glyph_to_text = fonts.glyph_to_text(font);
+        let em_boxes = fonts.has_em_boxes(font);
         let decoded = fonts.decode(font, text);
         let mut glyphs: Vec<Glyph> = Vec::with_capacity(decoded.len());
         let state = self.stack.current_mut();
@@ -529,7 +541,11 @@ impl<'a> TextPass<'a> {
                     &tm,
                     &state.ctm,
                 );
-                let ink = fonts.glyph_box(font, code, width * glyph_to_text)?;
+                let ink = if em_boxes {
+                    em_box(width * glyph_to_text)
+                } else {
+                    fonts.glyph_box(font, code, width * glyph_to_text)?
+                };
                 let placed = super::classify::transform_bbox(&ink, &rendering);
                 if self.slack != 0.0 {
                     let rendering = text_rendering_matrix(
