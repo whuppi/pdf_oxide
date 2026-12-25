@@ -44,13 +44,23 @@ pub(crate) fn pages_of(pages: &[i32], count: usize) -> Result<Vec<usize>, Vec<u8
     pages.iter().map(|&p| page_of(p, count)).collect()
 }
 
+/// The pages from `start` to the last of a document of `count` pages. A start
+/// past the last page is refused as that page.
+pub(crate) fn pages_from(start: i32, count: usize) -> Result<Vec<usize>, Vec<u8>> {
+    let first = page_of(start, count)?;
+    Ok((first..count).collect())
+}
+
 /// The pages a request names, checked against a document of `count` pages:
-/// every page when `pagesAll` is set, else the `pages` list. The first bad
-/// entry is the one answered. An empty or repeating list is the edit's to
-/// refuse.
+/// every page when `pagesAll` is set, those from `pagesFrom` on when that is,
+/// else the `pages` list. The first bad entry is the one answered. An empty
+/// or repeating list is the edit's to refuse.
 pub(crate) fn page_set_of(req: &Request<'_>, count: usize) -> Result<Vec<usize>, Vec<u8>> {
     if req.get_bool("pagesAll").unwrap_or(false) {
         return Ok((0..count).collect());
+    }
+    if let Some(start) = req.get_i32("pagesFrom") {
+        return pages_from(start, count);
     }
     pages_of(req.get_int_list("pages").unwrap_or(&[]), count)
 }
@@ -187,7 +197,7 @@ where F: FnOnce(&mut DocumentEditor, &Request<'_>) -> crate::error::Result<Vec<u
 
 #[cfg(test)]
 mod tests {
-    use super::{page_of, pages_of};
+    use super::{page_of, pages_from, pages_of};
     use crate::host::binary_codec::ResponseWriter;
 
     #[test]
@@ -197,6 +207,14 @@ mod tests {
         assert_eq!(page_of(-1, 2), Err(ResponseWriter::page_range(-1, 2)));
         assert_eq!(page_of(2, 2), Err(ResponseWriter::page_range(2, 2)));
         assert_eq!(page_of(0, 0), Err(ResponseWriter::page_range(0, 0)));
+    }
+
+    #[test]
+    fn pages_from_runs_to_the_last_page_or_refuses_its_start() {
+        assert_eq!(pages_from(1, 3), Ok(vec![1, 2]));
+        assert_eq!(pages_from(0, 1), Ok(vec![0]));
+        assert_eq!(pages_from(3, 3), Err(ResponseWriter::page_range(3, 3)));
+        assert_eq!(pages_from(-1, 3), Err(ResponseWriter::page_range(-1, 3)));
     }
 
     #[test]

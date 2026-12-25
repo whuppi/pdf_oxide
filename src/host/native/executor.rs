@@ -36,6 +36,7 @@ use crate::host::engine_state::EngineState;
 use crate::host::native::callback_reader::CallbackReader;
 use crate::host::native::callback_writer::CallbackWriter;
 use crate::host::native::cancel::CancelFlags;
+use crate::host::native::notify::Notify;
 use crate::host::native::shared_buffer::{self as sb, read_channel as rc, write_channel as wc};
 use crossbeam_channel::Receiver;
 use std::collections::HashMap;
@@ -45,12 +46,12 @@ use std::sync::{Arc, Mutex};
 
 // ── Job — one operation, routed to exactly one executor ────────────────
 
-/// A source channel descriptor: shared buffer + Dart notify callback.
+/// A source channel descriptor: shared buffer + the host's wake-up.
 pub struct SourceChannel {
     /// Address of the read-channel shared buffer (Dart-allocated).
     pub buf: usize,
-    /// Dart NativeCallable listener pointer; None for absent slots.
-    pub notify: Option<unsafe extern "C" fn()>,
+    /// The host's wake-up for this channel; None for absent slots.
+    pub notify: Option<Notify>,
     /// Source length in bytes.
     pub length: i64,
     /// Keep this channel registered after the job ends. Set for
@@ -60,12 +61,12 @@ pub struct SourceChannel {
     pub keep: bool,
 }
 
-/// A sink channel descriptor: shared buffer + Dart notify callback.
+/// A sink channel descriptor: shared buffer + the host's wake-up.
 pub struct SinkChannel {
     /// Address of the write-channel shared buffer (Dart-allocated).
     pub buf: usize,
-    /// Dart NativeCallable listener pointer; None for absent slots.
-    pub notify: Option<unsafe extern "C" fn()>,
+    /// The host's wake-up for this channel; None for absent slots.
+    pub notify: Option<Notify>,
 }
 
 /// One operation. Built by `executor_submit` from FFI arguments, consumed
@@ -292,6 +293,9 @@ pub struct ExecutorController {
     /// the last job it finished or reset it ran. Stored before the answer is
     /// posted, so the host reads it after the answer.
     heap_peak: AtomicUsize,
+    /// Why the executor got no thread, once it was refused one. It then takes
+    /// no lease, and every job and reset is answered with this.
+    pub(crate) refusal: std::sync::OnceLock<String>,
 }
 
 impl ExecutorController {
@@ -307,6 +311,7 @@ impl ExecutorController {
             lease: AtomicU64::new(0),
             last_lease: AtomicU64::new(0),
             heap_peak: AtomicUsize::new(0),
+            refusal: std::sync::OnceLock::new(),
         }
     }
 
@@ -324,7 +329,8 @@ impl ExecutorController {
     /// release it could still owe.
     pub fn begin_lease(&self) -> Option<u64> {
         let cancel_flags = self.cancel_flags.lock().unwrap();
-        if !cancel_flags.is_empty()
+        if self.refusal.get().is_some()
+            || !cancel_flags.is_empty()
             || self.channels.live_count() != 0
             || self.dead.load(Ordering::SeqCst)
         {
@@ -636,28 +642,26 @@ fn run_job(state: &mut EngineState, controller: &ExecutorController, job: Job) -
     survives
 }
 
-/// Post result bytes to the job's Dart port. A closed port (job
-/// cancelled, instance disposed) makes this a safe no-op.
+/// Posts `bytes` to the host, which copies them: the buffer stays this
+/// thread's and is freed here, posted or not.
 ///
-/// A posted, non-empty response is shrunk to its length and boxed (a `Vec`
-/// header) by allo-isolate on this thread, and freed by Dart's finalizer on a
-/// Dart thread, so this thread stops counting those bytes before the post. A
-/// post that fails frees them here, inside the call: they are counted again
-/// afterwards, so the free nets to nothing.
-pub(crate) fn post_result(port: i64, bytes: Vec<u8>) {
-    let handed = if bytes.is_empty() { 0 } else { bytes.len() + std::mem::size_of::<Vec<u8>>() };
-    heap::release(handed);
-    let isolate = allo_isolate::Isolate::new(port);
-    if !isolate.post(allo_isolate::ZeroCopyBuffer(bytes)) {
-        heap::adopt(handed);
-    }
+/// Handing Dart the buffer to free later would free it twice at a process's
+/// end: once the VM has torn its ports down, `Dart_PostCObject` runs the
+/// finalizer of the message it drops and still answers false, on which the
+/// poster must free the buffer it is told it still owns.
+pub(crate) fn post_result(port: i64, mut bytes: Vec<u8>) {
+    // allo-isolate frees the buffer after the post as a Vec whose capacity is
+    // its length.
+    bytes.shrink_to_fit();
+    // A closed port is an isolate that is gone: nothing waits for the answer.
+    allo_isolate::Isolate::new(port).post(bytes);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    unsafe extern "C" fn noop_notify() {}
+    unsafe extern "C" fn noop_notify(_: i64) {}
 
     fn read_buf() -> Vec<u8> {
         let mut buf = vec![0u8; rc::TOTAL_SIZE];
@@ -671,7 +675,7 @@ mod tests {
             request: vec![],
             sources: vec![SourceChannel {
                 buf: buf.as_mut_ptr() as usize,
-                notify: Some(noop_notify),
+                notify: Some(Notify::calling(noop_notify)),
                 length: 1024,
                 keep,
             }],

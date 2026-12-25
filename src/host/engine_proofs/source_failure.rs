@@ -97,6 +97,7 @@ mod bridge {
     use crate::host::binary_codec::ErrorKind;
     use crate::host::bridge_api::{handle_request, BoxedReader};
     use crate::host::engine_state::EngineState;
+    use crate::host::native::notify::Notify;
     use crate::host::native::callback_reader::CallbackReader;
     use crate::host::native::cancel::CancelFlags;
     use crate::host::native::shared_buffer::{self as sb, read_channel as rc};
@@ -112,7 +113,7 @@ mod bridge {
 
     /// The host side of a read: the trip numbered `FAIL_TRIP` answers with an
     /// error, every other one with the bytes.
-    unsafe extern "C" fn answer_read() {
+    unsafe extern "C" fn answer_read(_: i64) {
         let trip = TRIPS.fetch_add(1, Ordering::SeqCst) + 1;
         let channel = CHANNEL.load(Ordering::SeqCst);
         if trip == FAIL_TRIP.load(Ordering::SeqCst) {
@@ -139,7 +140,7 @@ mod bridge {
         TRIPS.store(0, Ordering::SeqCst);
         FAIL_TRIP.store(fail_trip, Ordering::SeqCst);
         let reader = unsafe {
-            CallbackReader::new(channel.as_mut_ptr(), answer_read, source.len() as u64, CancelFlags::unconnected(), crate::host::read_blocks::Plan::native(1, rc::DATA_CAPACITY))
+            CallbackReader::new(channel.as_mut_ptr(), Notify::calling(answer_read), source.len() as u64, CancelFlags::unconnected(), crate::host::read_blocks::Plan::native(1, rc::DATA_CAPACITY))
         };
         let mut request = vec![4u8];
         request.extend_from_slice(b"open");

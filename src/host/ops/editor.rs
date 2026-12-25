@@ -10,7 +10,7 @@ use crate::host::positioned_write::{CountingWriter, PositionedWrite};
 use crate::host::ops::op_unit;
 use crate::host::ops::support::{
     authenticate_or_refuse, handle_with_editor, ok_flag, ok_response, open_source_cancellable, page_of,
-    page_set_of, pages_of, put_page_infos, req_handle,
+    page_set_of, pages_from, pages_of, put_page_infos, req_handle,
 };
 
 use crate::editor::DocumentEditor;
@@ -238,6 +238,20 @@ fn merge_into(
         if let Some(resp) = authenticate_or_refuse(&source, req.get_str("password")) {
             return resp;
         }
+        // A selection from a page is of the source as it is read here.
+        let pages = match req.get_i32("pagesFrom") {
+            Some(start) => {
+                let count = match source.page_count() {
+                    Ok(count) => count,
+                    Err(e) => return ResponseWriter::error_of(&e),
+                };
+                match pages_from(start, count) {
+                    Ok(pages) => Some(pages),
+                    Err(resp) => return resp,
+                }
+            },
+            None => pages,
+        };
         editor.merge_document(source, pages.as_deref(), cancel)
     } else if let Some(other) = req.get_bytes("otherBytes") {
         editor.merge_from_bytes(other)

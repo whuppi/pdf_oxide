@@ -1,56 +1,50 @@
-//! A response the executor posts leaves the executor's heap figure, whether Dart takes it or not.
+//! A response the executor posts stays the executor's: Dart is handed bytes to
+//! copy, never a buffer to free, and the thread's heap figure ends where it
+//! began.
 
 use crate::host::heap;
 use crate::host::native::executor::post_result;
-use allo_isolate::ffi::DartCObject;
+use allo_isolate::ffi::{DartCObject, DartCObjectType};
 use std::sync::Mutex;
-use std::thread;
 
-const SIZE: usize = 1 << 20;
+/// The type and bytes of the last message the fake Dart was given.
+static SEEN: Mutex<Option<(bool, Vec<u8>)>> = Mutex::new(None);
 
-/// The channel, the Vec and its allocator rounding come to a few hundred bytes.
-fn near(a: usize, b: usize) -> bool {
-    a.abs_diff(b) <= 4096
+/// A `Dart_PostCObject` as the VM answers once it has torn its ports down: it
+/// drops the message, which runs the finalizer of any external data the message
+/// holds, and still answers false, on which the poster runs that finalizer
+/// itself (runtime/vm/port.cc, `PortMap::PostMessage` with no port set).
+unsafe extern "C" fn dart_shutting_down(_port: i64, message: *mut DartCObject) -> bool {
+    let message = &*message;
+    match message.ty {
+        DartCObjectType::DartExternalTypedData => {
+            let external = message.value.as_external_typed_data;
+            (external.callback)(external.data.cast(), external.peer);
+            *SEEN.lock().unwrap() = Some((true, Vec::new()));
+        },
+        DartCObjectType::DartTypedData => {
+            let data = message.value.as_typed_data;
+            let bytes = std::slice::from_raw_parts(data.values, data.length as usize).to_vec();
+            *SEEN.lock().unwrap() = Some((false, bytes));
+        },
+        _ => {},
+    }
+    false
 }
 
-type Finalizer = unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void);
-
-/// The finalizer, data and peer of the one message the fake Dart accepted.
-static ACCEPTED: Mutex<Option<(Finalizer, usize, usize)>> = Mutex::new(None);
-
-/// A `Dart_PostCObject` that takes the message and keeps it, as Dart does until
-/// its garbage collector runs the finalizer.
-unsafe extern "C" fn dart_accepts(_port: i64, message: *mut DartCObject) -> bool {
-    let external = (*message).value.as_external_typed_data;
-    *ACCEPTED.lock().unwrap() = Some((external.callback, external.data as usize, external.peer as usize));
-    true
-}
-
-/// A response posted to a closed port is freed on the executor's thread inside the
-/// post, and one Dart accepts is freed later by Dart's finalizer on another
-/// thread; either way the executor's figure ends where it began, the first because
-/// `post_result` counts the bytes again once the failed post has freed them, the
-/// second because it stops counting them before the post (and the Vec's shrink to
-/// its length and its box, which allo-isolate does on the posting thread, net to
-/// nothing). No Dart battery can observe this: the counter is the engine's own.
 #[test]
-fn a_posted_response_leaves_the_executor_heap_where_it_was() {
-    let response = || {
-        let mut bytes = Vec::with_capacity(2 * SIZE);
-        bytes.resize(SIZE, 1u8);
-        bytes
-    };
+fn a_response_posted_while_dart_shuts_down_is_freed_once() {
+    unsafe { allo_isolate::store_dart_post_cobject(dart_shutting_down) };
+    let response: Vec<u8> = (0..=255).cycle().take(1 << 20).collect();
+    post_result(1, response.clone());
+    let (external, seen) = SEEN.lock().unwrap().take().expect("the fake Dart was given the message");
+    assert!(!external, "the response was handed over as a buffer for Dart to free");
+    assert_eq!(seen, response);
+    drop(seen);
 
     let before = heap::live();
-    post_result(1, response());
-    assert!(near(heap::live(), before), "a post that failed left {} bytes", heap::live() as isize - before as isize);
-
-    unsafe { allo_isolate::store_dart_post_cobject(dart_accepts) };
-    let before = heap::live();
-    post_result(1, response());
-    assert!(near(heap::live(), before), "a post Dart took left {} bytes", heap::live() as isize - before as isize);
-
-    let (finalizer, data, peer) = ACCEPTED.lock().unwrap().take().expect("the fake Dart took the message");
-    thread::spawn(move || unsafe { finalizer(data as *mut _, peer as *mut _) }).join().unwrap();
-    assert!(near(heap::live(), before), "Dart's free on its own thread moved this thread's figure");
+    post_result(1, response.clone());
+    SEEN.lock().unwrap().take();
+    // The fake's copy and the response are both gone, to the allocator's rounding.
+    assert!(heap::live().abs_diff(before) <= 4096, "a post left {} bytes", heap::live() as isize - before as isize);
 }
