@@ -329,6 +329,8 @@ fn a_reduced_decode_covers_both_sides_while_the_raster_fits() {
     assert_eq!(idct_size(4097, 4097, Some((10, 2049)), 1), 1, "one byte over: the one-side size");
 }
 
+/// No size and target decodes smaller than under the one-side rule: a sweep of
+/// sizes no page a battery builds would reach.
 #[test]
 fn no_target_decodes_smaller_than_the_one_side_rule_gave() {
     use crate::host::images::idct_size;
