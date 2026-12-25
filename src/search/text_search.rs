@@ -96,13 +96,13 @@ impl SearchOptions {
 /// `PdfDocument::search_index`).
 pub(crate) struct SearchPageIndex {
     full_text: String,
-    /// `(start, end, run)` in `full_text`, in order.
-    span_positions: Vec<(usize, usize, usize)>,
+    /// `(start, end)` in `full_text` of each run, in order.
+    span_positions: Vec<(u32, u32)>,
     runs: Vec<Run>,
-    /// For each character of `full_text`, the start and end of its glyph
-    /// along the writing axis of its run, from the run's origin. A separator
-    /// the index added holds `(0, 0)`, which no match reads.
-    edges: Vec<(f32, f32)>,
+    /// Where the glyph of each character of a run that keeps advances ends,
+    /// along the run's writing axis from its origin; it starts where the one
+    /// before ends, the first at 0.
+    ends: Vec<f32>,
 }
 
 /// Where a run of text sits in the page's user space: `origin` starts its
@@ -113,7 +113,14 @@ struct Run {
     height: f32,
     degrees: f32,
     mirrored: bool,
+    /// Where the run's characters start in the index's `ends`; [`WHOLE`] for
+    /// a run that is one box, its `width` wide.
+    first: u32,
+    width: f32,
 }
+
+/// The `first` of a run that keeps no advances.
+const WHOLE: u32 = u32::MAX;
 
 impl SearchPageIndex {
     // ── pdf_manipulator patch: the cache that keeps the index is bounded by the bytes it takes ──
@@ -121,63 +128,77 @@ impl SearchPageIndex {
     pub(crate) fn bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.full_text.capacity()
-            + self.span_positions.capacity() * std::mem::size_of::<(usize, usize, usize)>()
+            + self.span_positions.capacity() * std::mem::size_of::<(u32, u32)>()
             + self.runs.capacity() * std::mem::size_of::<Run>()
-            + self.edges.capacity() * std::mem::size_of::<(f32, f32)>()
+            + self.ends.capacity() * std::mem::size_of::<f32>()
     }
     // ── end pdf_manipulator patch ──
 
     /// The index of spans whose boxes are in the page's user space.
     pub(crate) fn from_spans(spans: &[TextSpan]) -> Self {
-        let (full_text, span_positions) = TextSearcher::build_text_with_positions(spans);
+        let (mut full_text, positions) = TextSearcher::build_text_with_positions(spans);
+        full_text.shrink_to_fit();
+        let span_positions = positions
+            .iter()
+            .map(|&(start, end, _)| (start as u32, end as u32))
+            .collect();
+        let mut ends = Vec::new();
         let runs = spans
             .iter()
-            .map(|s| Run {
-                origin: (s.bbox.x, s.bbox.y),
-                height: s.bbox.height,
-                degrees: s.rotation_degrees,
-                mirrored: s.mirrored,
+            .map(|s| {
+                let first = push_ends(s, &mut ends);
+                Run {
+                    origin: (s.bbox.x, s.bbox.y),
+                    height: s.bbox.height,
+                    degrees: s.rotation_degrees,
+                    mirrored: s.mirrored,
+                    first,
+                    width: s.bbox.width,
+                }
             })
             .collect();
-        let mut edges = Vec::with_capacity(full_text.len());
-        for (i, span) in spans.iter().enumerate() {
-            push_edges(span, &mut edges);
-            if separator_follows(spans, i) {
-                edges.push((0.0, 0.0));
-            }
-        }
-        edges.shrink_to_fit();
+        ends.shrink_to_fit();
         Self {
             full_text,
             span_positions,
             runs,
-            edges,
+            ends,
         }
     }
 
-    /// The boxes of the match at `full_text[start..end]`, whose first
-    /// character is character number `first_char` of the text: one for each
-    /// line it touches.
-    fn line_boxes(&self, start: usize, end: usize, first_char: usize) -> Vec<Rect> {
+    /// The boxes of the match at `full_text[start..end]`, one for each line it
+    /// touches.
+    fn line_boxes(&self, start: usize, end: usize) -> Vec<Rect> {
         let mut lines: Vec<Line> = Vec::new();
         let first = self
             .span_positions
-            .partition_point(|&(_, span_end, _)| span_end <= start);
-        for &(span_start, span_end, run) in &self.span_positions[first..] {
+            .partition_point(|&(_, span_end)| span_end as usize <= start);
+        for (run, &(span_start, span_end)) in self.span_positions.iter().enumerate().skip(first) {
+            let (span_start, span_end) = (span_start as usize, span_end as usize);
             if span_start >= end {
                 break;
             }
             let (from, to) = (start.max(span_start), end.min(span_end));
-            let skipped = self.full_text[start..from].chars().count();
             let taken = self.full_text[from..to].chars().count();
-            let edges = &self.edges[first_char + skipped..first_char + skipped + taken];
-            let (x0, x1) = edges.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &(a, b)| {
-                (lo.min(a), hi.max(b))
-            });
-            if x0 > x1 {
+            if taken == 0 {
                 continue;
             }
-            let piece = Line::of(&self.runs[run], x0, x1);
+            let run = &self.runs[run];
+            let (x0, x1) = if run.first == WHOLE {
+                (0.0, run.width)
+            } else {
+                let skipped = self.full_text[span_start..from].chars().count();
+                let at = run.first as usize + skipped;
+                let mut before = if skipped == 0 { 0.0 } else { self.ends[at - 1] };
+                let (mut x0, mut x1) = (f32::MAX, f32::MIN);
+                for &to_here in &self.ends[at..at + taken] {
+                    x0 = x0.min(before).min(to_here);
+                    x1 = x1.max(before).max(to_here);
+                    before = to_here;
+                }
+                (x0, x1)
+            };
+            let piece = Line::of(run, x0, x1);
             match lines.last_mut() {
                 Some(line) if line.holds(&piece) => line.join(&piece),
                 _ => lines.push(piece),
@@ -187,12 +208,12 @@ impl SearchPageIndex {
     }
 }
 
-/// Appends the edges of each character the index holds for `span`: a glyph's
-/// own where the span keeps its advances, and the whole run for text whose
-/// characters do not stand in the order of their glyphs (right to left),
-/// vertical text, and text that has no advances (a field, an annotation).
-fn push_edges(span: &TextSpan, edges: &mut Vec<(f32, f32)>) {
-    let width = span.bbox.width;
+/// Appends where each character the index holds for `span` ends, and says
+/// where they start: a glyph's own where the span keeps its advances, or
+/// [`WHOLE`] for text whose characters do not stand in the order of their
+/// glyphs (right to left), vertical text, and text that has no advances (a
+/// field, an annotation). The letters of a ligature share its width.
+fn push_ends(span: &TextSpan, ends: &mut Vec<f32>) -> u32 {
     let per_glyph = span.wmode == 0
         && !span.rtl_draw_logical
         && span.char_widths.len() == span.text.chars().count()
@@ -201,24 +222,24 @@ fn push_edges(span: &TextSpan, edges: &mut Vec<(f32, f32)>) {
                 .text
                 .chars()
                 .any(|c| crate::text::rtl_detector::is_rtl_text(c as u32)));
+    if !per_glyph {
+        return WHOLE;
+    }
+    let first = ends.len() as u32;
     let mut x = 0.0;
     for (i, c) in span.text.chars().enumerate() {
-        let edge = if per_glyph {
-            let next = x + span.char_widths[i];
-            let edge = (x.min(next), x.max(next));
-            x = next;
-            edge
-        } else {
-            (0.0, width)
-        };
         let letters = if c.is_ascii() {
             1
         } else {
             crate::text::ligature_processor::get_ligature_components(c)
                 .map_or(1, |l| l.chars().count())
         };
-        edges.extend(std::iter::repeat_n(edge, letters));
+        for letter in 1..=letters {
+            ends.push(x + span.char_widths[i] * letter as f32 / letters as f32);
+        }
+        x += span.char_widths[i];
     }
+    first
 }
 
 /// A match's piece of one line, in a frame turned by `degrees` so that the
@@ -387,8 +408,6 @@ impl TextSearcher {
         // ── end pdf_manipulator patch ──
 
         let mut results = Vec::new();
-        // The byte and character the last match started at.
-        let (mut byte, mut character) = (0, 0);
 
         for mat in regex.find_iter(&index.full_text) {
             let start = mat.start();
@@ -399,13 +418,11 @@ impl TextSearcher {
             }
             let matched_text = mat.as_str().to_string();
 
-            character += index.full_text[byte..start].chars().count();
-            byte = start;
             // A page can hold thousands of matches.
             if results.len() % 1024 == 1023 {
                 cancel.check()?;
             }
-            let span_boxes = index.line_boxes(start, end, character);
+            let span_boxes = index.line_boxes(start, end);
             // A match of the spaces the index put between runs alone touches
             // no glyph, so it is no hit.
             if span_boxes.is_empty() {

@@ -385,3 +385,28 @@ fn a_word_drawn_in_two_fonts_reads_in_search_as_in_text() {
     let joined = text.split_whitespace().any(|w| w == "Hypertext");
     assert_eq!(hits(&source, "Hypertext").len(), usize::from(joined), "{text:?}");
 }
+
+/// The bytes the index of a page takes, which its cache holds at most
+/// [`SEARCH_INDEX_BYTES`](crate::host::font_budget::SEARCH_INDEX_BYTES) of:
+/// a page of 5,000 glyphs in 100 lines, and one of 600 short runs. No Dart
+/// battery can observe the cache's entries.
+#[test]
+fn the_index_of_a_page_takes_its_declared_bytes() {
+    let mut dense = String::from("BT /F1 6 Tf 7 TL 20 780 Td ");
+    for _ in 0..100 {
+        dense += "(lorem ipsum dolor sit amet consectetur adipiscing) ' ";
+    }
+    dense += "ET";
+    let mut words = String::from("BT /F1 9 Tf ");
+    for row in 0..60 {
+        for column in 0..10 {
+            words += &format!("1 0 0 1 {} {} Tm (word) Tj ", 20 + column * 55, 750 - row * 12);
+        }
+    }
+    words += "ET";
+    for (content, most) in [(dense, 28_295), (words, 34_295)] {
+        let doc = pages_of_content(std::slice::from_ref(&content));
+        let bytes = doc.search_page_index(0).unwrap().bytes();
+        assert!(bytes <= most, "{bytes} bytes");
+    }
+}
