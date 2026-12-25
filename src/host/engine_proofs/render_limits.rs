@@ -103,6 +103,37 @@ fn a_saved_state_shares_its_clip_and_nesting_past_the_limit_is_refused() {
     refused(rendered(saved(70_000)), "70,000 saved states");
 }
 
+/// Forms one inside the next, each drawn four times by the one above it: 4^15
+/// draws from a few hundred bytes, more than any run finishes.
+fn forms_drawn_four_times() -> Vec<u8> {
+    let forms = (5..21).map(|id| {
+        let (resources, content) = if id < 20 {
+            (format!("<< /XObject << /A {} 0 R >> >>", id + 1), "/A Do /A Do /A Do /A Do")
+        } else {
+            ("<< >>".to_string(), "0 0 1 1 re f")
+        };
+        let dict = format!("/Type /XObject /Subtype /Form /BBox [0 0 9 9] /Resources {resources}");
+        (id, stream_object(id, &dict, content.as_bytes()))
+    });
+    page("0 0 10 10", "<< /XObject << /A 5 0 R >> >>", "/A Do", forms.collect())
+}
+
+/// Battery: a render that never returns has no result to observe.
+#[test]
+fn a_cancel_ends_forms_that_multiply() {
+    let bytes = forms_drawn_four_times();
+    let (done, result) = mpsc::channel();
+    std::thread::spawn(move || {
+        let check = crate::cancel::CancelCheck::tripping_at(2_000);
+        let _job = crate::cancel::enter(&check);
+        done.send(rendered(bytes).is_err())
+    });
+    assert!(
+        result.recv_timeout(Duration::from_secs(60)).expect("the render ends"),
+        "cancelled, not finished"
+    );
+}
+
 /// Battery: the row it refuses is 1.6 GB.
 #[test]
 fn a_page_wider_than_a_row_may_be_is_refused() {

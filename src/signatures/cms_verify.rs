@@ -39,7 +39,9 @@ use der::oid::ObjectIdentifier;
 use der::{Decode, Encode};
 use rsa::pkcs8::DecodePublicKey;
 use rsa::traits::PublicKeyParts;
-use rsa::RsaPublicKey;
+// ── pdf_manipulator patch: the rsa release renamed its key types ──
+use rsa::PublicKey as RsaPublicKey;
+// ── end pdf_manipulator patch ──
 
 /// Map a digest OID to the [`HashAlgorithm`] enum used by the
 /// [`crypto::CryptoProvider`] trait. Returns `None` for OIDs the
