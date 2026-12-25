@@ -9556,10 +9556,11 @@ impl PageRenderer {
                                     }
                                 }
 
-                                // With the fit in place the form's own
-                                // /BBox clip is meaningful again (§8.10.2
-                                // step (c)); without it the clip would be
-                                // measured in the wrong coordinate system.
+                                // The appearance is a form XObject, and its
+                                // /BBox clips it (§12.5.5, §8.10.1 c). Without
+                                // the fit the box would be measured in the
+                                // wrong coordinate system, so it then clips
+                                // nothing.
                                 self.render_form_xobject_scoped(
                                     pixmap,
                                     &dict,
@@ -9570,23 +9571,7 @@ impl PageRenderer {
                                     doc,
                                     page_num,
                                     &Object::Dictionary(std::collections::HashMap::new()),
-                                    // Do not clip the appearance to its own
-                                    // /BBox. Table 95 says those boundaries
-                                    // "shall be used to clip the form XObject",
-                                    // and once the fit above places the box
-                                    // exactly that clip is well defined — but
-                                    // 12.5.5 scales the BBox to fill /Rect, so a
-                                    // border stroked *on* the boundary is half
-                                    // outside it by construction. Widget
-                                    // appearances routinely do exactly that
-                                    // (`1 w 0 G 0 0 149.9998 22 re S` inside a
-                                    // /BBox [0 0 150 22]), and clipping halves
-                                    // the stroke: a black 1-unit border rendered
-                                    // pale and thin, where MuPDF, poppler and
-                                    // Ghostscript all draw it solid. The fit is
-                                    // what this path needed; the clip can return
-                                    // once it accounts for stroke width.
-                                    false,
+                                    fit.is_some(),
                                     // An annotation appearance is not invoked
                                     // by a `Do` inside a content stream, so
                                     // there is neither a clip in force nor an
@@ -12177,6 +12162,37 @@ fn form_misses_band(
 }
 // ── end pdf_manipulator patch ──
 
+/// The mask of the pixels `rect` touches under a transform that keeps it
+/// upright (scales, flips and quarter turns); `None` for any other transform,
+/// or a box that cannot be rasterised.
+fn upright_clip(rect: tiny_skia::Rect, pixmap: &Pixmap, transform: Transform) -> Option<tiny_skia::Mask> {
+    let upright = (transform.kx == 0.0 && transform.ky == 0.0) || (transform.sx == 0.0 && transform.sy == 0.0);
+    if !upright {
+        return None;
+    }
+    let mut corners = [
+        tiny_skia::Point::from_xy(rect.left(), rect.top()),
+        tiny_skia::Point::from_xy(rect.right(), rect.bottom()),
+    ];
+    transform.map_points(&mut corners);
+    let [a, b] = corners;
+    // A rounding error of the transform is not a touched pixel.
+    const SLACK: f32 = 1.0 / 64.0;
+    let outer = tiny_skia::Rect::from_ltrb(
+        (a.x.min(b.x) + SLACK).floor(),
+        (a.y.min(b.y) + SLACK).floor(),
+        (a.x.max(b.x) - SLACK).ceil(),
+        (a.y.max(b.y) - SLACK).ceil(),
+    )?;
+    let path = PathBuilder::from_rect(outer);
+    if !device_bounds_rasterizable(&path, Transform::identity()) {
+        return None;
+    }
+    let mut mask = tiny_skia::Mask::new_like(pixmap)?;
+    mask.fill_path(&path, tiny_skia::FillRule::Winding, false, Transform::identity());
+    Some(mask)
+}
+
 fn form_bbox_clip(
     dict: &std::collections::HashMap<String, Object>,
     pixmap: &Pixmap,
@@ -12204,21 +12220,17 @@ fn form_bbox_clip(
     }
     let rect = tiny_skia::Rect::from_ltrb(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1))?;
 
-    // Grow the box by half a device pixel before rasterising it.
-    //
-    // The clip exists to exclude content that lies outside the form's own
-    // box, and at that job a half-pixel makes no difference. What it does
-    // avoid is attenuating the boundary twice: a producer routinely sizes the
-    // /BBox to exactly the geometry inside it, so the edge pixels are already
-    // partially covered by the content's own antialiasing, and multiplying
-    // that by the clip's partial coverage darkens — or here, lightens — a
-    // one-pixel ring that no other renderer touches.
-    //
-    // Measured on a luminosity soft mask whose /BBox maps to exactly the outer
-    // extent of the stroke it bounds: with the clip we sat 0.54 grey levels
-    // off MuPDF, without it 0.06. Rasterising non-antialiased instead makes it
-    // worse (0.68), because a box ending on a half-pixel then loses the whole
-    // column rather than half of it.
+    // An upright box keeps every pixel it touches, whole, as PDFium clips to a
+    // rectangle (`FX_RECT::GetOuterRect`): a producer routinely sizes the
+    // /BBox to the geometry inside it (a widget strokes its border on the
+    // edge), and a clip's partial coverage would pale that one-pixel ring a
+    // second time, after the line's own.
+    if let Some(mask) = upright_clip(rect, pixmap, transform) {
+        return Some(mask);
+    }
+
+    // A turned or sheared box is grown by half a device pixel before it is
+    // rasterised, for the same reason.
     let inflate = {
         // Half a device pixel, expressed back in the box's own space.
         let sx = transform.sx.hypot(transform.ky).abs();

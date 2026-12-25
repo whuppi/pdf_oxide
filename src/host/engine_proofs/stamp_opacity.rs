@@ -4,9 +4,12 @@
 #![cfg(feature = "rendering")]
 
 use crate::document::PdfDocument;
+use crate::geometry::Rect;
 use crate::host::dispatch::{edit_add_stamp, edit_flatten_annotations};
 use crate::host::engine_state::EngineState;
+use crate::object::Object;
 use crate::rendering::{render_page, RenderOptions};
+use crate::writer::{hoist_resource_forms, AppearanceStreamBuilder, ObjectSerializer};
 
 use super::support::{obj, open_editor_from_bytes, render_of, stream_object, write_pdf};
 
@@ -31,8 +34,41 @@ fn border(opacity: f32) -> [u8; 3] {
     [px[0], px[1], px[2]]
 }
 
-/// The blue page with a stamp whose label is wider than its box, so letters
-/// cross the border, flattened or not.
+/// Two red squares that overlap, as one appearance at 0.5, over white.
+fn overlapping_squares() -> image::RgbaImage {
+    let (mut dict, content) = AppearanceStreamBuilder::drawing(
+        Rect::new(0.0, 0.0, 100.0, 100.0),
+        "1 0 0 rg 10 10 50 50 re f 30 30 50 50 re f",
+    )
+    .with_opacity(0.5)
+    .build();
+    let mut next = 6;
+    let mut forms = Vec::new();
+    hoist_resource_forms(dict.get_mut("Resources").unwrap(), &mut next, &mut forms);
+    let serializer = ObjectSerializer::new();
+    let mut objects = vec![
+        obj(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+        obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+        obj(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Annots [4 0 R] >>"),
+        obj(4, "<< /Type /Annot /Subtype /Square /Rect [0 0 100 100] /AP << /N 5 0 R >> >>"),
+        (5, serializer.serialize_indirect(5, 0, &Object::stream(dict, bytes::Bytes::from(content)))),
+    ];
+    objects.extend(forms.into_iter().map(|(id, form)| (id, serializer.serialize_indirect(id, 0, &form))));
+    render_of(&write_pdf(&objects))
+}
+
+/// Where the squares overlap, the appearance fades as one thing: the pixel is
+/// the same as where one square alone lies.
+#[test]
+fn what_overlaps_inside_an_appearance_fades_once() {
+    let image = overlapping_squares();
+    let one = image.get_pixel(20, 100 - 20).0;
+    let both = image.get_pixel(45, 100 - 45).0;
+    assert!(one[0] == 255 && (127..=128).contains(&one[1]) && one[1] == one[2], "half red over white: {one:?}");
+    assert_eq!(both, one, "the overlap is not darker");
+}
+
+/// The blue page with a stamp, flattened or not.
 fn wide_label(opacity: f32, flatten: bool) -> image::RgbaImage {
     let mut editor = open_editor_from_bytes(&blue_page(), "stamp_group");
     edit_add_stamp(&mut editor, &[0], "Experimental", 100.0, 100.0, 100.0, 100.0, opacity).unwrap();
@@ -43,8 +79,7 @@ fn wide_label(opacity: f32, flatten: bool) -> image::RgbaImage {
 }
 
 /// The stamp fades as one thing: every pixel at 0.5 is half the page and half
-/// the opaque stamp, also where its letters cross its border, as an annotation
-/// and flattened.
+/// the opaque stamp, as an annotation and flattened.
 #[test]
 fn the_stamp_fades_as_one_thing_flattened_or_not() {
     let _lane = EngineState::new();

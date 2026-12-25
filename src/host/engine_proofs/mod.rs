@@ -216,6 +216,7 @@ mod pdfa_widths_kept;
 #[cfg(all(feature = "rendering", feature = "office"))]
 mod office_run_faces;
 #[cfg(feature = "rendering")]
+mod appearance_clip;
 mod stamp_opacity;
 #[cfg(feature = "rendering")]
 mod odd_dash;
