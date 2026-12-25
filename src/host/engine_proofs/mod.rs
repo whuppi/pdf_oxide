@@ -201,6 +201,7 @@ mod text_search_agree;
 #[cfg(feature = "rendering")]
 mod text_standard_widths;
 mod text_state_font;
+mod text_symbol_codes;
 mod text_tj_chunks;
 #[cfg(feature = "rendering")]
 mod watermark_positions;
