@@ -11,11 +11,17 @@ op_unit!(PANIC, "testPanic", pdf_op_test_panic_anchor, |_ctx| {
 // A stack overflow is the one failure a web worker does not report as a trap.
 // Only the web battery calls it: on native it ends the process.
 op_unit!(OVERFLOW, "testOverflow", pdf_op_test_overflow_anchor, |_ctx| {
-    #[allow(unconditional_recursion)]
+    // The frames must hold nothing in linear memory, or wasm's own stack there
+    // runs out first and traps. A call through a pointer read from an atomic
+    // keeps the recursion from being turned into a loop.
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
     fn dive(n: u64) -> u64 {
-        let frame = std::hint::black_box([n; 64]);
-        dive(n + 1).wrapping_add(frame[0])
+        // SAFETY: NEXT only ever holds `dive`, stored below before the first call.
+        let again: fn(u64) -> u64 = unsafe { std::mem::transmute(NEXT.load(Relaxed)) };
+        again(n.wrapping_add(1)).wrapping_add(n)
     }
+    NEXT.store(dive as fn(u64) -> u64 as usize, Relaxed);
     if cfg!(target_arch = "wasm32") {
         std::hint::black_box(dive(0));
     }
