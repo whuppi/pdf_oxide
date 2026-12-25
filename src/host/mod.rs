@@ -14,6 +14,7 @@ pub mod constants;
 pub mod content;
 pub(crate) mod column_flow;
 pub(crate) mod deflate;
+pub mod depth;
 pub mod dispatch;
 pub(crate) mod duplicates;
 pub(crate) mod form_choice;

@@ -10069,6 +10069,9 @@ impl SMaskTransfer {
 /// types fall to Identity, the spec default for an absent or
 /// unrecognised /TR per §11.4.7.
 fn parse_transfer_function(doc: &PdfDocument, obj: &Object) -> Option<SMaskTransfer> {
+    // ── pdf_manipulator patch: a file does not decide how deep this walk goes ──
+    let Ok(_level) = crate::host::depth::enter() else { return None; };
+    // ── end pdf_manipulator patch ──
     // Identity is a Name `/Identity` per Table 109. Anything else
     // should be a function dictionary.
     if let Some("Identity") = obj.as_name() {
@@ -10396,6 +10399,9 @@ fn evaluate_bc_tint_function(
     func_dict: &std::collections::HashMap<String, Object>,
     bc: &[f32],
 ) -> Option<Vec<f32>> {
+    // ── pdf_manipulator patch: a file does not decide how deep this walk goes ──
+    let Ok(_level) = crate::host::depth::enter() else { return None; };
+    // ── end pdf_manipulator patch ──
     let func_type = func_dict.get("FunctionType").and_then(Object::as_integer)?;
     match func_type {
         0 => evaluate_type0_multi(func_resolved, func_dict, bc),
@@ -10812,6 +10818,9 @@ fn project_bc_altspace_to_rgb(
     alt_resolved: &Object,
     values: &[f32],
 ) -> Option<(f32, f32, f32)> {
+    // ── pdf_manipulator patch: a file does not decide how deep this walk goes ──
+    let Ok(_level) = crate::host::depth::enter() else { return None; };
+    // ── end pdf_manipulator patch ──
     // Name forms first.
     if let Some(name) = alt_resolved.as_name() {
         return match name {

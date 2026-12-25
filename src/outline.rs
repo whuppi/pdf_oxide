@@ -95,14 +95,24 @@ impl PdfDocument {
         // Parse outline items at root level
         let mut items = Vec::new();
         let mut current_ref = Some(first_ref);
+        // ── pdf_manipulator patch: a file does not decide how deep or how often this walk goes ──
+        let mut seen = std::collections::HashSet::new();
+        // ── end pdf_manipulator patch ──
 
         while let Some(item_ref) = current_ref {
             // ── pdf_manipulator patch: a cancel stops the walk before the next bookmark ──
             cancel.check()?;
             // ── end pdf_manipulator patch ──
-            if let Ok(item) = self.parse_outline_item(item_ref, cancel) {
-                items.push(item);
+            // ── pdf_manipulator patch: a file does not decide how deep or how often this walk goes ──
+            if !seen.insert(item_ref) {
+                break;
             }
+            match self.parse_outline_item(item_ref, cancel, &mut seen) {
+                Ok(item) => items.push(item),
+                Err(e @ Error::RecursionLimitExceeded(_)) => return Err(e),
+                Err(_) => {},
+            }
+            // ── end pdf_manipulator patch ──
 
             // Get next sibling
             let item_obj = self.load_object(item_ref)?;
@@ -132,7 +142,13 @@ impl PdfDocument {
         // ── pdf_manipulator patch: polled before each child bookmark ──
         cancel: &crate::cancel::CancelCheck,
         // ── end pdf_manipulator patch ──
+        // ── pdf_manipulator patch: a file does not decide how deep or how often this walk goes ──
+        seen: &mut std::collections::HashSet<crate::object::ObjectRef>,
+        // ── end pdf_manipulator patch ──
     ) -> Result<OutlineItem> {
+        // ── pdf_manipulator patch: a file does not decide how deep or how often this walk goes ──
+        let _level = crate::host::depth::enter()?;
+        // ── end pdf_manipulator patch ──
         let item_obj = self.load_object(item_ref)?;
 
         // Extract title. `/Title` is a PDF text string (ISO 32000-1
@@ -166,9 +182,16 @@ impl PdfDocument {
                     // ── pdf_manipulator patch: a cancel stops the walk before the next child ──
                     cancel.check()?;
                     // ── end pdf_manipulator patch ──
-                    if let Ok(child) = self.parse_outline_item(c_ref, cancel) {
-                        children.push(child);
+                    // ── pdf_manipulator patch: a file does not decide how deep or how often this walk goes ──
+                    if !seen.insert(c_ref) {
+                        break;
                     }
+                    match self.parse_outline_item(c_ref, cancel, seen) {
+                        Ok(child) => children.push(child),
+                        Err(e @ Error::RecursionLimitExceeded(_)) => return Err(e),
+                        Err(_) => {},
+                    }
+                    // ── end pdf_manipulator patch ──
 
                     // Get next sibling
                     let child_obj = self.load_object(c_ref)?;
@@ -261,6 +284,9 @@ impl PdfDocument {
 
     /// Resolve a destination object to a Destination enum.
     fn resolve_destination(&self, dest_obj: &Object) -> Result<Option<Destination>> {
+        // ── pdf_manipulator patch: a file does not decide how deep this walk goes ──
+        let _level = crate::host::depth::enter()?;
+        // ── end pdf_manipulator patch ──
         match dest_obj {
             // Named destination — a byte string (`/Dest (name)`) or a
             // name object (`/Dest /name`). Resolve via the catalog
@@ -357,6 +383,9 @@ fn walk_name_tree(
     target: &[u8],
     resolve: &dyn Fn(crate::object::ObjectRef) -> Option<Object>,
     depth: u8,
+    // ── pdf_manipulator patch: a file does not decide how deep or how often this walk goes ──
+    seen: &mut std::collections::HashSet<crate::object::ObjectRef>,
+    // ── end pdf_manipulator patch ──
 ) -> Option<Object> {
     if depth > NAME_TREE_MAX_DEPTH {
         return None;
@@ -392,6 +421,11 @@ fn walk_name_tree(
         .filter(|k| k.as_array().is_some())
     {
         for kid in kids.as_array().expect("checked array above") {
+            // ── pdf_manipulator patch: a file does not decide how deep or how often this walk goes ──
+            if kid.as_reference().is_some_and(|r| !seen.insert(r)) {
+                continue;
+            }
+            // ── end pdf_manipulator patch ──
             let Some(kid_node) = deref_obj(kid, resolve) else {
                 continue;
             };
@@ -407,7 +441,7 @@ fn walk_name_tree(
                 None => true,
             };
             if in_range {
-                if let Some(found) = walk_name_tree(&kid_node, target, resolve, depth + 1) {
+                if let Some(found) = walk_name_tree(&kid_node, target, resolve, depth + 1, seen) {
                     return Some(found);
                 }
             }
@@ -443,7 +477,7 @@ fn lookup_named_dest(
         .as_dict()?
         .get("Dests")
         .and_then(|d| deref_obj(d, resolve))?;
-    walk_name_tree(&root, target, resolve, depth)
+    walk_name_tree(&root, target, resolve, depth, &mut Default::default())
 }
 
 #[cfg(test)]

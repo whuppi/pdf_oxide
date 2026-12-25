@@ -496,6 +496,9 @@ fn scan_operators_for_inks(
     referenced: &mut Vec<String>,
     visited: &mut Vec<String>,
 ) -> Result<()> {
+    // ── pdf_manipulator patch: a file does not decide how deep this walk goes ──
+    let _level = crate::host::depth::enter()?;
+    // ── end pdf_manipulator patch ──
     let xobjects = match resources {
         Object::Dictionary(rd) => rd.get("XObject").and_then(|o| doc.resolve_object(o).ok()),
         _ => None,
@@ -754,6 +757,11 @@ fn classify_resolved(
     resources: &Object,
     doc: &PdfDocument,
 ) -> ResolvedSpace {
+    // ── pdf_manipulator patch: a file does not decide how deep or how often this walk goes ──
+    let Ok(_level) = crate::host::depth::enter() else {
+        return ResolvedSpace::Unknown;
+    };
+    // ── end pdf_manipulator patch ──
     // Plain name (e.g. /DeviceCMYK as the array's tail target).
     if let Some(name) = cs_obj.as_name() {
         return match name {

@@ -174,7 +174,19 @@ pub fn parse_object(input: &[u8]) -> IResult<&[u8], Object> {
 /// [`parse_object`] that tells `N` how the hex strings it reads are written.
 pub(crate) fn parse_object_with<N: crate::host::file_facts::Lexical>(input: &[u8]) -> IResult<&[u8], Object> {
     // ── end pdf_manipulator patch ──
+    // ── pdf_manipulator patch: a file does not decide how deep the parser recurses ──
+    parse_nested::<N>(input, 0)
+}
+
+/// [`parse_object_with`] inside `depth` open arrays and dictionaries.
+fn parse_nested<N: crate::host::file_facts::Lexical>(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
+    // ── end pdf_manipulator patch ──
     let (input, tok) = token(input)?;
+    // ── pdf_manipulator patch: a file does not decide how deep the parser recurses ──
+    if depth >= crate::host::depth::MAX_FILE_DEPTH && matches!(tok, Token::ArrayStart | Token::DictStart) {
+        return Err(nom::Err::Failure(nom::error::Error::new(input, nom::error::ErrorKind::TooLarge)));
+    }
+    // ── end pdf_manipulator patch ──
 
     match tok {
         Token::Null => Ok((input, Object::Null)),
@@ -223,13 +235,13 @@ pub(crate) fn parse_object_with<N: crate::host::file_facts::Lexical>(input: &[u8
         Token::Name(name) => Ok((input, Object::Name(name))),
 
         // ── pdf_manipulator patch: an ordinary parse notes nothing, by its type ──
-        Token::ArrayStart => parse_array::<N>(input),
+        Token::ArrayStart => parse_array::<N>(input, depth + 1),
         // ── end pdf_manipulator patch ──
 
         Token::DictStart => {
             // Parse dictionary, then check if it's followed by a stream
             // ── pdf_manipulator patch: an ordinary parse notes nothing, by its type ──
-            let (remaining, dict_obj) = parse_dictionary_with::<N>(input)?;
+            let (remaining, dict_obj) = parse_entries::<N>(input, depth + 1)?;
             // ── end pdf_manipulator patch ──
 
             // Check if next token is 'stream' keyword
@@ -434,7 +446,7 @@ fn find_endstream(input: &[u8]) -> Option<usize> {
 /// - Array is not properly closed with `]`
 /// - Array contains malformed objects
 // ── pdf_manipulator patch: an ordinary parse notes nothing, by its type ──
-fn parse_array<N: crate::host::file_facts::Lexical>(input: &[u8]) -> IResult<&[u8], Object> {
+fn parse_array<N: crate::host::file_facts::Lexical>(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
 // ── end pdf_manipulator patch ──
     let mut objects = Vec::new();
     let mut remaining = input;
@@ -453,7 +465,7 @@ fn parse_array<N: crate::host::file_facts::Lexical>(input: &[u8]) -> IResult<&[u
                 // Otherwise, we need to parse this as an object
                 // Put the token back by re-parsing from remaining
                 // ── pdf_manipulator patch: an ordinary parse notes nothing, by its type ──
-                match parse_object_with::<N>(remaining) {
+                match parse_nested::<N>(remaining, depth) {
                 // ── end pdf_manipulator patch ──
                     Ok((inp, obj)) => {
                         objects.push(obj);
@@ -509,6 +521,13 @@ pub(crate) fn parse_dictionary(input: &[u8]) -> IResult<&[u8], Object> {
 /// [`parse_dictionary`] that tells `N` how the hex strings it reads are written.
 pub(crate) fn parse_dictionary_with<N: crate::host::file_facts::Lexical>(input: &[u8]) -> IResult<&[u8], Object> {
     // ── end pdf_manipulator patch ──
+    // ── pdf_manipulator patch: a file does not decide how deep the parser recurses ──
+    parse_entries::<N>(input, 1)
+}
+
+/// [`parse_dictionary_with`] as the `depth`th open array or dictionary.
+fn parse_entries<N: crate::host::file_facts::Lexical>(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
+    // ── end pdf_manipulator patch ──
     let mut dict = HashMap::new();
     let mut remaining = input;
 
@@ -529,8 +548,13 @@ pub(crate) fn parse_dictionary_with<N: crate::host::file_facts::Lexical>(input: 
                         // Parse the value; fall back to lenient token for bare words
                         // (e.g. `OBJR` without a `/` prefix in malformed PDFs)
                         // ── pdf_manipulator patch: an ordinary parse notes nothing, by its type ──
-                        let value_result = parse_object_with::<N>(inp).or_else(|_| {
+                        let value_result = parse_nested::<N>(inp, depth).or_else(|e| {
                         // ── end pdf_manipulator patch ──
+                            // ── pdf_manipulator patch: a value refused for its depth stays refused ──
+                            if matches!(&e, nom::Err::Failure(f) if f.code == nom::error::ErrorKind::TooLarge) {
+                                return Err(e);
+                            }
+                            // ── end pdf_manipulator patch ──
                             token_lenient(inp).and_then(|(inp2, tok)| {
                                 if let Token::Name(name) = tok {
                                     Ok((inp2, Object::Name(name)))

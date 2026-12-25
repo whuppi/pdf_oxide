@@ -2705,6 +2705,9 @@ impl PdfDocument {
         visited: &mut HashSet<ObjectRef>,
         cancel: &crate::cancel::CancelCheck,
     ) -> Result<()> {
+        // ── pdf_manipulator patch: a file does not decide how deep this walk goes ──
+        let _level = crate::host::depth::enter()?;
+        // ── end pdf_manipulator patch ──
         if !visited.insert(node_ref) {
             return Ok(());
         }
@@ -5963,6 +5966,7 @@ impl PdfDocument {
         parent: Option<usize>,
         visited: &mut HashSet<ObjectRef>,
     ) -> Result<()> {
+        let _level = crate::host::depth::enter()?;
         if !visited.insert(node_ref) {
             return Err(Error::CircularReference(node_ref));
         }
@@ -6179,6 +6183,9 @@ impl PdfDocument {
         inherited: &mut HashMap<String, Object>,
         visited: &mut HashSet<ObjectRef>,
     ) -> Result<Object> {
+        // ── pdf_manipulator patch: a file does not decide how deep this walk goes ──
+        let _level = crate::host::depth::enter()?;
+        // ── end pdf_manipulator patch ──
         if !visited.insert(node_ref) {
             return Err(Error::CircularReference(node_ref));
         }
@@ -6376,6 +6383,9 @@ impl PdfDocument {
         current_index: &mut usize,
         visited: &mut HashSet<ObjectRef>,
     ) -> Result<ObjectRef> {
+        // ── pdf_manipulator patch: a file does not decide how deep this walk goes ──
+        let _level = crate::host::depth::enter()?;
+        // ── end pdf_manipulator patch ──
         if !visited.insert(node_ref) {
             return Err(Error::CircularReference(node_ref));
         }
@@ -24830,6 +24840,9 @@ impl PdfDocument {
         path: &mut Vec<ObjectRef>,
         cycles: &mut Vec<(ObjectRef, ObjectRef)>,
     ) {
+        // ── pdf_manipulator patch: a file does not decide how deep this walk goes ──
+        let Ok(_level) = crate::host::depth::enter() else { return; };
+        // ── end pdf_manipulator patch ──
         if path.contains(&obj_ref) {
             // Found cycle
             if let Some(&prev) = path.last() {

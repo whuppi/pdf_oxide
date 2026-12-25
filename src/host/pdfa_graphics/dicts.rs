@@ -234,6 +234,10 @@ impl Walk<'_> {
     /// 6.2.5: a halftone is of type 1 or 5, has no name, and has a transfer
     /// function only for a colorant that is not a process colorant.
     fn halftone(&mut self, halftone: &Node, colorant: Option<&str>) {
+        let Ok(_level) = crate::host::depth::enter() else { return; };
+        if !self.first_visit("halftone", halftone) {
+            return;
+        }
         let Some(dict) = dictionary_of(&halftone.object).cloned() else {
             return;
         };

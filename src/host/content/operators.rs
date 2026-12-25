@@ -424,6 +424,14 @@ impl<R: Read, N: Lexical> Operators<R, N> {
     fn step(&mut self, token: Token) -> Result<Option<Operator>> {
         match token {
             Token::Value(object) => self.push(object),
+            // A content stream does not decide how deep the objects it builds nest.
+            Token::ArrayStart | Token::DictStart if self.stack.len() >= crate::host::depth::MAX_FILE_DEPTH => {
+                // Reading on from the next byte would nest as deep again.
+                self.lexer.give_up();
+                self.stack.clear();
+                self.pending.clear();
+                Ok(None)
+            },
             Token::ArrayStart => {
                 self.stack.push(Frame::Array(Vec::new()));
                 Ok(None)

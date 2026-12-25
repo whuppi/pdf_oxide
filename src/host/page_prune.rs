@@ -332,6 +332,7 @@ impl Planner<'_> {
         out: &mut Vec<(usize, Dict)>,
         visited: &mut HashSet<u32>,
     ) {
+        let Ok(_level) = crate::host::depth::enter() else { return; };
         if let Object::Reference(r) = node {
             if !visited.insert(r.id) {
                 return;
@@ -466,6 +467,7 @@ impl Planner<'_> {
     /// True when `dest` (an explicit destination, a `/D` dictionary or a
     /// name) goes to a dropped page.
     fn dest_is_dead(&self, dest: &Object) -> bool {
+        let Ok(_level) = crate::host::depth::enter() else { return false; };
         match self.resolve(dest) {
             Some(Object::Array(a)) => a
                 .first()
@@ -754,6 +756,7 @@ impl Planner<'_> {
         list: &[Object],
         visited: &mut HashSet<u32>,
     ) -> (Vec<Object>, bool) {
+        let Ok(_level) = crate::host::depth::enter() else { return (list.to_vec(), false); };
         let mut kept = Vec::with_capacity(list.len());
         let mut changed = false;
         for entry in list {

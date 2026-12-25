@@ -1008,6 +1008,9 @@ fn eval_pdf_function(
     inputs: &[f32],
     sampled_bytes: Option<&[u8]>,
 ) -> Option<Vec<f32>> {
+    // ── pdf_manipulator patch: a file does not decide how deep this walk goes ──
+    let Ok(_level) = crate::host::depth::enter() else { return None; };
+    // ── end pdf_manipulator patch ──
     if let Object::Array(arr) = func {
         // An array of n single-output functions, one per colour component.
         let mut out = Vec::with_capacity(arr.len());

@@ -389,6 +389,11 @@ impl<R: Read, N: Lexical> Lexer<R, N> {
         self.in_comment = false;
     }
 
+    /// Gives the source up where the anchored operator starts.
+    pub fn give_up(&mut self) {
+        self.gave_up_at = Some(self.anchor.take().map_or(self.offset, |(_, at)| at));
+    }
+
     /// An operator was read whole: the run of skipped bytes ends.
     pub fn note_operator(&mut self) {
         self.run = 0;

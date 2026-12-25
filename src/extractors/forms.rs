@@ -348,6 +348,9 @@ impl FormExtractor {
         visited: &mut std::collections::HashSet<ObjectRef>,
         result: &mut Vec<FormField>,
     ) -> Result<()> {
+        // ── pdf_manipulator patch: a file does not decide how deep this walk goes ──
+        let _level = crate::host::depth::enter()?;
+        // ── end pdf_manipulator patch ──
         // Capture object reference for later modification support
         let object_ref = field_ref.as_reference();
         // ── pdf_manipulator patch ──
