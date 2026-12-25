@@ -2663,12 +2663,19 @@ pub(crate) fn decode_jbig2_rows(
     // The decoder holds the page bitmap and a few working bitmaps within the
     // engine's limit for a decoded image; a page that needs more is a limit,
     // not a fault in the image's data.
+    let cancel = crate::cancel::current();
     let settings = hayro_jbig2::DecodeSettings {
         memory_limit: Some(crate::host::images::DECODED_IMAGE_LIMIT),
+        cancel: Some(hayro_jbig2::CancelHandle::new({
+            let cancel = cancel.clone();
+            move || cancel.is_cancelled()
+        })),
         ..hayro_jbig2::DecodeSettings::default()
     };
     let fail = |what: &str, e: hayro_jbig2::DecodeError| {
-        if e == hayro_jbig2::DecodeError::MemoryLimitExceeded {
+        if let (hayro_jbig2::DecodeError::Cancelled, Err(cancelled)) = (&e, cancel.check()) {
+            cancelled
+        } else if e == hayro_jbig2::DecodeError::MemoryLimitExceeded {
             crate::host::images::limit(format!("a JBIG2 page needs more than {} bytes", settings.memory_limit.unwrap_or(0)))
         } else {
             Error::Image(format!("{what}: {e}"))

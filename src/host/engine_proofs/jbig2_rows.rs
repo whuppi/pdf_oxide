@@ -69,6 +69,40 @@ fn the_rows_of_a_page_bitmap_are_packed_with_white_pad_bits() {
     assert!(rows(&picture, 13, "/Decode [1 0]") == flipped, "under /Decode [1 0]");
 }
 
+/// A JBIG2 decode polls the job's cancel while it runs, so a large page can be
+/// stopped inside the decoder: a check that trips after the reading of the
+/// stream stops the decode. Dart cannot time a cancel into the decoder.
+#[test]
+fn a_jbig2_decode_stops_when_the_job_is_cancelled() {
+    let picture = bilevel(2000, 2000);
+    let data = jbig2(&picture);
+    let doc = PdfDocument::from_bytes(pdf_from_objects(&[
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec(),
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_vec(),
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>\nendobj\n".to_vec(),
+        stream_object(
+            4,
+            "/Type /XObject /Subtype /Image /Width 2000 /Height 2000 /ColorSpace /DeviceGray \
+             /BitsPerComponent 1 /Filter /JBIG2Decode",
+            &data,
+        ),
+    ]))
+    .unwrap();
+    let object = doc.load_object(ObjectRef::new(4, 0)).unwrap();
+    let Object::Stream { dict, .. } = &object else { panic!("the image is a stream") };
+    let polls = |check: &crate::cancel::CancelCheck| {
+        let _job = crate::cancel::enter(check);
+        let decoded = decode_jbig2_rows(&object, dict, Some(&doc), 2000, 2000, false).map(|_| ());
+        (decoded, check.polls())
+    };
+    let (decoded, whole) = polls(&crate::cancel::CancelCheck::tripping_at(usize::MAX));
+    decoded.unwrap();
+    assert!(whole > 50, "the decoder never polls: {whole} polls");
+    let (stopped, made) = polls(&crate::cancel::CancelCheck::tripping_at(whole / 2));
+    assert!(matches!(stopped, Err(crate::error::Error::Io(_))), "{stopped:?}");
+    assert!(made < whole, "the decode ran to its end: {made} of {whole}");
+}
+
 /// A page-information segment alone: a page of `width` x `height` pixels with
 /// nothing drawn on it.
 fn empty_page(width: u32, height: u32) -> Vec<u8> {
