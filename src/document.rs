@@ -27079,9 +27079,11 @@ fn find_body_end(buf: &[u8], content_start: usize, scanned: &mut usize) -> Optio
 fn has_standalone_obj_keyword(s: &str) -> bool {
     for (i, _) in s.match_indices("obj") {
         // Skip "endobj" — check if preceded by "end"
-        if i >= 3 && &s[i - 3..i] == "end" {
+        // ── pdf_manipulator patch: three bytes back may cut a character ──
+        if s.as_bytes()[..i].ends_with(b"end") {
             continue;
         }
+        // ── end pdf_manipulator patch ──
         // Must be at a word boundary: preceded by whitespace, digit, or start of string
         if i == 0
             || s.as_bytes()[i - 1].is_ascii_whitespace()

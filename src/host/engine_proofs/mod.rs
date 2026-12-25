@@ -16,6 +16,7 @@ mod cancel_polls;
 mod content_inline;
 mod content_stream;
 mod depth_limits;
+mod fuzz_finds;
 mod packed_limits;
 mod image_limits;
 #[cfg(feature = "office")]
