@@ -123,6 +123,8 @@ mod pattern_paint;
 mod pdfa_appearances;
 #[cfg(all(feature = "pdfa", feature = "rendering"))]
 mod pdfa_one_walk;
+#[cfg(all(feature = "pdfa", feature = "rendering"))]
+mod pdfa_fonts_by_name;
 #[cfg(feature = "pdfa")]
 mod pdfa_appearance_fonts;
 #[cfg(feature = "pdfa")]

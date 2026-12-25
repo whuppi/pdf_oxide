@@ -422,11 +422,17 @@ impl PdfAConverter {
         // The codes the contents draw with each font object, read when the
         // first font that gets a substitute asks for them.
         let mut drawn: DrawnCodes = None;
+        // A font fix gives every font object of a name its program, so the
+        // errors the objects of one name raise are fixed once.
+        let mut fonts_fixed: HashSet<Option<String>> = HashSet::new();
         // cancel between fixes
         self.cancel.each(
             initial_validation.errors.iter().filter(|error| !claims(error.code)),
             |error| {
                 if error.code == ErrorCode::FontNotEmbedded && self.config.embed_fonts {
+                    if !fonts_fixed.insert(error.location.clone()) {
+                        return Ok(());
+                    }
                     self.embed_missing_font(editor, error, &mut result, &mut drawn, &mut read)
                 } else {
                     self.try_fix_error(editor, error, &mut result, &mut applied, &mut read)
