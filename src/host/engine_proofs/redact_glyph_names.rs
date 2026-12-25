@@ -5,7 +5,7 @@
 
 use super::redact_path_save::{save, RED};
 use super::redact_save::{obj, stream, write_pdf};
-use super::support::{contains, open_editor_from_bytes};
+use super::support::{contains, open_editor_from_bytes, stream_object};
 use crate::object::ObjectRef;
 use crate::PdfDocument;
 
@@ -175,5 +175,43 @@ fn the_cid_set_of_a_scrubbed_font_leaves_it() {
                 .unwrap_or(false)
         });
         assert!(kept, "gc={garbage_collect}: the font went with its set");
+    }
+}
+
+/// A font written into the resources of a form that is drawn twice: each copy
+/// of the form loses another letter, and the font keeps the widths of both.
+#[test]
+fn a_direct_font_of_two_form_copies_keeps_what_either_shows() {
+    let form = stream_object(
+        5,
+        "/Type /XObject /Subtype /Form /BBox [-5 -5 60 20] /Resources << /Font << /F1 << \
+         /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Custom /FirstChar 65 /LastChar 66 \
+         /Widths [611 723] >> >> >>",
+        b"BT /F1 12 Tf 0 0 Td (A) Tj 30 0 Td (B) Tj ET\n",
+    );
+    let source = write_pdf(&[
+        obj(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+        obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+        obj(
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R \
+             /Resources << /XObject << /Fm0 5 0 R >> >> >>",
+        ),
+        stream(4, b"q 1 0 0 1 20 200 cm /Fm0 Do Q q 1 0 0 1 20 100 cm /Fm0 Do Q\n"),
+        (5, form),
+    ]);
+    let mut editor = open_editor_from_bytes(&source, "redact_glyph_names");
+    editor.add_redaction(0, [18.0, 198.0, 30.0, 212.0], Some(RED)).unwrap();
+    editor.add_redaction(0, [48.0, 98.0, 60.0, 112.0], Some(RED)).unwrap();
+    let report = editor.apply_redactions_destructive(Default::default()).unwrap();
+    assert_eq!((report.glyphs_removed, report.xobjects_specialized), (2, 2));
+    let out = save(&mut editor, true);
+    let doc = PdfDocument::from_bytes(out).unwrap();
+    let widths: Vec<(char, f32)> =
+        doc.extract_chars(0).unwrap().iter().map(|c| (c.char, c.advance_width)).collect();
+    assert_eq!(widths.len(), 2, "{widths:?}");
+    for (c, units) in [('A', 611.0), ('B', 723.0)] {
+        let width = widths.iter().find(|(found, _)| *found == c).map(|(_, width)| *width);
+        assert!(width.is_some_and(|w| (w - units * 0.012).abs() < 0.01), "{c}: {widths:?}");
     }
 }

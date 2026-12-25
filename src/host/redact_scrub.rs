@@ -1198,8 +1198,15 @@ impl DocumentEditor {
                     state.scoped.union_with(&codes.surviving);
                     names.push((key.clone(), name.clone(), FontEntry::Reference(*r)));
                 },
+                // Two copies of one form have one key, and one font between them.
                 Some(FontEntry::Direct(dict)) => {
-                    directs.push((key.clone(), name.clone(), dict.clone(), codes.clone()));
+                    match directs.iter_mut().find(|(k, n, _, _)| k == key && n == name) {
+                        Some((_, _, _, known)) => {
+                            known.removed.union_with(&codes.removed);
+                            known.surviving.union_with(&codes.surviving);
+                        },
+                        None => directs.push((key.clone(), name.clone(), dict.clone(), codes.clone())),
+                    }
                 },
                 None => {},
             }
