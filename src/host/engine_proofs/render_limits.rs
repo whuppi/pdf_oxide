@@ -1,0 +1,110 @@
+//! Proofs that no size a page sets decides what the renderer holds or how long
+//! it walks before the first pixel. No Dart battery can observe these: the
+//! file that shows each would cost the gigabytes or the hours it refuses.
+
+use std::sync::mpsc;
+use std::time::Duration;
+
+use super::support::{stream_object, write_pdf};
+use crate::document::PdfDocument;
+use crate::error::Error;
+use crate::rendering::{render_page, RenderOptions};
+
+fn object(id: u32, body: impl AsRef<str>) -> (u32, Vec<u8>) {
+    super::support::obj(id, body.as_ref())
+}
+
+/// One page of `media` with `resources`, drawing `content`, plus `more`.
+fn page(media: &str, resources: &str, content: &str, mut more: Vec<(u32, Vec<u8>)>) -> Vec<u8> {
+    let mut objects = vec![
+        object(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+        object(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+        object(
+            3,
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [{media}] /Resources {resources} /Contents 4 0 R >>"),
+        ),
+        (4, stream_object(4, "", content.as_bytes())),
+    ];
+    objects.append(&mut more);
+    write_pdf(&objects)
+}
+
+/// Renders the first page at 72 dpi.
+fn rendered(bytes: Vec<u8>) -> crate::error::Result<()> {
+    let doc = PdfDocument::from_bytes(bytes).expect("opens");
+    let options = RenderOptions { dpi: 72, ..RenderOptions::default() };
+    render_page(&doc, 0, &options).map(|_| ())
+}
+
+fn refused(result: crate::error::Result<()>, what: &str) {
+    assert!(matches!(result, Err(Error::ResourceLimit(_))), "{what}: {result:?}");
+}
+
+/// Battery: the lattice it names would take 2^62 vertices a row.
+#[test]
+fn a_lattice_row_past_the_limit_is_refused_and_never_a_panic() {
+    let shading = "/ShadingType 5 /ColorSpace /DeviceGray /BitsPerCoordinate 8 /BitsPerComponent 8 \
+                   /Decode [0 10 0 10 0 1] /VerticesPerRow 4611686018427387904";
+    let bytes = page(
+        "0 0 10 10",
+        "<< /Shading << /Sh0 5 0 R >> >>",
+        "/Sh0 sh",
+        vec![(5, stream_object(5, shading, &[1; 64]))],
+    );
+    refused(rendered(bytes), "a lattice of 2^62 vertices a row");
+}
+
+/// Forms one inside the next, each listed under four names by the one above it.
+fn forms_under_four_names() -> Vec<u8> {
+    let forms = (5..21).map(|id| {
+        let next = if id < 20 {
+            format!("<< /XObject << /A {0} 0 R /B {0} 0 R /C {0} 0 R /D {0} 0 R >> >>", id + 1)
+        } else {
+            "<< >>".to_string()
+        };
+        let dict = format!("/Type /XObject /Subtype /Form /BBox [0 0 9 9] /Resources {next}");
+        (id, stream_object(id, &dict, b""))
+    });
+    page("0 0 10 10", "<< /XObject << /A 5 0 R >> >>", "", forms.collect())
+}
+
+/// Battery: a render that never returns has no result to observe.
+#[test]
+fn the_group_depth_walk_reads_each_form_once() {
+    let bytes = forms_under_four_names();
+    let (done, result) = mpsc::channel();
+    std::thread::spawn(move || done.send(rendered(bytes).is_ok()));
+    assert!(
+        result.recv_timeout(Duration::from_secs(60)).expect("the render ends"),
+        "the page renders"
+    );
+}
+
+/// Battery: no job can cancel a walk that runs before its first band.
+#[test]
+fn a_cancel_reaches_the_group_depth_walk() {
+    let doc = PdfDocument::from_bytes(forms_under_four_names()).expect("opens");
+    let resources = doc.get_page_resources(0).expect("resources");
+    let check = crate::cancel::CancelCheck::tripping_at(1);
+    let _job = crate::cancel::enter(&check);
+    assert!(crate::rendering::band::group_depth(&doc, &resources).is_err());
+}
+
+/// Battery: it would hold 100 MB of masks to show what one mask holds.
+#[test]
+fn a_saved_state_shares_its_clip_and_nesting_past_the_limit_is_refused() {
+    let saved = |levels: usize| {
+        page("0 0 100 100", "<< >>", &format!("0 0 50 50 re W n {}0 0 9 9 re f", "q ".repeat(levels)), Vec::new())
+    };
+    let bytes = saved(10_000);
+    let (result, growth) = crate::host::heap::growth(|| rendered(bytes));
+    result.expect("10,000 saved states render");
+    assert!(growth < 48 * 1024 * 1024, "10,000 saved states held {growth} bytes");
+    refused(rendered(saved(70_000)), "70,000 saved states");
+}
+
+/// Battery: the row it refuses is 1.6 GB.
+#[test]
+fn a_page_wider_than_a_row_may_be_is_refused() {
+    refused(rendered(page("0 0 400000000 10", "<< >>", "0 0 9 9 re f", Vec::new())), "a row of 1.6 GB");
+}

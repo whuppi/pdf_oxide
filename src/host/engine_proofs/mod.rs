@@ -17,6 +17,8 @@ mod content_inline;
 mod content_stream;
 mod depth_limits;
 mod image_limits;
+#[cfg(feature = "rendering")]
+mod render_limits;
 mod determinism;
 mod encrypted_streams;
 mod executor_state;

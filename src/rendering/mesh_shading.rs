@@ -125,6 +125,10 @@ pub(crate) fn render_mesh_shading(
                     rasterize_raw_triangles(pixmap, tris, transform, clip_mask, &to_rgba);
                 },
                 5 => {
+                    // A row is held whole, and its length is the file's number. A
+                    // vertex is its position and up to 32 colour components.
+                    let vertex = std::mem::size_of::<RawVertex>() + 32 * std::mem::size_of::<f32>();
+                    crate::host::images::within_limit(params.vertices_per_row as u64, 2, vertex as u64)?;
                     let tris = Type5Triangles::new(BitReader::new(data), &params);
                     rasterize_raw_triangles(pixmap, tris, transform, clip_mask, &to_rgba);
                 },
@@ -387,9 +391,10 @@ impl<R: std::io::Read> Iterator for Type4Triangles<'_, R> {
 struct Type5Triangles<'p, R: std::io::Read> {
     reader: BitReader<R>,
     p: &'p MeshParams,
-    prev_row: Option<Vec<RawVertex>>,
-    /// The triangles of the strip between the last two rows, not yet yielded.
-    strip: std::collections::VecDeque<[RawVertex; 3]>,
+    /// The row above, then the row being closed against it.
+    above: Vec<RawVertex>,
+    row: Vec<RawVertex>,
+    next_triangle: usize,
     done: bool,
 }
 
@@ -398,33 +403,25 @@ impl<'p, R: std::io::Read> Type5Triangles<'p, R> {
         Self {
             reader,
             p,
-            prev_row: None,
-            strip: std::collections::VecDeque::new(),
+            above: Vec::new(),
+            row: Vec::new(),
+            next_triangle: 0,
             done: p.vertices_per_row < 2,
         }
     }
 
-    /// Reads the next full row and queues the strip it closes. A short final
-    /// row ends the mesh.
+    /// Reads the next full row under the last one. A short final row ends the
+    /// mesh. The row grows as its vertices arrive, never ahead of them.
     fn read_row(&mut self) -> bool {
-        let vpr = self.p.vertices_per_row;
-        let mut row = Vec::with_capacity(vpr);
-        for _ in 0..vpr {
+        std::mem::swap(&mut self.above, &mut self.row);
+        self.row.clear();
+        self.next_triangle = 0;
+        for _ in 0..self.p.vertices_per_row {
             match self.p.read_vertex(&mut self.reader) {
-                Some(v) => row.push(v),
+                Some(v) => self.row.push(v),
                 None => return false,
             }
         }
-        if let Some(top) = &self.prev_row {
-            for i in 0..vpr - 1 {
-                // Two triangles per lattice cell.
-                self.strip
-                    .push_back([top[i].clone(), top[i + 1].clone(), row[i].clone()]);
-                self.strip
-                    .push_back([top[i + 1].clone(), row[i + 1].clone(), row[i].clone()]);
-            }
-        }
-        self.prev_row = Some(row);
         true
     }
 }
@@ -434,13 +431,25 @@ impl<R: std::io::Read> Iterator for Type5Triangles<'_, R> {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            if let Some(tri) = self.strip.pop_front() {
-                return Some(tri);
+            // Two triangles per lattice cell between the two rows held.
+            let cell = self.next_triangle / 2;
+            if cell + 1 < self.row.len() && self.above.len() == self.row.len() {
+                let (top, row) = (&self.above, &self.row);
+                let triangle = if self.next_triangle % 2 == 0 {
+                    [top[cell].clone(), top[cell + 1].clone(), row[cell].clone()]
+                } else {
+                    [top[cell + 1].clone(), row[cell + 1].clone(), row[cell].clone()]
+                };
+                self.next_triangle += 1;
+                return Some(triangle);
             }
             if self.done {
                 return None;
             }
-            self.done = !self.read_row();
+            if !self.read_row() {
+                self.done = true;
+                self.row.clear();
+            }
         }
     }
 }
