@@ -4166,6 +4166,17 @@ impl DocumentEditor {
         self.source.load_object(r)
     }
 
+    /// The object `r` as this save writes it: a staged one, else the
+    /// source's. A page's `/Resources` or `/XObject` may name an object the
+    /// session made (the dictionary pages share under a watermark), which the
+    /// source does not hold.
+    fn load_staged_or_source(&self, r: ObjectRef) -> Result<Object> {
+        match self.modified_objects.get(&r.id) {
+            Some(staged) => Ok(staged.clone()),
+            None => self.load_source_object(r),
+        }
+    }
+
     // the page walk writes staged objects
     /// Like `load_source_object`, but a staged replacement wins: the
     /// resource walk writes XObjects and ExtGStates before the sweep, and
@@ -6903,7 +6914,7 @@ impl DocumentEditor {
                                     let mut resources_dict = match resources {
                                         Some(Object::Dictionary(d)) => d,
                                         Some(Object::Reference(res_ref)) => {
-                                            match self.load_source_object(res_ref) {
+                                            match self.load_staged_or_source(res_ref) {
                                                 Ok(Object::Dictionary(d)) => d,
                                                 _ => HashMap::new(),
                                             }
@@ -6915,7 +6926,7 @@ impl DocumentEditor {
                                     let mut xobject_dict = match resources_dict.get("XObject") {
                                         Some(Object::Dictionary(d)) => d.clone(),
                                         Some(Object::Reference(xobj_ref)) => {
-                                            match self.load_source_object(*xobj_ref) {
+                                            match self.load_staged_or_source(*xobj_ref) {
                                                 Ok(Object::Dictionary(d)) => d,
                                                 _ => HashMap::new(),
                                             }
@@ -7073,7 +7084,7 @@ impl DocumentEditor {
                                     let mut resources_dict = match resources {
                                         Some(Object::Dictionary(d)) => d,
                                         Some(Object::Reference(res_ref)) => {
-                                            match self.load_source_object(res_ref) {
+                                            match self.load_staged_or_source(res_ref) {
                                                 Ok(Object::Dictionary(d)) => d,
                                                 _ => HashMap::new(),
                                             }
@@ -7085,7 +7096,7 @@ impl DocumentEditor {
                                     let mut xobject_dict = match resources_dict.get("XObject") {
                                         Some(Object::Dictionary(d)) => d.clone(),
                                         Some(Object::Reference(xobj_ref)) => {
-                                            match self.load_source_object(*xobj_ref) {
+                                            match self.load_staged_or_source(*xobj_ref) {
                                                 Ok(Object::Dictionary(d)) => d,
                                                 _ => HashMap::new(),
                                             }

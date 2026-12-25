@@ -13,7 +13,9 @@ use crate::editor::DocumentEditor;
 use crate::error::Error;
 use crate::fonts::form_fallback::{font_bytes, Fallback};
 use crate::object::{Object, ObjectRef};
-use crate::host::dispatch::{edit_watermark, WatermarkPosition};
+use crate::host::dispatch::{
+    edit_add_stamp, edit_flatten_annotations, edit_flatten_forms, edit_watermark, WatermarkPosition,
+};
 use crate::host::engine_state::EngineState;
 use crate::host::font_env::{self, FontEnv, StandardFaces};
 use crate::rendering::{render_page, RenderOptions};
@@ -97,6 +99,48 @@ fn near(got: [u8; 3], want: [u8; 3], what: &str) {
             (got[i] as i32 - want[i] as i32).abs() <= 2,
             "{what}: the darkest pixel is {got:?}, expected {want:?}"
         );
+    }
+}
+
+/// Three pages of one line of text each, with no `/XObject` of their own, the
+/// first also holding a filled text field.
+fn three_text_pages() -> Vec<u8> {
+    let page = |id: u32, extra: &str| {
+        obj(id, &format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 6 0 R{extra} >>"))
+    };
+    write_pdf(&[
+        obj(1, "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [8 0 R] >> >>"),
+        obj(2, "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 /Resources << /Font << /F9 7 0 R >> >> >>"),
+        page(3, " /Annots [8 0 R]"),
+        page(4, ""),
+        page(5, ""),
+        (6, stream_object(6, "", b"BT /F9 12 Tf 20 20 Td (KEPT) Tj ET")),
+        obj(7, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+        obj(8, "<< /Type /Annot /Subtype /Widget /FT /Tx /T (f) /V (V) /Rect [10 260 100 280] /AP << /N 9 0 R >> >>"),
+        (9, stream_object(9, "/Type /XObject /Subtype /Form /BBox [0 0 90 20]", b"0 g 0 0 90 20 re f")),
+    ])
+}
+
+/// A mark under every page survives a flatten of a stamp and of a form field:
+/// pages that share one `/XObject` dictionary keep it.
+#[test]
+fn a_flatten_keeps_the_mark_under_the_page() {
+    let _lane = EngineState::new();
+    install(Vec::new());
+    for forms in [false, true] {
+        let mut editor = open_editor_from_bytes(&three_text_pages(), "watermark_flatten");
+        watermark(&mut editor, "MARK", 1.0, [0.0; 3], "background").unwrap();
+        if forms {
+            edit_flatten_forms(&mut editor, Some(&[0])).unwrap();
+        } else {
+            edit_add_stamp(&mut editor, &[0, 1], "Draft", 100.0, 100.0, 100.0, 50.0, 1.0).unwrap();
+            edit_flatten_annotations(&mut editor, Some(&[0, 1])).unwrap();
+        }
+        let doc = PdfDocument::from_bytes(editor.save_to_bytes().unwrap()).unwrap();
+        for page in 0..3 {
+            let text = doc.extract_text(page).unwrap();
+            assert!(text.contains("MARK") && text.contains("KEPT"), "forms {forms}, page {page}: {text:?}");
+        }
     }
 }
 
