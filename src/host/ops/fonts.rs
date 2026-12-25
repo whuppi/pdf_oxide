@@ -115,6 +115,15 @@ fn configure_fonts(req: &Request<'_>, fonts: &[u8]) -> Result<FontEnv, Refused> 
                 face_name(roles[i], slots[i], owners[i], &names, fallbacks.len()),
             )));
         }
+        let nameless = (0..ttf_parser::fonts_in_collection(&face).unwrap_or(1)).any(|index| {
+            ttf_parser::Face::parse(&face, index).is_ok() && crate::host::font_env::postscript_name(&face, index).is_none()
+        });
+        if nameless {
+            return Err(Refused::Unreadable(format!(
+                "{} has no name: its name table gives no PostScript name, full name or family name that can be read",
+                face_name(roles[i], slots[i], owners[i], &names, fallbacks.len()),
+            )));
+        }
         let slot_of = |set: &mut FontSet, slot: i32| -> Result<(), String> {
             let into = match slot {
                 0 => &mut set.regular,

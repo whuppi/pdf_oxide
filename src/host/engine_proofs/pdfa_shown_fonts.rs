@@ -34,7 +34,8 @@ fn shown(operators: usize) -> usize {
         .len()
 }
 
-/// The verdict is the same either way; only the memory the walk takes differs.
+/// No Dart battery can see what the walk keeps: the report and the file are the
+/// same however often one font is noted.
 #[test]
 fn an_inline_font_is_noted_once_however_often_it_is_shown() {
     assert_eq!(shown(10), 1);

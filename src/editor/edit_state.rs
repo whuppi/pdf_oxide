@@ -83,11 +83,13 @@ impl EditState {
 
     /// Adds source pages to the form flatten. Nothing already read changes, so
     /// the reading stays.
-    pub(crate) fn mark_forms(&mut self, pages: impl IntoIterator<Item = usize>) {
+    pub(crate) fn mark_forms(&mut self, pages: impl IntoIterator<Item = usize>) -> crate::error::Result<()> {
         self.modified = true;
         for page in pages {
+            crate::cancel::poll()?;
             self.flatten_forms.insert(page);
         }
+        Ok(())
     }
 
     /// Adds the annotation flatten of source page `page`. Nothing already read

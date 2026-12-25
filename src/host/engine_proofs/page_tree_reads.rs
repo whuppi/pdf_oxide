@@ -115,7 +115,8 @@ fn conversion_loads(pages: usize) -> usize {
 }
 
 #[cfg(all(feature = "pdfa", feature = "rendering"))]
-/// The same: only the count of objects read grows with the pages.
+/// No Dart battery can count the objects a conversion reads: its file is the
+/// same however often each was read.
 #[test]
 fn a_conversion_reads_objects_in_proportion_to_its_pages() {
     let (small, large) = (conversion_loads(200), conversion_loads(400));

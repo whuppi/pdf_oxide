@@ -174,34 +174,56 @@ pub fn embedding_refusal(face: &[u8], subset: bool) -> Option<&'static str> {
     None
 }
 
-/// The family name a face gives itself, or its first name record: what an
-/// error says when it names a font the caller supplied.
+/// The family name a face gives itself: what an error says when it names a
+/// font the caller supplied.
 pub fn family_name(face: &[u8]) -> String {
-    let Ok(parsed) = ttf_parser::Face::parse(face, 0) else {
-        return String::new();
-    };
+    let parsed = ttf_parser::Face::parse(face, 0).ok();
     parsed
-        .names()
-        .into_iter()
-        .filter(|n| n.name_id == ttf_parser::name_id::FAMILY && n.is_unicode())
-        .find_map(|n| n.to_string())
+        .and_then(|face| name_record(&face, ttf_parser::name_id::FAMILY))
         .unwrap_or_default()
 }
 
-/// The PostScript name a face gives itself (name record 6), or, when it has
-/// none, its family name without spaces: what a file that embeds the face
-/// names it by, behind the tag of its subset.
-pub fn postscript_name(face: &[u8]) -> Option<String> {
-    let parsed = ttf_parser::Face::parse(face, 0).ok()?;
-    let named = parsed
-        .names()
-        .into_iter()
-        .filter(|n| n.name_id == ttf_parser::name_id::POST_SCRIPT_NAME)
-        .find_map(|n| n.to_string())
-        .filter(|n| !n.is_empty());
-    named.or_else(|| {
-        let family: String = family_name(face).split_whitespace().collect();
-        (!family.is_empty()).then_some(family)
+/// The name record `id` of a face, from a Unicode record (the Windows ones are)
+/// before a Macintosh Roman one; None when neither decodes.
+fn name_record(face: &ttf_parser::Face<'_>, id: u16) -> Option<String> {
+    let records = || face.names().into_iter().filter(move |n| n.name_id == id);
+    let unicode = records().filter(|n| n.is_unicode()).find_map(|n| n.to_string()).filter(|n| !n.is_empty());
+    unicode.or_else(|| {
+        let mac = records().find(|n| n.platform_id == ttf_parser::PlatformId::Macintosh && n.encoding_id == 0)?;
+        let decoded: String = mac
+            .name
+            .iter()
+            .filter_map(|&byte| match byte {
+                0..=127 => Some(char::from(byte).to_string()),
+                _ => crate::fonts::font_dict::standard_encoding_lookup("MacRomanEncoding", byte),
+            })
+            .collect();
+        (!decoded.is_empty()).then_some(decoded)
+    })
+}
+
+/// The name of the face at `index`, as a PDF name takes it: its PostScript name
+/// (record 6), else its full name (4), else its family and subfamily (1 and 2).
+/// The face database, the embedder and the subset tag all name a face by this.
+/// None for a face that gives none of them.
+pub fn postscript_name(face: &[u8], index: u32) -> Option<String> {
+    use ttf_parser::name_id::{FAMILY, FULL_NAME, POST_SCRIPT_NAME, SUBFAMILY};
+    let parsed = ttf_parser::Face::parse(face, index).ok()?;
+    // ISO 32000-1, 9.6.4 and 7.3.5: a font's name holds no space and no
+    // delimiter.
+    let of = |id| {
+        let name: String = name_record(&parsed, id)?
+            .chars()
+            .filter(|c| !c.is_whitespace() && !c.is_control() && !"[](){}<>/%#".contains(*c))
+            .collect();
+        (!name.is_empty()).then_some(name)
+    };
+    of(POST_SCRIPT_NAME).or_else(|| of(FULL_NAME)).or_else(|| {
+        let family = of(FAMILY)?;
+        Some(match of(SUBFAMILY) {
+            Some(style) => format!("{family}-{style}"),
+            None => family,
+        })
     })
 }
 
@@ -304,23 +326,35 @@ mod database {
     }
 
     /// Adds the faces of `bytes` to the database, which shares the caller's copy.
+    /// The row of a face is made here, not by the database's own loader, which
+    /// drops a face that has no PostScript name.
     fn load(db: &mut fontdb::Database, own: &mut HashMap<fontdb::ID, OwnFace>, bytes: &Arc<[u8]>) -> Vec<Entry> {
-        db.load_font_source(fontdb::Source::Binary(Arc::new(bytes.clone())))
-            .into_iter()
-            .filter_map(|id| db.face(id))
-            .map(|f| {
+        let source = fontdb::Source::Binary(Arc::new(bytes.clone()));
+        (0..ttf_parser::fonts_in_collection(bytes).unwrap_or(1))
+            .filter_map(|index| {
+                let parsed = ttf_parser::Face::parse(bytes, index).ok()?;
+                let name = super::postscript_name(bytes, index)?;
+                let family = super::name_record(&parsed, ttf_parser::name_id::FAMILY).unwrap_or_else(|| name.clone());
+                let (bold, italic) = (parsed.weight().to_number() >= 600, parsed.is_italic() || parsed.is_oblique());
+                let id = db.push_face_info(fontdb::FaceInfo {
+                    id: fontdb::ID::dummy(),
+                    source: source.clone(),
+                    index,
+                    families: vec![(family, fontdb::Language::English_UnitedStates)],
+                    post_script_name: name,
+                    style: if italic { fontdb::Style::Italic } else { fontdb::Style::Normal },
+                    weight: fontdb::Weight(parsed.weight().to_number()),
+                    stretch: fontdb::Stretch::Normal,
+                    monospaced: parsed.is_monospaced(),
+                });
                 let face = OwnFace {
                     bytes: bytes.clone(),
-                    index: f.index,
+                    index,
                     #[cfg(feature = "rendering")]
                     parsed: OnceLock::new(),
                 };
-                own.insert(f.id, face);
-                Entry {
-                    id: f.id,
-                    bold: f.weight.0 >= 600,
-                    italic: f.style != fontdb::Style::Normal,
-                }
+                own.insert(id, face);
+                Some(Entry { id, bold, italic })
             })
             .collect()
     }

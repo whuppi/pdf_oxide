@@ -294,6 +294,8 @@ impl Walk<'_> {
         if !subset_tagged(&name) || !embedded {
             return;
         }
+        // Reported by the name the resources give the font, not its descendant's.
+        let name = Self::name_of(&rendered.node, "BaseFont").unwrap_or(name);
         let key: &'static str = if composite { "CIDSet" } else { "CharSet" };
         let Some(listing) = self.entry(&descriptor, key) else {
             self.raise(IssueKind::Font, "6.3.5", format!("The font descriptor of the subset {name} has no {key}"), None);
@@ -355,6 +357,7 @@ impl Walk<'_> {
         if !subset_tagged(&name) {
             return;
         }
+        let name = Self::name_of(font, "BaseFont").unwrap_or(name);
         let Some(listing) = self.entry(&descriptor, key) else {
             return;
         };

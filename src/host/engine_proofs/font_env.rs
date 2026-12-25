@@ -219,3 +219,37 @@ fn the_bundled_database_reads_a_face_only_when_something_draws_with_it() {
     let decoded = decodes_by_this_thread() - before;
     assert!(decoded <= 1, "a line of one font decoded {decoded} faces");
 }
+
+/// `face` with the `name` records of the ids `ids`, of the platform `platform`
+/// or of every one, read as records of no known kind.
+pub(super) fn without_names(face: &[u8], ids: &[u16], platform: Option<u16>) -> Vec<u8> {
+    let mut out = face.to_vec();
+    let word = |out: &[u8], at: usize| u16::from_be_bytes([out[at], out[at + 1]]);
+    let record = (0..usize::from(word(&out, 4)))
+        .map(|i| 12 + 16 * i)
+        .find(|&record| &out[record..record + 4] == b"name")
+        .expect("a name table");
+    let table = u32::from_be_bytes(out[record + 8..record + 12].try_into().unwrap()) as usize;
+    for i in 0..usize::from(word(&out, table + 2)) {
+        let entry = table + 6 + 12 * i;
+        if ids.contains(&word(&out, entry + 6)) && platform.is_none_or(|p| p == word(&out, entry)) {
+            out[entry + 6..entry + 8].copy_from_slice(&999u16.to_be_bytes());
+        }
+    }
+    out
+}
+
+/// A face is named by its PostScript name, the Windows record before the
+/// Macintosh one, else by its full name, else by family and subfamily; one with
+/// none of them has no name.
+#[test]
+fn a_face_is_named_by_what_it_says_of_itself() {
+    let bold = face("Courier-Bold");
+    let name = |face: &[u8]| font_env::postscript_name(face, 0);
+    assert_eq!(name(&bold).as_deref(), Some("LiberationMono-Bold"));
+    assert_eq!(name(&without_names(&bold, &[6], Some(3))).as_deref(), Some("LiberationMono-Bold"));
+    assert_eq!(name(&without_names(&bold, &[6], None)).as_deref(), Some("LiberationMonoBold"));
+    assert_eq!(name(&without_names(&bold, &[6, 4], None)).as_deref(), Some("LiberationMono-Bold"));
+    assert_eq!(name(&without_names(&bold, &[6, 4, 2], None)).as_deref(), Some("LiberationMono"));
+    assert_eq!(name(&without_names(&bold, &[6, 4, 1, 16], None)), None);
+}

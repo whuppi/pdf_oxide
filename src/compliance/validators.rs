@@ -256,7 +256,7 @@ pub fn validate_fonts_cancellable(
                 },
                 other => (other.clone(), 0),
             };
-            check_font_embedding(&resolved, document, result, &mut seen, embedding_clause(level))?;
+            check_font_embedding(&resolved, None, document, result, &mut seen, embedding_clause(level))?;
             let _ = font_id;
         }
     }
@@ -265,6 +265,9 @@ pub fn validate_fonts_cancellable(
 
 fn check_font_embedding(
     font: &Object,
+    // ── pdf_manipulator patch: a descendant is reported by the name of the font the resources hold ──
+    composite: Option<&str>,
+    // ── end pdf_manipulator patch ──
     document: &mut PdfDocument,
     result: &mut ValidationResult,
     seen: &mut std::collections::HashSet<u32>,
@@ -277,9 +280,8 @@ fn check_font_embedding(
         .get("Subtype")
         .and_then(|o| o.as_name())
         .unwrap_or("");
-    let base_font = font_dict
-        .get("BaseFont")
-        .and_then(|o| o.as_name())
+    let base_font = composite
+        .or_else(|| font_dict.get("BaseFont").and_then(|o| o.as_name()))
         .unwrap_or("Unknown")
         .to_string();
 
@@ -290,6 +292,10 @@ fn check_font_embedding(
 
     // Type0 (composite): check the first CIDFont in /DescendantFonts.
     if subtype == "Type0" {
+        // A descendant that is itself composite has nothing to check.
+        if composite.is_some() {
+            return Ok(());
+        }
         if let Some(desc_arr) = font_dict
             .get("DescendantFonts")
             .and_then(|o| o.as_array())
@@ -297,15 +303,11 @@ fn check_font_embedding(
         {
             if let Some(first) = desc_arr.into_iter().next() {
                 let cid = match &first {
-                    Object::Reference(r) => {
-                        if !seen.insert(r.id) {
-                            return Ok(());
-                        }
-                        document.load_object(*r)?
-                    },
+                    // Two fonts over one descendant are each reported.
+                    Object::Reference(r) => document.load_object(*r)?,
                     other => other.clone(),
                 };
-                return check_font_embedding(&cid, document, result, seen, clause);
+                return check_font_embedding(&cid, Some(&base_font), document, result, seen, clause);
             }
         }
         return Ok(());
@@ -438,7 +440,7 @@ pub(crate) fn walk_colors(
     let mut seen = std::collections::HashSet::new();
     for font in &found.shown {
         cancel.check()?;
-        check_font_embedding(&font.object, document, &mut embedding, &mut seen, embedding_clause(level))?;
+        check_font_embedding(&font.object, None, document, &mut embedding, &mut seen, embedding_clause(level))?;
     }
     for error in embedding.errors {
         if !result.errors.iter().any(|e| e.code == error.code && e.location == error.location) {

@@ -517,6 +517,25 @@ fn page_list_edits_cancelled_at_any_poll_change_nothing() {
     );
 }
 
+/// A flatten of every page's forms stops at any poll, the one of each mark it
+/// makes included, and leaves the editor as it was.
+#[test]
+fn flatten_of_many_pages_cancelled_at_any_poll_changes_nothing() {
+    const PAGES: usize = 40;
+    let bytes = text_pdf(PAGES, 1);
+    editor_at_every_poll(
+        || editor_of(&bytes),
+        |editor, cancel| {
+            let _job = crate::cancel::enter(cancel);
+            crate::host::dispatch::edit_flatten_forms(editor, None)
+        },
+        false,
+        // one poll for each page of each loop: the merged pages, the source
+        // pages, their marks and the font check
+        4 * PAGES,
+    );
+}
+
 /// One page of `n` save, transform and restore triples: the operators an image
 /// walk reads, since it skips the text ones.
 fn graphics_pdf(n: usize) -> Vec<u8> {

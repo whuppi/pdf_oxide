@@ -1194,15 +1194,25 @@ impl PdfAConverter {
         }
         let objects = self.font_objects(editor, read, &name)?;
         if objects.is_empty() {
-            result.add_error(ConversionError::new(
-                ErrorCode::FontNotEmbedded,
-                format!("Font '{name}' not found in document resources"),
-            ));
+            // The validator calls a font with no `/BaseFont` "Unknown".
+            let reason = if name == "Unknown" {
+                "A font with no /BaseFont cannot be embedded: nothing says which face it stands for".to_string()
+            } else {
+                format!("Font '{name}' not found in document resources")
+            };
+            result.add_error(ConversionError::new(ErrorCode::FontNotEmbedded, reason));
             return Ok(());
         }
         let subtype_of = |dict: &HashMap<String, Object>| -> String {
             dict.get("Subtype").and_then(|o| o.as_name()).unwrap_or("").to_string()
         };
+        if objects.iter().any(|(_, dict)| subtype_of(dict) == "Type0") {
+            result.add_error(ConversionError::new(
+                ErrorCode::FontNotEmbedded,
+                format!("Font '{name}' cannot be embedded: it is a CID-keyed font, the file holds no font program a reader can use for it, and there is no stand-in for a CID-keyed font"),
+            ));
+            return Ok(());
+        }
         // The face is the instance's: a family of its own, or a standard face
         // of its `PdfConfig.fonts`. An instance with none for the name
         // refuses, and the host names the font.
@@ -1299,7 +1309,7 @@ impl PdfAConverter {
             }
             let index = match made.iter().position(|(known, _)| *known == codes) {
                 Some(index) => index,
-                None => match retrofit(&face, &codes, &mut || editor.alloc_id()) {
+                None => match retrofit(&face, &name, &codes, &mut || editor.alloc_id()) {
                     Ok(built) => {
                         made.push((codes, built));
                         made.len() - 1

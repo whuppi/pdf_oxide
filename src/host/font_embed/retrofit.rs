@@ -106,12 +106,15 @@ pub(crate) struct Retrofit {
     pub objects: Vec<(u32, Object)>,
 }
 
-/// A simple TrueType font that draws `codes` with glyphs of `face`.
+/// A simple TrueType font that draws `codes` with glyphs of `face`, named by
+/// the face's own PostScript name, or by `stands_for`, the `/BaseFont` it
+/// replaces, when the face gives none.
 ///
 /// `alloc` hands out the object ids, in the order font file, descriptor,
 /// ToUnicode.
 pub(crate) fn retrofit(
     face: &[u8],
+    stands_for: &str,
     codes: &Codes,
     alloc: &mut dyn FnMut() -> u32,
 ) -> Result<Retrofit, RetrofitError> {
@@ -151,7 +154,14 @@ pub(crate) fn retrofit(
 
     let hash = Sha256::digest(&program);
     let tag: String = hash[..6].iter().map(|b| char::from(b'A' + b % 26)).collect();
-    let base_font = format!("{tag}+{}", metrics.name);
+    // ISO 32000-1, 9.6.4: the tag, a plus sign, and the name of the font.
+    let name = crate::host::font_env::postscript_name(face, 0).unwrap_or_else(|| {
+        let tagged = stands_for
+            .split_once('+')
+            .filter(|(tag, _)| tag.len() == 6 && tag.bytes().all(|b| b.is_ascii_uppercase()));
+        tagged.map_or(stands_for, |(_, name)| name).to_string()
+    });
+    let base_font = format!("{tag}+{name}");
 
     let file_id = alloc();
     let descriptor_id = alloc();
@@ -273,7 +283,7 @@ mod tests {
 
     fn run(face: &[u8], codes: &Codes) -> Retrofit {
         let mut next = 10;
-        retrofit(face, codes, &mut || {
+        retrofit(face, "Helvetica", codes, &mut || {
             next += 1;
             next
         })
