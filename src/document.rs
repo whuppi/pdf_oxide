@@ -141,14 +141,23 @@ pub(crate) struct PageTreeIndex {
     pages: Vec<(ObjectRef, Option<usize>)>,
 }
 
-/// One `/Pages` node: its parent in `nodes`, and the inheritable attributes it
-/// has, kept so that building a page loads no node. A flat root lists every
-/// page in `/Kids`, so loading it for each page would cost the square of them.
+/// One `/Pages` node: its parent in `nodes`, its own ref, and the inheritable
+/// attributes it has. A reference and a small direct value are kept, so that
+/// building a page loads no node: a flat root lists every page in `/Kids`, so
+/// loading it for each page would cost the square of them. A direct value above
+/// [`KEPT_INHERITABLE_BYTES`] (a generator's inline `/Resources`) is not kept,
+/// since the file decides its size and no budget would hold it, and the node is
+/// loaded when a page takes it.
 #[derive(Debug)]
 struct PageNode {
     parent: Option<usize>,
-    inheritable: Vec<(&'static str, Object)>,
+    node: ObjectRef,
+    inheritable: Vec<(&'static str, Option<Object>)>,
 }
+
+/// The most the index keeps of one direct inheritable value: a box and a
+/// rotation are far below it.
+const KEPT_INHERITABLE_BYTES: usize = 1024;
 
 /// What a page takes from its ancestors when it has none of its own (§7.7.3.4).
 const INHERITABLE: [&str; 4] = ["Resources", "MediaBox", "CropBox", "Rotate"];
@@ -578,8 +587,9 @@ pub struct PdfDocument {
     /// Holds [`PAGE_OBJECT_BYTES`] of the pages last served; the rest are
     /// rebuilt from `page_tree_index`, so memory does not scale with the page count.
     page_cache: Mutex<ByteCache<usize, Object>>,
-    /// Leaf and ancestor refs of every page, built by the bulk walk. Eight
-    /// bytes per page and per tree node; no page dictionary is held.
+    /// Leaf and ancestor refs of every page, built by the bulk walk: a ref a
+    /// page, and for each tree node its ref and its small inheritable values
+    /// ([`PageNode`]). No page dictionary is held.
     page_tree_index: Mutex<Option<Arc<PageTreeIndex>>>,
     /// Every page's ref in order, kept after the first walk that asked: eight
     /// bytes a page, against parsing every page again each time.
@@ -5874,8 +5884,12 @@ impl PdfDocument {
             let mut ancestor = parent;
             while let Some(at) = ancestor {
                 let node = &index.nodes[at];
-                if let Some((_, value)) = node.inheritable.iter().find(|(name, _)| *name == attr_name) {
-                    page_dict.insert(attr_name.to_string(), value.clone());
+                if let Some((_, kept)) = node.inheritable.iter().find(|(name, _)| *name == attr_name) {
+                    let value = match kept {
+                        Some(value) => value.clone(),
+                        None => self.load_object(node.node).ok()?.as_dict()?.get(attr_name)?.clone(),
+                    };
+                    page_dict.insert(attr_name.to_string(), value);
                     break;
                 }
                 ancestor = node.parent;
@@ -6020,9 +6034,14 @@ impl PdfDocument {
                 let this = index.nodes.len();
                 let inheritable = INHERITABLE
                     .into_iter()
-                    .filter_map(|name| node_dict.get(name).map(|value| (name, value.clone())))
+                    .filter_map(|name| {
+                        node_dict.get(name).map(|value| {
+                            let small = BoundedObjectCache::estimate_size(value) <= KEPT_INHERITABLE_BYTES;
+                            (name, small.then(|| value.clone()))
+                        })
+                    })
                     .collect();
-                index.nodes.push(PageNode { parent, inheritable });
+                index.nodes.push(PageNode { parent, node: node_ref, inheritable });
 
                 if let Some(kids) = node_dict.get("Kids").and_then(|obj| obj.as_array()) {
                     for kid in kids {
