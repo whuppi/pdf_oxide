@@ -12,7 +12,7 @@ use std::collections::HashMap;
 
 use crate::editor::DocumentEditor;
 use crate::fonts::GlyphRemapper;
-use crate::object::Object;
+use crate::object::{Object, ObjectRef};
 
 /// The objects kept, and the font sets kept.
 const OBJECTS: usize = 8;
@@ -36,6 +36,21 @@ pub(crate) struct MarkFonts {
 pub(crate) struct SharedMarks {
     objects: Vec<(Object, u32)>,
     fonts: Vec<MarkFonts>,
+    /// The latest dictionaries a page carried itself.
+    carried: Vec<Object>,
+}
+
+/// `object` as a page carries it: itself the first time, a reference to one
+/// staged copy when an equal one was carried before, so pages that differ cost
+/// no object of their own.
+pub(crate) fn shared_from_second(editor: &mut DocumentEditor, object: Object) -> Object {
+    if editor.shared_marks.carried.contains(&object) {
+        return Object::Reference(ObjectRef::new(shared_object(editor, object), 0));
+    }
+    let carried = &mut editor.shared_marks.carried;
+    carried.truncate(OBJECTS - 1);
+    carried.insert(0, object.clone());
+    object
 }
 
 fn staged(editor: &mut DocumentEditor, id: u32, object: &Object) -> bool {

@@ -2348,16 +2348,20 @@ fn place_under(
         Object::Reference(ObjectRef::new(id, 0))
     };
     resources.insert("XObject".into(), xobjects);
-    page_dict.insert("Resources".into(), Object::Dictionary(resources));
+    let resources = crate::host::shared_marks::shared_from_second(editor, Object::Dictionary(resources));
+    page_dict.insert("Resources".into(), resources);
     editor.insert_modified(page_ref.id, Object::Dictionary(page_dict));
-    prepend_to_page_content(editor, page, content.as_bytes())
+    // Pages of one size draw the same operators, so they share one stream.
+    let dict = std::collections::HashMap::from([("Length".to_string(), Object::Integer(content.len() as i64))]);
+    let stream = crate::host::shared_marks::shared_object(editor, Object::stream(dict, bytes::Bytes::from(content.into_bytes())));
+    prepend_to_page_content(editor, page, ObjectRef::new(stream, 0))
 }
 
 /// Prepend a content stream to a page so it renders BEHIND the
 /// existing content (under-content).
 ///
-/// The new stream is staged as its OWN object and /Contents becomes an
-/// array `[new, ...existing]` — never a byte-concatenation. The
+/// `stream` is an object of its own and /Contents becomes an array
+/// `[stream, ...existing]`, never a byte-concatenation. The
 /// existing stream is routinely compressed (its dict carries /Filter);
 /// splicing plaintext operators onto raw compressed bytes produces a
 /// stream that decodes to garbage past the prepended part, silently
@@ -2367,7 +2371,7 @@ fn place_under(
 fn prepend_to_page_content(
     editor: &mut DocumentEditor,
     page: usize,
-    stream_bytes: &[u8],
+    stream: crate::object::ObjectRef,
 ) -> Result<()> {
     use crate::object::{Object, ObjectRef};
 
@@ -2385,15 +2389,7 @@ fn prepend_to_page_content(
     let page_dict = page_obj.as_dict()
         .ok_or_else(|| Error::InvalidPdf("page not a dict".into()))?;
 
-    // Stage the new under-content stream as its own object.
-    let mut content_dict = std::collections::HashMap::new();
-    content_dict.insert("Length".into(), Object::Integer(stream_bytes.len() as i64));
-    let content_id = editor.alloc_id();
-    editor.insert_modified(content_id, Object::stream(
-        content_dict,
-        bytes::Bytes::from(stream_bytes.to_vec()),
-    ));
-    let new_ref = Object::Reference(ObjectRef::new(content_id, 0));
+    let new_ref = Object::Reference(stream);
 
     // /Contents = [new, ...existing]. A direct (non-reference) existing
     // stream is hoisted into its own object first — array elements must

@@ -6,7 +6,8 @@
 
 use std::sync::Arc;
 
-use super::support::{open_editor_from_bytes, pdf_from_objects};
+use super::support::{open_editor_from_bytes, pdf_from_objects, stream_object};
+use crate::host::heap;
 use crate::editor::DocumentEditor;
 use crate::fonts::form_fallback::{font_bytes, Fallback};
 use crate::host::dispatch::{edit_watermark, WatermarkPosition};
@@ -38,6 +39,42 @@ fn marked(text: &str, per_page: bool) -> Vec<u8> {
             .unwrap();
     }
     editor.save_to_bytes().unwrap()
+}
+
+/// `count` pages with their own equal resources and content.
+fn pages(count: usize) -> Vec<u8> {
+    let kids: String = (0..count).map(|p| format!("{} 0 R ", 4 + 2 * p)).collect();
+    let mut objects = vec![
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec(),
+        format!("2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count {count} >>\nendobj\n").into_bytes(),
+        b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_vec(),
+    ];
+    for p in 0..count {
+        objects.push(format!("{} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>\nendobj\n", 4 + 2 * p, 5 + 2 * p).into_bytes());
+        objects.push(stream_object(5 + 2 * p as u32, "", b"BT /F1 12 Tf 20 20 Td (PAGE) Tj ET"));
+    }
+    pdf_from_objects(&objects)
+}
+
+/// The bytes a background mark over `count` pages keeps once the read cache is
+/// cleared.
+fn kept(count: usize) -> usize {
+    let mut editor = open_editor_from_bytes(&pages(count), "per_call_kept");
+    let before = heap::live();
+    edit_watermark(&mut editor, None, "MARK", 30.0, 0.0, 0.5, 0.0, 0.0, 0.0, "background", WatermarkPosition::Centre)
+        .unwrap();
+    editor.source().clear_object_cache();
+    heap::live().saturating_sub(before)
+}
+
+/// A page costs its staged dictionary, not a copy of the resources, the
+/// content and the mark with it. Measured, a page costs 1.6 KiB; with a copy
+/// of each it cost 3.2.
+#[test]
+fn a_page_keeps_its_dictionary_and_shares_what_is_equal() {
+    let _lane = EngineState::new();
+    let per_page = (kept(800) - kept(400)) / 400;
+    assert!(per_page < 1900, "{per_page} bytes a page");
 }
 
 /// How many objects of the file hold the name `value` in `key`.
