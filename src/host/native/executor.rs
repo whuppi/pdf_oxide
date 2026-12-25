@@ -18,16 +18,15 @@
 //!   the mailbox sender, the executor cancel flag, the cancel-flag map,
 //!   and the I/O channel registry. Each is documented at its site.
 //!
-//! ## Terminate protocol (why no notify callback ever fires after a terminate)
+//! ## Terminate protocol (why no request is ever posted after a terminate)
 //!
 //! Terminating an executor or cancelling a job wakes parked I/O by taking each
 //! channel's SyncPair mutex, setting FLAG_CANCELLED, and notifying.
 //! Readers/writers hold that same mutex from request-write through
-//! their notify call into the condvar wait. Therefore a terminate can only
+//! their post into the condvar wait. Therefore a terminate can only
 //! land while the executor thread is parked (or absent) — never between
-//! its cancel-flag re-check and its notify call. Once the terminate returns, the
-//! executor thread will never invoke a Dart notify callback again, so the
-//! caller may close NativeCallables immediately.
+//! its cancel-flag re-check and its post. Once the terminate returns, the
+//! executor thread posts no further request.
 
 use crate::host::bridge_api::{handle_request, BoxedReader, BoxedWriter};
 use crate::host::binary_codec::ResponseWriter;

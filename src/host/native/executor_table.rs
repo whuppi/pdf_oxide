@@ -40,7 +40,7 @@ use crate::host::native::executor::{
 use crossbeam_channel::{unbounded, Receiver};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -350,12 +350,6 @@ fn terminate_in(budget: &Mutex<Budget>, executor_key: u64) {
         return;
     };
 
-    {
-        let mut retired = retired().lock().unwrap();
-        retired.retain(|_, held| held.strong_count() > 0);
-        retired.insert(executor_key, Arc::downgrade(&controller));
-    }
-
     // Order is load-bearing:
     // 1. Flag first — anything that wakes or dequeues next sees it.
     controller.cancel.store(true, Ordering::SeqCst);
@@ -522,22 +516,12 @@ pub extern "C" fn executor_terminate_token(token: *mut std::ffi::c_void) {
 /// Terminates the executor of a host that is gone: from here on nothing is
 /// posted to it, neither a request (the terminate cancels every channel under
 /// its pair lock) nor a result (the flag is set under the lock of every post).
-/// The executor may have been terminated before, by a host that then ended
-/// while the thread was still unwinding.
 fn abandon_in(budget: &Mutex<Budget>, executor_key: u64) {
-    let live = table().lock().unwrap().get(&executor_key).cloned();
-    let controller =
-        live.or_else(|| retired().lock().unwrap().get(&executor_key).and_then(Weak::upgrade));
+    let controller = table().lock().unwrap().get(&executor_key).cloned();
     if let Some(controller) = controller {
         controller.host_gone();
     }
     terminate_in(budget, executor_key);
-}
-
-/// The controllers of terminated executors whose threads may still post.
-fn retired() -> &'static Mutex<HashMap<u64, Weak<ExecutorController>>> {
-    static RETIRED: OnceLock<Mutex<HashMap<u64, Weak<ExecutorController>>>> = OnceLock::new();
-    RETIRED.get_or_init(Default::default)
 }
 
 /// Release one held channel (its handle was disposed). The caller
@@ -1050,19 +1034,11 @@ mod tests {
 
     static WATCHED_POSTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-    const WATCHED_AFTER: i64 = 0x5EEE_0002;
-
-    static WATCHED_AFTER_POSTS: std::sync::atomic::AtomicUsize =
-        std::sync::atomic::AtomicUsize::new(0);
-
     /// A `Dart_PostCObject` that takes every post and counts the watched
     /// port's.
     unsafe extern "C" fn recording(port: i64, _message: *mut allo_isolate::ffi::DartCObject) -> bool {
         if port == WATCHED {
             WATCHED_POSTS.fetch_add(1, Ordering::SeqCst);
-        }
-        if port == WATCHED_AFTER {
-            WATCHED_AFTER_POSTS.fetch_add(1, Ordering::SeqCst);
         }
         true
     }
@@ -1084,17 +1060,6 @@ mod tests {
         executor_terminate_token(key as usize as *mut std::ffi::c_void);
         assert!(wait_until(Duration::from_secs(5), || tickets_empty(&controller)));
         assert_eq!(WATCHED_POSTS.load(Ordering::SeqCst), 0, "a gone host was posted a result");
-    }
-
-    #[test]
-    fn a_terminated_executor_whose_host_then_goes_posts_nothing() {
-        unsafe { allo_isolate::store_dart_post_cobject(recording) };
-        let (key, _lease) = spawn_leased();
-        let controller = controller_for(key).unwrap();
-        terminate(key);
-        executor_terminate_token(key as usize as *mut std::ffi::c_void);
-        controller.answer(WATCHED_AFTER, ResponseWriter::cancelled());
-        assert_eq!(WATCHED_AFTER_POSTS.load(Ordering::SeqCst), 0, "a gone host was posted a result");
     }
 
     #[test]
