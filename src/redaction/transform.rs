@@ -28,7 +28,7 @@ use super::overlay::resolved_fill;
 use super::overlay::region_overlay_ops;
 use super::region::RegionSet;
 use super::serialize::serialize_operator;
-use super::text_engine::{FontMetrics, TextPass};
+use super::text_engine::{FontMetrics, TextParameters, TextPass};
 use crate::content::operators::Operator;
 use crate::content::graphics_state::Matrix;
 use crate::error::{Error, Result};
@@ -55,9 +55,10 @@ pub struct ImageResources {
     pub meshes: HashMap<String, MeshSource>,
     /// Resource name → the shading pattern whose shading is a mesh.
     pub patterns: HashMap<String, MeshPattern>,
-    /// Resource name → the line style of an ExtGState the page names. A name
-    /// whose dictionary cannot be read maps to `None`, and a `gs` of it refuses.
-    pub line_styles: HashMap<String, Option<LineStyle>>,
+    /// Resource name → what the pass reads of an ExtGState the page names. A
+    /// name whose dictionary cannot be read maps to `None`, and a `gs` of it
+    /// refuses.
+    pub states: HashMap<String, Option<StateEntries>>,
     /// Resource name → the `/MCID` of a marked-content property list the
     /// stream names with `BDC`.
     pub mcids: HashMap<String, u32>,
@@ -123,7 +124,7 @@ impl ImageResources {
             forms: HashMap::new(),
             meshes: HashMap::new(),
             patterns: HashMap::new(),
-            line_styles: HashMap::new(),
+            states: HashMap::new(),
             mcids: HashMap::new(),
             properties: HashMap::new(),
         }
@@ -229,6 +230,8 @@ pub struct FormCopy {
     pub ctm: Matrix,
     /// The line style the form is drawn under, which its content inherits.
     pub style: LineStyle,
+    /// The text state the form is drawn under, which its content inherits.
+    pub text: TextParameters,
     /// What the form's own pass queued.
     pub scope: Scope,
 }
@@ -250,7 +253,7 @@ pub fn redact_form<R: Read, W: Write>(
     RedactPass::new(regions, opts, &*view.fonts, &view.resources)
         .with_forms(loader)
         .with_marked_plan(&form.scope.tainted_marked)
-        .starting(form.ctm, vec![form.source], &form.style)
+        .starting(form.ctm, vec![form.source], &form.style, &form.text)
         .run_form(content, out)
 }
 
@@ -333,6 +336,16 @@ pub struct LineStyle {
     pub lc: Option<u8>,
 }
 
+/// What the pass reads of an ExtGState.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StateEntries {
+    /// Its line style.
+    pub line: LineStyle,
+    /// Its `/Font`: the name the pass's metrics hold the font under, and the
+    /// size.
+    pub font: Option<(String, f32)>,
+}
+
 /// Rounds the u/v keys of a covered rect: two `Do`s of one source over the
 /// same rect share one copy.
 #[cfg(feature = "rendering")]
@@ -412,8 +425,12 @@ pub struct RedactPass<'a> {
     /// source over the same rect, which a second placement shares.
     #[cfg(feature = "rendering")]
     copies: HashMap<u32, HashMap<u128, String>>,
-    /// Form and pattern copies already made, by source and matrix.
+    /// Pattern copies already made, by source and matrix.
+    #[cfg(feature = "rendering")]
     copy_names: HashMap<CopyKey, String>,
+    /// Form copies already made, by source, matrix and the state the form is
+    /// drawn under.
+    form_names: HashMap<(CopyKey, [u32; 9]), String>,
     /// Mesh copies already made, by source and matrix, as indices in the scope.
     #[cfg(feature = "rendering")]
     mesh_copies: HashMap<CopyKey, usize>,
@@ -473,7 +490,9 @@ impl<'a> RedactPass<'a> {
             scope: Scope::default(),
             #[cfg(feature = "rendering")]
             copies: HashMap::new(),
+            #[cfg(feature = "rendering")]
             copy_names: HashMap::new(),
+            form_names: HashMap::new(),
             #[cfg(feature = "rendering")]
             mesh_copies: HashMap::new(),
             originals: Vec::new(),
@@ -510,10 +529,18 @@ impl<'a> RedactPass<'a> {
 
     /// Starts the pass under `base` instead of the identity, as the content
     /// of a form placed on the page by that matrix; `active` are the forms
-    /// being redacted around it. The line style the form is drawn under
-    /// carries in with `style`.
-    fn starting(mut self, base: Matrix, active: Vec<ObjectRef>, style: &LineStyle) -> Self {
-        self.text = TextPass::new(self.regions, self.opts.edge_padding, self.fonts).with_ctm(base);
+    /// being redacted around it. The line style and the text state the form is
+    /// drawn under carry in with `style` and `text`.
+    fn starting(
+        mut self,
+        base: Matrix,
+        active: Vec<ObjectRef>,
+        style: &LineStyle,
+        text: &TextParameters,
+    ) -> Self {
+        self.text = TextPass::new(self.regions, self.opts.edge_padding, self.fonts)
+            .with_ctm(base)
+            .with_text(text);
         self.text.set_line_style(style);
         self.base = base;
         self.active = active;
@@ -652,12 +679,17 @@ impl<'a> RedactPass<'a> {
                 _ => {},
             }
             if let Operator::SetExtGState { dict_name } = &op {
-                match self.images.line_styles.get(dict_name.as_str()) {
-                    Some(Some(style)) => self.text.set_line_style(style),
+                match self.images.states.get(dict_name.as_str()) {
+                    Some(Some(state)) => {
+                        self.text.set_line_style(&state.line);
+                        if let Some((font, size)) = &state.font {
+                            self.text.select_font(font, *size);
+                        }
+                    },
                     _ => {
                         return Err(Error::Unsupported(format!(
                             "the ExtGState /{dict_name} cannot be read; refusing to redact a \
-                             page whose line style is unknown"
+                             page whose line style or font is unknown"
                         )))
                     },
                 }
@@ -983,8 +1015,28 @@ impl<'a> RedactPass<'a> {
                 Ok(Some(Decision::Dropped))
             },
             Classification::Straddle => {
-                let key = copy_key(source, &composed);
-                if let Some(shared) = self.copy_names.get(&key) {
+                let gs = self.text.gstate();
+                let style = LineStyle {
+                    lw: Some(gs.line_width),
+                    lj: Some(gs.line_join),
+                    ml: Some(gs.miter_limit),
+                    lc: Some(gs.line_cap),
+                };
+                let text = TextParameters::of(gs);
+                let [tc, tw, tz, tl, ts] = text.bits();
+                let state = [
+                    tc,
+                    tw,
+                    tz,
+                    tl,
+                    ts,
+                    gs.line_width.to_bits(),
+                    gs.miter_limit.to_bits(),
+                    u32::from(gs.line_join),
+                    u32::from(gs.line_cap),
+                ];
+                let key = (copy_key(source, &composed), state);
+                if let Some(shared) = self.form_names.get(&key) {
                     return Ok(Some(Decision::UsedAs(Operator::Do { name: shared.clone() })));
                 }
                 if self.active.contains(&source) {
@@ -997,18 +1049,11 @@ impl<'a> RedactPass<'a> {
                         "forms nest more than {MAX_FORM_DEPTH} deep; refusing to redact them"
                     )));
                 }
-                let gs = self.text.gstate();
-                let style = LineStyle {
-                    lw: Some(gs.line_width),
-                    lj: Some(gs.line_join),
-                    ml: Some(gs.miter_limit),
-                    lc: Some(gs.line_cap),
-                };
                 let mut active = self.active.clone();
                 active.push(source);
                 let inner = RedactPass::new(self.regions, self.opts, &*view.fonts, &view.resources)
                     .with_forms(loader)
-                    .starting(composed, active, &style)
+                    .starting(composed, active, &style, &text)
                     .run_form(loader.content(source)?, &mut std::io::sink())?;
                 if inner.is_unchanged() {
                     return Ok(None);
@@ -1020,12 +1065,13 @@ impl<'a> RedactPass<'a> {
                     note_original(&mut self.originals, *id);
                 }
                 let copy_name = self.fresh_name(name);
-                self.copy_names.insert(key, copy_name.clone());
+                self.form_names.insert(key, copy_name.clone());
                 self.scope.forms.push(FormCopy {
                     name: copy_name.clone(),
                     source,
                     ctm: composed,
                     style,
+                    text,
                     scope: inner.scope,
                 });
                 Ok(Some(Decision::UsedAs(Operator::Do { name: copy_name })))
@@ -1283,8 +1329,9 @@ impl<'a> RedactPass<'a> {
 
 fn unsupported_font() -> Error {
     Error::Unsupported(
-        "destructive text redaction of composite/Type0/unknown font content is not yet \
-         supported; refusing rather than risk leaving recoverable text"
+        "the page shows text in a font the engine cannot place glyph by glyph (a composite \
+         encoding, a Type 3 matrix or box, or a width it does not state); refusing rather than \
+         risk leaving recoverable text"
             .to_string(),
     )
 }

@@ -160,6 +160,10 @@ mod redact_random;
 #[cfg(feature = "rendering")]
 mod redact_save;
 #[cfg(feature = "rendering")]
+mod redact_text_random;
+#[cfg(feature = "rendering")]
+mod redact_text_state;
+#[cfg(feature = "rendering")]
 mod render_fit_crop;
 #[cfg(feature = "rendering")]
 mod render_gaps;

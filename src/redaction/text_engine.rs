@@ -5,8 +5,8 @@
 //! [`super::text_prune`] holds the *pure segmentation* logic over an
 //! abstract [`super::text_prune::Glyph`]. This module is the piece that
 //! reconstructs those glyphs from a real operator stream: it walks the
-//! operators with the shared [`GraphicsStateStack`] (DRY — same CTM
-//! machinery as the extractor), maintains the text state, computes each
+//! operators with the shared [`GraphicsStateStack`], whose text state and
+//! advances are the extractor's own, computes each
 //! glyph's page-space box via the ISO 32000-1:2008 §9.4.4 text-rendering
 //! matrix, prunes the run, and re-emits survivors with a fresh **absolute**
 //! `Tm` and no inter-glyph offsets (kills the Bland-2023 side channel).
@@ -30,7 +30,7 @@ use super::text_prune::{prune_run, Glyph, TextPruneResult};
 // ── pdf_manipulator patch: the codes each font showed or lost ──
 use std::collections::BTreeMap;
 // ── end pdf_manipulator patch ──
-use crate::content::graphics_state::{GraphicsStateStack, Matrix};
+use crate::content::graphics_state::{GraphicsState, GraphicsStateStack, Matrix};
 use crate::content::operators::{Operator, TextElement};
 use crate::geometry::Rect;
 
@@ -38,11 +38,24 @@ use crate::geometry::Rect;
 ///
 /// Implemented by the engine over the real `FontInfo` (T11/T12); a stub
 /// implementation drives the unit tests. All widths are in **glyph-space
-/// units** (thousandths of a text-space unit), the PDF `/Widths`
-/// convention (ISO 32000-1 §9.2.4).
+/// units**, the PDF `/Widths` convention (ISO 32000-1 §9.2.4).
 pub trait FontMetrics {
-    /// Advance width of `code` in the current font, in /1000 units.
-    fn width(&self, font: &str, code: u32) -> f32;
+    /// Advance width of `code` in the font, or `None` when the file states
+    /// none: what a show draws after such a glyph cannot be placed.
+    fn width(&self, font: &str, code: u32) -> Option<f32>;
+
+    /// What a width is multiplied by to reach text space: a thousandth, but in
+    /// a Type 3 font, whose `/FontMatrix` says it.
+    fn glyph_to_text(&self, _font: &str) -> f32 {
+        0.001
+    }
+
+    /// The box `code` may ink, in ems from its origin, when it advances
+    /// `advance` ems. `None` when nothing bounds it. A superset is safe, a box
+    /// too small under-redacts.
+    fn glyph_box(&self, _font: &str, _code: u32, advance: f32) -> Option<Rect> {
+        Some(em_box(advance))
+    }
 
     /// Split a show string into `(code, source_bytes)` pairs in order.
     ///
@@ -59,13 +72,6 @@ pub trait FontMetrics {
     /// apply, ISO 32000-1 §9.3.3). Default: ASCII space.
     fn is_word_space(&self, _font: &str, code: u32) -> bool {
         code == 32
-    }
-
-    /// Conservative glyph ascent/descent as fractions of the em
-    /// (text-space units). Default envelopes the standard Latin range
-    /// generously so a tall/low glyph never escapes the box.
-    fn ascent_descent(&self, _font: &str) -> (f32, f32) {
-        (1.0, -0.30)
     }
 
     /// Whether per-glyph boxes for `font` can be reconstructed reliably
@@ -147,6 +153,17 @@ fn font_id(name: &str) -> u32 {
     h
 }
 
+/// The box a glyph of an ordinary font may ink, in ems: its advance, and an
+/// envelope of ascent and descent generous enough that no tall or low glyph
+/// escapes it.
+pub fn em_box(advance: f32) -> Rect {
+    Rect::from_points(advance.min(0.0), -0.30, advance.max(0.0), 1.0)
+}
+
+/// The most ems a glyph of no stated width is taken to advance. Readers give
+/// such a glyph anything from nothing to the width in the font program.
+const UNSTATED_EMS: f32 = 2.0;
+
 /// Build the ISO 32000-1 §9.4.4 text-rendering matrix
 /// `[[Tfs·Th,0],[0,Tfs],[0,Trise]] × Tm × CTM` (row-vector convention,
 /// matching `Matrix::multiply`).
@@ -162,128 +179,57 @@ fn text_rendering_matrix(tfs: f32, th: f32, trise: f32, tm: &Matrix, ctm: &Matri
     params.multiply(tm).multiply(ctm)
 }
 
-/// Page-space box of a glyph occupying text-space `x ∈ [0, w0]`,
-/// `y ∈ [descent, ascent]` under `trm` (envelope of the 4 transformed
-/// corners — a conservative superset under rotation/shear).
-fn glyph_box(w0: f32, ascent: f32, descent: f32, trm: &Matrix) -> Rect {
-    let corners = [
-        trm.transform_point(0.0, descent),
-        trm.transform_point(w0, descent),
-        trm.transform_point(w0, ascent),
-        trm.transform_point(0.0, ascent),
-    ];
-    let mut x0 = f32::INFINITY;
-    let mut y0 = f32::INFINITY;
-    let mut x1 = f32::NEG_INFINITY;
-    let mut y1 = f32::NEG_INFINITY;
-    for p in corners {
-        x0 = x0.min(p.x);
-        y0 = y0.min(p.y);
-        x1 = x1.max(p.x);
-        y1 = y1.max(p.y);
-    }
-    Rect::from_points(x0, y0, x1, y1)
-}
-
-/// Minimal text state tracked between text-showing operators.
-#[derive(Clone)]
-struct TextState {
-    tm: Matrix,
-    tlm: Matrix,
-    tc: f32,
-    tw: f32,
-    th: f32,
-    tfs: f32,
-    trise: f32,
-    leading: f32,
-    font: String,
-}
-
-impl Default for TextState {
-    fn default() -> Self {
-        Self {
-            tm: Matrix::identity(),
-            tlm: Matrix::identity(),
-            tc: 0.0,
-            tw: 0.0,
-            th: 1.0,
-            tfs: 0.0,
-            trise: 0.0,
-            leading: 0.0,
-            font: String::new(),
-        }
-    }
-}
-
-/// Reconstruct glyph boxes for one show string and prune it against the
-/// page regions, advancing `ts.tm` per glyph (ISO 32000-1 §9.4.4). The
-/// `tj_adjust` is the pending `TJ` numeric (already /1000-scaled) applied
-/// before the *next* glyph; here per-string elements pass `0.0`.
-fn show_string(
-    bytes: &[u8],
-    ts: &mut TextState,
-    ctm: &Matrix,
-    fonts: &dyn FontMetrics,
-    regions: &RegionSet,
-    min_padding: f32,
-) -> TextPruneResult {
-    let fid = font_id(&ts.font);
-    let (ascent, descent) = fonts.ascent_descent(&ts.font);
-    let decoded = fonts.decode(&ts.font, bytes);
-    let mut glyphs: Vec<Glyph> = Vec::with_capacity(decoded.len());
-
-    for (code, src) in decoded {
-        let trm = text_rendering_matrix(ts.tfs, ts.th, ts.trise, &ts.tm, ctm);
-        let w0 = fonts.width(&ts.font, code) / 1000.0;
-        let bbox = glyph_box(w0, ascent, descent, &trm);
-        glyphs.push(Glyph {
-            bytes: src,
-            bbox,
-            render_matrix: [ts.tm.a, ts.tm.b, ts.tm.c, ts.tm.d, ts.tm.e, ts.tm.f],
-            code: (fid, code),
-        });
-        // Advance the text matrix: tx = ((w0 - 0) Tfs + Tc + Tw?) Th.
-        let tw = if fonts.is_word_space(&ts.font, code) {
-            ts.tw
-        } else {
-            0.0
-        };
-        let tx = (w0 * ts.tfs + ts.tc + tw) * ts.th;
-        ts.tm = Matrix {
-            a: 1.0,
-            b: 0.0,
-            c: 0.0,
-            d: 1.0,
-            e: tx,
-            f: 0.0,
-        }
-        .multiply(&ts.tm);
-    }
-    prune_run(&glyphs, regions, min_padding)
-}
-
-/// Emit the pruned survivors of one show as `BT`-context operators: each
-/// run gets an absolute `Tm` then a single `Tj` of its surviving bytes
-/// (no `TJ` deltas — kills the width/shift side channel, G2).
-fn emit_runs(out: &mut Vec<Operator>, res: &TextPruneResult) {
-    for run in &res.runs {
-        let [a, b, c, d, e, f] = run.anchor;
-        out.push(Operator::Tm { a, b, c, d, e, f });
-        out.push(Operator::Tj {
-            text: run.bytes.clone(),
-        });
-    }
-}
-
 // ── pdf_manipulator patch: the per-operator text decisions, shared by the redaction pass ──
+/// The parameters of the text state a content stream drawn from another one
+/// starts with. The font is not among them: its name means something in the
+/// outer stream's resources alone, so a stream that shows text before it
+/// selects a font refuses.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextParameters {
+    char_space: f32,
+    word_space: f32,
+    horizontal_scaling: f32,
+    leading: f32,
+    text_rise: f32,
+}
+
+impl TextParameters {
+    /// Those of `state`.
+    pub fn of(state: &GraphicsState) -> Self {
+        Self {
+            char_space: state.char_space,
+            word_space: state.word_space,
+            horizontal_scaling: state.horizontal_scaling,
+            leading: state.leading,
+            text_rise: state.text_rise,
+        }
+    }
+
+    /// The parameters as a key: equal keys place the glyphs of a stream alike.
+    pub fn bits(&self) -> [u32; 5] {
+        [self.char_space, self.word_space, self.horizontal_scaling, self.leading, self.text_rise]
+            .map(f32::to_bits)
+    }
+}
+
 /// The text decisions of one content stream, one operator at a time, so a
-/// caller can stream operators through them without holding the stream.
+/// caller can stream operators through them without holding the stream. The
+/// text state is the graphics state's own, saved by `q` and restored by `Q`.
 pub struct TextPass<'a> {
     regions: &'a RegionSet,
     min_padding: f32,
     fonts: &'a dyn FontMetrics,
     stack: GraphicsStateStack,
-    ts: TextState,
+    /// How far before the text matrix, along the baseline in text space, the
+    /// pen may be: what the glyphs of unstated width shown since the last
+    /// operator that sets the position were taken to advance.
+    slack: f32,
+    /// `slack` as each open `q` saved it.
+    saved_slack: Vec<f32>,
+    /// The written stream has the text matrix and text line matrix of the
+    /// source at this point. A show the pass rewrites ends that, and a show or
+    /// a line move after it is written so that it does not read them.
+    synced: bool,
     result: TextEngineResult,
 }
 
@@ -296,7 +242,9 @@ impl<'a> TextPass<'a> {
             min_padding,
             fonts,
             stack: GraphicsStateStack::new(),
-            ts: TextState::default(),
+            slack: 0.0,
+            saved_slack: Vec::new(),
+            synced: true,
             result: TextEngineResult::default(),
         }
     }
@@ -305,6 +253,17 @@ impl<'a> TextPass<'a> {
     /// read under the matrix that places the form on the page.
     pub fn with_ctm(mut self, ctm: Matrix) -> Self {
         self.stack.current_mut().ctm = ctm;
+        self
+    }
+
+    /// Starts the pass with the text state a form is drawn under.
+    pub fn with_text(mut self, text: &TextParameters) -> Self {
+        let state = self.stack.current_mut();
+        state.char_space = text.char_space;
+        state.word_space = text.word_space;
+        state.horizontal_scaling = text.horizontal_scaling;
+        state.leading = text.leading;
+        state.text_rise = text.text_rise;
         self
     }
 
@@ -317,13 +276,13 @@ impl<'a> TextPass<'a> {
     /// The composed CTM at the position the pass has read to, the frame the
     /// text engine tracks for its glyph boxes; an image `Do` at the same
     /// position is classified against the same matrix.
-    pub fn ctm(&self) -> crate::content::graphics_state::Matrix {
+    pub fn ctm(&self) -> Matrix {
         self.stack.current().ctm
     }
 
     /// The graphics state the pass is in: the stroke bound reads its line
     /// width, join and miter limit from here.
-    pub fn gstate(&self) -> &crate::content::graphics_state::GraphicsState {
+    pub fn gstate(&self) -> &GraphicsState {
         self.stack.current()
     }
 
@@ -345,16 +304,23 @@ impl<'a> TextPass<'a> {
         }
     }
 
+    /// Selects the font `name` of the pass's metrics at `size`, as `Tf` and
+    /// the `/Font` of an ExtGState do.
+    pub fn select_font(&mut self, name: &str, size: f32) {
+        let state = self.stack.current_mut();
+        state.font_name = Some(name.to_string());
+        state.font_size = size;
+    }
+
     /// Appends the rewritten form of `op` to `out`.
     ///
-    /// Non-text operators pass through unchanged; the graphics-state CTM and
-    /// the text state are tracked so every glyph's box is computed in page
-    /// space exactly per ISO 32000-1 §9.4.4. Each text show is replaced by
-    /// the absolute-re-anchored survivors (or nothing when fully redacted —
-    /// no compensating offset). `q`/`Q`/`cm` are never dropped.
+    /// Non-text operators pass through unchanged; the graphics state is
+    /// tracked so every glyph's box is computed in page space exactly per
+    /// ISO 32000-1 §9.4.4. A show that loses a glyph is replaced by its
+    /// survivors, each run at its own absolute `Tm` and with no offset that
+    /// could tell what stood between them; a show that loses none keeps its
+    /// bytes. `q`/`Q`/`cm` are never dropped.
     pub fn apply(&mut self, op: &Operator, out: &mut Vec<Operator>) {
-        let (regions, min_padding, fonts) = (self.regions, self.min_padding, self.fonts);
-        let (stack, ts, result) = (&mut self.stack, &mut self.ts, &mut self.result);
         match op {
             Operator::SaveState
             | Operator::RestoreState
@@ -362,205 +328,245 @@ impl<'a> TextPass<'a> {
             | Operator::SetLineWidth { .. }
             | Operator::SetLineJoin { .. }
             | Operator::SetMiterLimit { .. } => {
-                super::classify::apply_ctm(stack, op);
+                super::classify::apply_ctm(&mut self.stack, op);
+                match op {
+                    Operator::SaveState => self.saved_slack.push(self.slack),
+                    Operator::RestoreState => {
+                        self.slack = self.saved_slack.pop().unwrap_or(self.slack);
+                    },
+                    _ => {},
+                }
+                if matches!(op, Operator::SaveState | Operator::RestoreState) {
+                    // Inside a text object readers differ on whether `Q` gives
+                    // the matrices back, so nothing written relies on it.
+                    self.synced = false;
+                }
                 out.push(op.clone());
             },
-            Operator::BeginText => {
-                ts.tm = Matrix::identity();
-                ts.tlm = Matrix::identity();
-                out.push(op.clone());
-            },
-            Operator::EndText => out.push(op.clone()),
             Operator::Tf { font, size } => {
-                ts.font = font.clone();
-                ts.tfs = *size;
+                self.select_font(font, *size);
                 out.push(op.clone());
             },
-            Operator::Tc { char_space } => {
-                ts.tc = *char_space;
+            Operator::BeginText | Operator::Tm { .. } => {
+                self.stack.current_mut().apply_text(op);
+                self.slack = 0.0;
+                self.synced = true;
                 out.push(op.clone());
             },
-            Operator::Tw { word_space } => {
-                ts.tw = *word_space;
-                out.push(op.clone());
-            },
-            Operator::Tz { scale } => {
-                ts.th = *scale / 100.0;
-                out.push(op.clone());
-            },
-            Operator::TL { leading } => {
-                ts.leading = *leading;
-                out.push(op.clone());
-            },
-            Operator::Ts { rise } => {
-                ts.trise = *rise;
-                out.push(op.clone());
-            },
-            Operator::Td { tx, ty } => {
-                ts.tlm = Matrix {
-                    a: 1.0,
-                    b: 0.0,
-                    c: 0.0,
-                    d: 1.0,
-                    e: *tx,
-                    f: *ty,
-                }
-                .multiply(&ts.tlm);
-                ts.tm = ts.tlm;
-                out.push(op.clone());
-            },
-            Operator::TD { tx, ty } => {
-                ts.leading = -*ty;
-                ts.tlm = Matrix {
-                    a: 1.0,
-                    b: 0.0,
-                    c: 0.0,
-                    d: 1.0,
-                    e: *tx,
-                    f: *ty,
-                }
-                .multiply(&ts.tlm);
-                ts.tm = ts.tlm;
-                out.push(op.clone());
-            },
-            Operator::Tm { a, b, c, d, e, f } => {
-                let m = Matrix {
-                    a: *a,
-                    b: *b,
-                    c: *c,
-                    d: *d,
-                    e: *e,
-                    f: *f,
-                };
-                ts.tm = m;
-                ts.tlm = m;
-                out.push(op.clone());
-            },
-            Operator::TStar => {
-                ts.tlm = Matrix {
-                    a: 1.0,
-                    b: 0.0,
-                    c: 0.0,
-                    d: 1.0,
-                    e: 0.0,
-                    f: -ts.leading,
-                }
-                .multiply(&ts.tlm);
-                ts.tm = ts.tlm;
-                out.push(op.clone());
-            },
-            Operator::Tj { text } => {
-                if refuse_unsupported(fonts, &ts.font, regions, result, out, op) {
+            Operator::Td { .. } | Operator::TD { .. } | Operator::TStar => {
+                self.stack.current_mut().apply_text(op);
+                self.slack = 0.0;
+                if self.synced {
+                    out.push(op.clone());
                     return;
                 }
-                let ctm = stack.current().ctm;
-                let res = show_string(text, ts, &ctm, fonts, regions, min_padding);
-                account(result, &ts.font, text.len(), &res);
-                emit_runs(out, &res);
+                if matches!(op, Operator::TD { .. }) {
+                    out.push(Operator::TL { leading: self.stack.current().leading });
+                }
+                self.anchor(out);
+                self.synced = true;
             },
+            Operator::Tj { text } => self.show(op, &[Shown::Text(text)], out),
             Operator::Quote { text } => {
-                if refuse_unsupported(fonts, &ts.font, regions, result, out, op) {
-                    return;
-                }
-                // `'` = T* then show.
-                ts.tlm = Matrix {
-                    a: 1.0,
-                    b: 0.0,
-                    c: 0.0,
-                    d: 1.0,
-                    e: 0.0,
-                    f: -ts.leading,
-                }
-                .multiply(&ts.tlm);
-                ts.tm = ts.tlm;
-                let ctm = stack.current().ctm;
-                let res = show_string(text, ts, &ctm, fonts, regions, min_padding);
-                account(result, &ts.font, text.len(), &res);
-                emit_runs(out, &res);
+                self.stack.current_mut().next_line();
+                self.slack = 0.0;
+                self.show(op, &[Shown::Text(text)], out);
             },
-            Operator::DoubleQuote {
-                word_space,
-                char_space,
-                text,
-            } => {
-                if refuse_unsupported(fonts, &ts.font, regions, result, out, op) {
-                    return;
-                }
-                ts.tw = *word_space;
-                ts.tc = *char_space;
-                ts.tlm = Matrix {
-                    a: 1.0,
-                    b: 0.0,
-                    c: 0.0,
-                    d: 1.0,
-                    e: 0.0,
-                    f: -ts.leading,
-                }
-                .multiply(&ts.tlm);
-                ts.tm = ts.tlm;
-                let ctm = stack.current().ctm;
-                let res = show_string(text, ts, &ctm, fonts, regions, min_padding);
-                account(result, &ts.font, text.len(), &res);
-                emit_runs(out, &res);
+            Operator::DoubleQuote { word_space, char_space, text } => {
+                let state = self.stack.current_mut();
+                state.word_space = *word_space;
+                state.char_space = *char_space;
+                state.next_line();
+                self.slack = 0.0;
+                self.show(op, &[Shown::Text(text)], out);
             },
             Operator::TJ { array } => {
-                if refuse_unsupported(fonts, &ts.font, regions, result, out, op) {
-                    return;
-                }
-                // Concatenate the string elements (offsets are positional
-                // hints we deliberately discard on rewrite — G2). Per
-                // §9.4.4 a positive TJ number moves left by n/1000·Tfs·Th.
-                let ctm = stack.current().ctm;
-                let mut any_removed = false;
-                let mut tj_orig = 0usize;
-                let mut survived_runs = TextPruneResult::default();
-                for el in array {
-                    match el {
-                        TextElement::String(s) => {
-                            tj_orig += s.len();
-                            let r = show_string(s, ts, &ctm, fonts, regions, min_padding);
-                            if r.glyphs_removed > 0 {
-                                any_removed = true;
-                            }
-                            for c in &r.removed_codes {
-                                if !survived_runs.removed_codes.contains(c) {
-                                    survived_runs.removed_codes.push(*c);
-                                }
-                            }
-                            for c in &r.surviving_codes {
-                                if !survived_runs.surviving_codes.contains(c) {
-                                    survived_runs.surviving_codes.push(*c);
-                                }
-                            }
-                            survived_runs.glyphs_removed += r.glyphs_removed;
-                            survived_runs.runs.extend(r.runs);
-                        },
-                        TextElement::Offset(off) => {
-                            let dx = (-*off / 1000.0) * ts.tfs * ts.th;
-                            ts.tm = Matrix {
-                                a: 1.0,
-                                b: 0.0,
-                                c: 0.0,
-                                d: 1.0,
-                                e: dx,
-                                f: 0.0,
-                            }
-                            .multiply(&ts.tm);
-                        },
+                let shown: Vec<Shown> = array
+                    .iter()
+                    .map(|element| match element {
+                        TextElement::String(text) => Shown::Text(text),
+                        TextElement::Offset(offset) => Shown::Offset(*offset),
+                    })
+                    .collect();
+                self.show(op, &shown, out);
+            },
+            other => {
+                self.stack.current_mut().apply_text(other);
+                out.push(other.clone());
+            },
+        }
+    }
+
+    /// The `Tm` of the text matrix the pass is at.
+    fn anchor(&self, out: &mut Vec<Operator>) {
+        let Matrix { a, b, c, d, e, f } = self.stack.current().text_matrix;
+        out.push(Operator::Tm { a, b, c, d, e, f });
+    }
+
+    /// Decides the show `op`, whose strings and offsets are `shown`, from the
+    /// text matrix the pass is at: the start of the next line for `'` and `"`.
+    fn show(&mut self, op: &Operator, shown: &[Shown], out: &mut Vec<Operator>) {
+        let state = self.stack.current();
+        let start = state.text_matrix;
+        let placed = self.slack == 0.0;
+        let font = state.font_name.clone().unwrap_or_default();
+        if !self.regions.is_empty() && !self.fonts.can_prune(&font) {
+            return self.refuse(op, out);
+        }
+        let mut pruned = TextPruneResult::default();
+        let mut length = 0usize;
+        for element in shown {
+            match element {
+                Shown::Text(text) => {
+                    length += text.len();
+                    match self.prune(&font, text) {
+                        Some(part) => pruned.absorb(part),
+                        None => return self.refuse(op, out),
+                    }
+                },
+                Shown::Offset(offset) => {
+                    let state = self.stack.current_mut();
+                    let advance = state.offset_advance(*offset);
+                    state.advance_text_matrix(advance);
+                },
+            }
+        }
+        account(&mut self.result, &font, length, &pruned);
+        if pruned.glyphs_removed == 0 {
+            if !self.synced && !placed {
+                return self.refuse(op, out);
+            }
+            self.keep(op, start, out);
+            return;
+        }
+        // What survives after a glyph of unstated width cannot be anchored.
+        if self.slack != 0.0 && !pruned.runs.is_empty() {
+            return self.refuse(op, out);
+        }
+        if let Operator::DoubleQuote { word_space, char_space, .. } = op {
+            out.push(Operator::Tw { word_space: *word_space });
+            out.push(Operator::Tc { char_space: *char_space });
+        }
+        emit_runs(out, &pruned);
+        self.synced = false;
+    }
+
+    /// Writes the show `op` that loses no glyph and starts at the text matrix
+    /// `start`.
+    fn keep(&mut self, op: &Operator, start: Matrix, out: &mut Vec<Operator>) {
+        if self.synced {
+            out.push(op.clone());
+            return;
+        }
+        let Matrix { a, b, c, d, e, f } = start;
+        let anchor = Operator::Tm { a, b, c, d, e, f };
+        match op {
+            // A show that moves to its own line: the `Tm` is that move.
+            Operator::Quote { text } => {
+                out.push(anchor);
+                out.push(Operator::Tj { text: text.clone() });
+                self.synced = true;
+            },
+            Operator::DoubleQuote { word_space, char_space, text } => {
+                out.push(Operator::Tw { word_space: *word_space });
+                out.push(Operator::Tc { char_space: *char_space });
+                out.push(anchor);
+                out.push(Operator::Tj { text: text.clone() });
+                self.synced = true;
+            },
+            _ => {
+                out.push(anchor);
+                out.push(op.clone());
+            },
+        }
+    }
+
+    /// Fail-closed: a show whose glyphs cannot be placed. The show is written
+    /// as it is and the result flagged; the caller treats `unsupported_font`
+    /// as a hard refusal and discards the output, so the unredacted bytes are
+    /// never persisted.
+    fn refuse(&mut self, op: &Operator, out: &mut Vec<Operator>) {
+        self.result.unsupported_font = true;
+        out.push(op.clone());
+    }
+
+    /// Prunes one string against the regions, moving the text matrix over each
+    /// of its glyphs. `None` when a glyph cannot be placed: nothing bounds its
+    /// ink, or a region meets the stretch of the baseline its pen may be on.
+    fn prune(&mut self, font: &str, text: &[u8]) -> Option<TextPruneResult> {
+        let fonts = self.fonts;
+        let deciding = !self.regions.is_empty();
+        if deciding && !fonts.redaction_safe_show(font, text) {
+            return None;
+        }
+        let id = font_id(font);
+        let glyph_to_text = fonts.glyph_to_text(font);
+        let decoded = fonts.decode(font, text);
+        let mut glyphs: Vec<Glyph> = Vec::with_capacity(decoded.len());
+        let state = self.stack.current_mut();
+        let advance = state.show_advance(glyph_to_text);
+        for (code, bytes) in decoded {
+            let tm = state.text_matrix;
+            let stated = fonts.width(font, code);
+            let width = stated.unwrap_or(UNSTATED_EMS / glyph_to_text.abs());
+            let bbox = if deciding {
+                let rendering = text_rendering_matrix(
+                    state.font_size,
+                    state.horizontal_scaling / 100.0,
+                    state.text_rise,
+                    &tm,
+                    &state.ctm,
+                );
+                let ink = fonts.glyph_box(font, code, width * glyph_to_text)?;
+                let placed = super::classify::transform_bbox(&ink, &rendering);
+                if self.slack != 0.0 {
+                    let rendering = text_rendering_matrix(
+                        state.font_size,
+                        state.horizontal_scaling / 100.0,
+                        state.text_rise,
+                        &Matrix::translation(-self.slack, 0.0).multiply(&tm),
+                        &state.ctm,
+                    );
+                    let earliest = super::classify::transform_bbox(&ink, &rendering);
+                    if self.regions.any_intersects(&placed.union(&earliest), self.min_padding) {
+                        return None;
                     }
                 }
-                account(result, &ts.font, tj_orig, &survived_runs);
-                if any_removed {
-                    emit_runs(out, &survived_runs);
-                } else {
-                    // Nothing redacted in this TJ — emit it byte-identical
-                    // (perf + minimal diff; no side channel since nothing
-                    // was removed).
-                    out.push(op.clone());
-                }
-            },
-            other => out.push(other.clone()),
+                placed
+            } else {
+                Rect::from_points(0.0, 0.0, 0.0, 0.0)
+            };
+            glyphs.push(Glyph {
+                bytes,
+                bbox,
+                render_matrix: [tm.a, tm.b, tm.c, tm.d, tm.e, tm.f],
+                code: (id, code),
+            });
+            state.advance_text_matrix(advance.horizontal(width, fonts.is_word_space(font, code)));
+            if stated.is_none() {
+                self.slack += advance.glyph(width);
+            }
         }
+        Some(prune_run(&glyphs, self.regions, self.min_padding))
+    }
+}
+
+/// A part of a show: a string, or a number of a `TJ` array.
+enum Shown<'a> {
+    Text(&'a [u8]),
+    Offset(f32),
+}
+
+/// Emit the pruned survivors of one show as `BT`-context operators: each
+/// run gets an absolute `Tm` then a single `Tj` of its surviving bytes
+/// (no `TJ` deltas — kills the width/shift side channel, G2).
+fn emit_runs(out: &mut Vec<Operator>, res: &TextPruneResult) {
+    for run in &res.runs {
+        let [a, b, c, d, e, f] = run.anchor;
+        out.push(Operator::Tm { a, b, c, d, e, f });
+        out.push(Operator::Tj {
+            text: run.bytes.clone(),
+        });
     }
 }
 
@@ -584,55 +590,6 @@ fn redact_text_stream(
     }
 }
 // ── end pdf_manipulator patch ──
-
-/// Fail-closed guard: a show with a non-simple (composite/Type0/unknown)
-/// font while regions exist cannot be pruned reliably. Flag the result
-/// as unsupported and emit the show **unchanged** (the caller treats
-/// `unsupported_font` as a hard refusal and discards the output, so the
-/// unredacted bytes are never persisted — feature plan §9 risk 6).
-/// Returns `true` when refused (caller should skip normal handling).
-fn refuse_unsupported(
-    fonts: &dyn FontMetrics,
-    font: &str,
-    regions: &RegionSet,
-    result: &mut TextEngineResult,
-    out: &mut Vec<Operator>,
-    op: &Operator,
-) -> bool {
-    if regions.is_empty() {
-        return false;
-    }
-    // Refuse a font whose glyphs cannot be pruned reliably, OR a show whose
-    // bytes do not align to the font's code length (a malformed multi-byte
-    // string we must not risk mis-decoding). Either way emit the show
-    // unchanged and flag the hard refusal.
-    let aligned = show_strings(op)
-        .iter()
-        .all(|s| fonts.redaction_safe_show(font, s));
-    if !fonts.can_prune(font) || !aligned {
-        result.unsupported_font = true;
-        out.push(op.clone());
-        return true;
-    }
-    false
-}
-
-/// The raw show-string payload(s) carried by a text-showing operator, in
-/// order. Non-show operators yield an empty list.
-fn show_strings(op: &Operator) -> Vec<&[u8]> {
-    match op {
-        Operator::Tj { text } | Operator::Quote { text } => vec![text.as_slice()],
-        Operator::DoubleQuote { text, .. } => vec![text.as_slice()],
-        Operator::TJ { array } => array
-            .iter()
-            .filter_map(|el| match el {
-                TextElement::String(s) => Some(s.as_slice()),
-                TextElement::Offset(_) => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
-}
 
 /// Accumulate one show's prune result. `orig_len` is the original
 /// show-string payload byte count; removed bytes = `orig_len` minus the
@@ -668,16 +625,16 @@ mod tests {
     /// Fixed-pitch stub: every code is 500/1000 em wide, simple 1-byte.
     struct Stub;
     impl FontMetrics for Stub {
-        fn width(&self, _f: &str, _c: u32) -> f32 {
-            500.0
+        fn width(&self, _f: &str, _c: u32) -> Option<f32> {
+            Some(500.0)
         }
     }
 
     /// Composite-font stub: reports every font as non-simple.
     struct CompositeStub;
     impl FontMetrics for CompositeStub {
-        fn width(&self, _f: &str, _c: u32) -> f32 {
-            500.0
+        fn width(&self, _f: &str, _c: u32) -> Option<f32> {
+            Some(500.0)
         }
         fn is_simple(&self, _f: &str) -> bool {
             false
@@ -690,8 +647,8 @@ mod tests {
     /// multi-byte pruning is testable in isolation.
     struct IdentityHStub;
     impl FontMetrics for IdentityHStub {
-        fn width(&self, _f: &str, _c: u32) -> f32 {
-            1000.0
+        fn width(&self, _f: &str, _c: u32) -> Option<f32> {
+            Some(1000.0)
         }
         fn is_simple(&self, _f: &str) -> bool {
             false

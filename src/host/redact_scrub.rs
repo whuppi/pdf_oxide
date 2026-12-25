@@ -17,6 +17,7 @@ use crate::error::{Error, Result};
 use crate::fonts::cmap::parse_tounicode_cmap;
 use crate::host::content::{InlineImages, Operators};
 use crate::host::page_prune::PagePrune;
+use crate::host::redact_fonts::{is_state_font_key, state_font_key, state_fonts};
 use crate::object::{Object, ObjectRef};
 use crate::redaction::font_scrub::{scrub_font, CodeSet, FontCodes, FontScrubInput};
 use crate::redaction::text_engine::{FontMetrics, TextPass};
@@ -151,9 +152,15 @@ impl Reader<'_> {
     }
 }
 
-/// The fonts of `resources` by resource name.
+/// The fonts of `resources` by resource name, and those its ExtGStates set by
+/// [`state_font_key`].
+///
+/// [`state_font_key`]: crate::host::redact_fonts::state_font_key
 fn font_entries(source: &PdfDocument, resources: &Object) -> Result<HashMap<String, FontEntry>> {
-    let mut out = HashMap::new();
+    let mut out: HashMap<String, FontEntry> = state_fonts(source, resources)
+        .into_iter()
+        .map(|set| (state_font_key(&set.state), FontEntry::Reference(set.font)))
+        .collect();
     let Some(fonts) = resources.as_dict().and_then(|d| d.get("Font")) else {
         return Ok(out);
     };
@@ -226,7 +233,11 @@ impl Counter<'_> {
             matches!(entry, FontEntry::Reference(r) if self.states.contains_key(&r.id))
         });
         let xobjects = xobject_refs(self.source, resources)?;
-        let metrics = DocumentEditor::font_metrics_of(self.source, resources, None)?;
+        let metrics = DocumentEditor::font_metrics_of(self.source, resources, None, false)?;
+        let sizes: HashMap<String, f32> = state_fonts(self.source, resources)
+            .into_iter()
+            .map(|set| (set.state, set.size))
+            .collect();
         let none = RegionSet::new(0);
         let mut pass = TextPass::new(&none, 0.0, &metrics);
         let mut scratch = Vec::new();
@@ -245,12 +256,24 @@ impl Counter<'_> {
                 }
             }
             if planned {
+                if let Operator::SetExtGState { dict_name } = &op {
+                    if let Some(size) = sizes.get(dict_name.as_str()) {
+                        pass.select_font(&state_font_key(dict_name), *size);
+                    }
+                }
                 scratch.clear();
                 pass.apply(&op, &mut scratch);
             }
         }
         if !intact || !ops.damage().is_clean() {
             return self.give_up(resources);
+        }
+        // A form that shows text before it selects a font shows it in the
+        // font of whatever draws it, which this walk does not follow.
+        if pass.result().fonts.contains_key("") {
+            for state in self.states.values_mut() {
+                state.uncountable = true;
+            }
         }
         for (name, codes) in &pass.result().fonts {
             crate::cancel::poll()?;
@@ -1108,6 +1131,11 @@ impl DocumentEditor {
             scrub.fonts_scrubbed += 1;
         }
         for (key, name, entry) in names {
+            // The copy of a font an ExtGState sets has no `/Font` entry to take:
+            // the state goes on naming the original, which other content shows.
+            if is_state_font_key(&name) {
+                continue;
+            }
             if let FontEntry::Reference(r) = entry {
                 if let Some(copy) = copies.get(&r.id) {
                     scrub

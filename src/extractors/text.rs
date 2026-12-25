@@ -6071,45 +6071,14 @@ impl<'doc> TextExtractor<'doc> {
                     self.flush_tj_span_buffer()?;
                 }
 
-                let state = self.state_stack.current_mut();
-                state.text_matrix = Matrix { a, b, c, d, e, f };
-                state.text_line_matrix = state.text_matrix;
+                self.state_stack
+                    .current_mut()
+                    .apply_text(&Operator::Tm { a, b, c, d, e, f });
             },
-            Operator::Td { tx, ty } => {
+            Operator::Td { .. } | Operator::TD { .. } | Operator::TStar => {
                 // Flush Tj buffer before changing text position
                 self.flush_tj_span_buffer()?;
-                let state = self.state_stack.current_mut();
-                // Per ISO 32000-1:2008 §9.4.2, Table 108:
-                // Tlm_new = T(tx,ty) × Tlm_old
-                // The translation is in text-line space, so it must be
-                // pre-multiplied to be scaled by the existing Tlm transform.
-                let tm = Matrix::translation(tx, ty);
-                state.text_line_matrix = tm.multiply(&state.text_line_matrix);
-                state.text_matrix = state.text_line_matrix;
-            },
-            Operator::TD { tx, ty } => {
-                // Flush Tj buffer before changing text position
-                self.flush_tj_span_buffer()?;
-
-                // TD is like Td but also sets leading
-                let state = self.state_stack.current_mut();
-                state.leading = -ty;
-                // Per ISO 32000-1:2008 §9.4.2: Tlm_new = T(tx,ty) × Tlm_old
-                let tm = Matrix::translation(tx, ty);
-                state.text_line_matrix = tm.multiply(&state.text_line_matrix);
-                state.text_matrix = state.text_line_matrix;
-            },
-            Operator::TStar => {
-                // Flush Tj buffer before moving to next line
-                self.flush_tj_span_buffer()?;
-
-                // Move to start of next line (using leading)
-                let leading = self.state_stack.current().leading;
-                let state = self.state_stack.current_mut();
-                // Per ISO 32000-1:2008 §9.4.2: Tlm_new = T(0,-TL) × Tlm_old
-                let tm = Matrix::translation(0.0, -leading);
-                state.text_line_matrix = tm.multiply(&state.text_line_matrix);
-                state.text_matrix = state.text_line_matrix;
+                self.state_stack.current_mut().apply_text(&op);
             },
 
             // Text showing operators
@@ -6399,14 +6368,7 @@ impl<'doc> TextExtractor<'doc> {
                 // Flush any pending span buffer before line break
                 self.flush_tj_span_buffer()?;
 
-                let leading = self.state_stack.current().leading;
-                {
-                    let state = self.state_stack.current_mut();
-                    // Per ISO 32000-1:2008 §9.4.2: Tlm_new = T(0,-TL) × Tlm_old
-                    let tm = Matrix::translation(0.0, -leading);
-                    state.text_line_matrix = tm.multiply(&state.text_line_matrix);
-                    state.text_matrix = state.text_line_matrix;
-                }
+                self.state_stack.current_mut().next_line();
 
                 if self.extract_spans {
                     if self.tj_span_buffer.is_none() {
@@ -6434,11 +6396,7 @@ impl<'doc> TextExtractor<'doc> {
                     let state = self.state_stack.current_mut();
                     state.word_space = word_space;
                     state.char_space = char_space;
-                    let leading = state.leading;
-                    // Per ISO 32000-1:2008 §9.4.2: Tlm_new = T(0,-TL) × Tlm_old
-                    let tm = Matrix::translation(0.0, -leading);
-                    state.text_line_matrix = tm.multiply(&state.text_line_matrix);
-                    state.text_matrix = state.text_line_matrix;
+                    state.next_line();
                 }
 
                 if self.extract_spans {
@@ -6456,23 +6414,13 @@ impl<'doc> TextExtractor<'doc> {
             },
 
             // Text state parameters
-            Operator::Tc { char_space } => {
-                self.state_stack.current_mut().char_space = char_space;
-            },
-            Operator::Tw { word_space } => {
-                self.state_stack.current_mut().word_space = word_space;
-            },
-            Operator::Tz { scale } => {
-                self.state_stack.current_mut().horizontal_scaling = scale;
-            },
-            Operator::TL { leading } => {
-                self.state_stack.current_mut().leading = leading;
-            },
-            Operator::Ts { rise } => {
-                self.state_stack.current_mut().text_rise = rise;
-            },
-            Operator::Tr { render } => {
-                self.state_stack.current_mut().render_mode = render;
+            Operator::Tc { .. }
+            | Operator::Tw { .. }
+            | Operator::Tz { .. }
+            | Operator::TL { .. }
+            | Operator::Ts { .. }
+            | Operator::Tr { .. } => {
+                self.state_stack.current_mut().apply_text(&op);
             },
 
             // Graphics state operators
@@ -7122,9 +7070,7 @@ impl<'doc> TextExtractor<'doc> {
             // "At the beginning of a text object, Tm and Tlm shall be
             // initialized to the identity matrix."
             Operator::BeginText => {
-                let state = self.state_stack.current_mut();
-                state.text_matrix = Matrix::identity();
-                state.text_line_matrix = Matrix::identity();
+                self.state_stack.current_mut().apply_text(&op);
             },
             Operator::EndText => {
                 // Flush any pending text buffer at end of text object
@@ -8718,9 +8664,6 @@ impl<'doc> TextExtractor<'doc> {
     fn advance_position_for_string(&mut self, text: &[u8]) -> Result<f32> {
         let state = self.state_stack.current();
         let font_size = state.font_size;
-        let horizontal_scaling = state.horizontal_scaling;
-        let char_space = state.char_space;
-        let word_space = state.word_space;
         let wmode = state.text_wmode;
 
         let font = self.cached_current_font.as_deref();
@@ -8732,10 +8675,7 @@ impl<'doc> TextExtractor<'doc> {
         // Assumes FontMatrix[1] = 0 (no glyph-axis rotation), which holds for all
         // standard fonts and virtually all Type3 fonts encountered in practice.
         let font_matrix_a = font.map(|f| f.font_matrix_a).unwrap_or(0.001);
-        let fs_factor = font_size * font_matrix_a;
-        let hs_factor = horizontal_scaling / 100.0;
-        let cs_hs = char_space * hs_factor;
-        let ws_hs = word_space * hs_factor;
+        let advance = state.show_advance(font_matrix_a);
 
         let total_width = if let Some(font) = font {
             if font.subtype != "Type0" {
@@ -8743,11 +8683,7 @@ impl<'doc> TextExtractor<'doc> {
                 let width_table = font.get_byte_to_width_table();
                 let mut w_sum = 0.0f32;
                 for &byte in text {
-                    let mut w = width_table[byte as usize] * fs_factor * hs_factor;
-                    w += cs_hs;
-                    if byte == 0x20 {
-                        w += ws_hs;
-                    }
+                    let w = advance.horizontal(width_table[byte as usize], byte == 0x20);
                     w_sum += w;
                 }
                 w_sum
@@ -8757,17 +8693,13 @@ impl<'doc> TextExtractor<'doc> {
                 // codespace, not hardcoded to 2. Per ISO 32000-1:2008 §9.7.6.2.
                 let mut w_sum = 0.0f32;
                 for (cid, nbytes) in TextCharIter::new(text, Some(font)) {
-                    let mut w = font.get_glyph_width(cid) * fs_factor * hs_factor;
-                    w += cs_hs;
                     // Per ISO 32000-1:2008 §9.3.3: Tw applies ONLY to the
                     // single-byte character code 32, never to the byte value 32
                     // inside a multi-byte code. `TextCharIter` yields the raw
                     // code plus its byte width, so gate on a single-byte 32 — a
                     // 2-byte CID #32 (0x0020) in an Identity-H/CJK font must not
                     // take Tw (it would over-advance and mis-position the run).
-                    if nbytes == 1 && cid == 32 {
-                        w += ws_hs;
-                    }
+                    let w = advance.horizontal(font.get_glyph_width(cid), nbytes == 1 && cid == 32);
                     w_sum += w;
                 }
                 w_sum
@@ -8783,19 +8715,15 @@ impl<'doc> TextExtractor<'doc> {
                 let mut w_sum = 0.0f32;
                 for (cid, nbytes) in TextCharIter::new(text, Some(font)) {
                     let w1y = font.get_vertical_metrics(cid).w1y;
-                    let mut w = w1y * fs_factor;
-                    w += char_space;
-                    if nbytes == 1 && cid == 32 {
-                        w += word_space;
-                    }
+                    let w = advance.vertical(w1y, nbytes == 1 && cid == 32);
                     w_sum += w;
                 }
                 w_sum
             }
         } else {
             // No font: use default width
-            let default_w = 500.0 * fs_factor * hs_factor + cs_hs;
-            let space_w = default_w + ws_hs;
+            let default_w = advance.horizontal(500.0, false);
+            let space_w = advance.horizontal(500.0, true);
             let mut w_sum = 0.0f32;
             for &byte in text {
                 w_sum += if byte == 0x20 { space_w } else { default_w };
@@ -8825,9 +8753,6 @@ impl<'doc> TextExtractor<'doc> {
 
         let state = self.state_stack.current();
         let font_size = state.font_size;
-        let horizontal_scaling = state.horizontal_scaling;
-        let char_space = state.char_space;
-        let word_space = state.word_space;
         let wmode = state.text_wmode;
 
         // Disjoint field borrows: cached_current_font (immutable) + tj_span_buffer (mutable)
@@ -8838,10 +8763,7 @@ impl<'doc> TextExtractor<'doc> {
         // Assumes FontMatrix[1] = 0 (no glyph-axis rotation), which holds for all
         // standard fonts and virtually all Type3 fonts encountered in practice.
         let font_matrix_a = font.map(|f| f.font_matrix_a).unwrap_or(0.001);
-        let fs_factor = font_size * font_matrix_a;
-        let hs_factor = horizontal_scaling / 100.0;
-        let cs_hs = char_space * hs_factor;
-        let ws_hs = word_space * hs_factor;
+        let advance = state.show_advance(font_matrix_a);
         // Safety: tj_span_buffer is always initialized via begin_text_object()
         let buffer = self
             .tj_span_buffer
@@ -8866,11 +8788,7 @@ impl<'doc> TextExtractor<'doc> {
                                 let width_table = font.get_byte_to_width_table();
                                 let mut w_sum = 0.0f32;
                                 for &byte in text {
-                                    let mut w = width_table[byte as usize] * fs_factor * hs_factor;
-                                    w += cs_hs;
-                                    if byte == 0x20 {
-                                        w += ws_hs;
-                                    }
+                                    let w = advance.horizontal(width_table[byte as usize], byte == 0x20);
                                     w_sum += w;
                                 }
                                 let char_count = decoded.chars().count();
@@ -8923,11 +8841,7 @@ impl<'doc> TextExtractor<'doc> {
                         }
                     }
                     // Width calculation
-                    let mut w = width_table[byte as usize] * fs_factor * hs_factor;
-                    w += cs_hs;
-                    if byte == 0x20 {
-                        w += ws_hs;
-                    }
+                    let w = advance.horizontal(width_table[byte as usize], byte == 0x20);
                     w_sum += w;
                     // Track per-character advance widths
                     // Count the characters this code produced, not the bytes.
@@ -8962,14 +8876,10 @@ impl<'doc> TextExtractor<'doc> {
                 buffer.append(text)?;
                 let mut w_sum = 0.0f32;
                 for (char_code, nbytes) in TextCharIter::new(text, Some(font)) {
-                    let mut w = font.get_glyph_width(char_code) * fs_factor * hs_factor;
-                    w += cs_hs;
                     // Per ISO 32000-1:2008 §9.3.3: Tw applies only to the
                     // single-byte character code 32 — a 2-byte CID 32 inside
                     // an Identity-H/CJK font must not take Tw.
-                    if nbytes == 1 && char_code == 32 {
-                        w += ws_hs;
-                    }
+                    let w = advance.horizontal(font.get_glyph_width(char_code), nbytes == 1 && char_code == 32);
                     w_sum += w;
                     buffer.char_widths.push(w);
                 }
@@ -8985,13 +8895,9 @@ impl<'doc> TextExtractor<'doc> {
                 let mut w_sum = 0.0f32;
                 for (char_code, nbytes) in TextCharIter::new(text, Some(font)) {
                     let w1y = font.get_vertical_metrics(char_code).w1y;
-                    let mut w = w1y * fs_factor;
-                    w += char_space;
                     // Per ISO 32000-1:2008 §9.3.3: Tw applies only to the
                     // single-byte character code 32.
-                    if nbytes == 1 && char_code == 32 {
-                        w += word_space;
-                    }
+                    let w = advance.vertical(w1y, nbytes == 1 && char_code == 32);
                     w_sum += w;
                     buffer.char_widths.push(w);
                 }
@@ -9000,8 +8906,8 @@ impl<'doc> TextExtractor<'doc> {
         } else {
             // No font: decode as ASCII + use default widths
             buffer.append(text)?;
-            let default_w = 500.0 * fs_factor * hs_factor + cs_hs;
-            let space_w = default_w + ws_hs;
+            let default_w = advance.horizontal(500.0, false);
+            let space_w = advance.horizontal(500.0, true);
             let mut w_sum = 0.0f32;
             for &byte in text {
                 let w = if byte == 0x20 { space_w } else { default_w };
@@ -9034,9 +8940,6 @@ impl<'doc> TextExtractor<'doc> {
 
         let state = self.state_stack.current();
         let font_size = state.font_size;
-        let horizontal_scaling = state.horizontal_scaling;
-        let char_space = state.char_space;
-        let word_space = state.word_space;
         let wmode = state.text_wmode;
 
         let font = self.cached_current_font.as_deref();
@@ -9046,10 +8949,7 @@ impl<'doc> TextExtractor<'doc> {
         // Assumes FontMatrix[1] = 0 (no glyph-axis rotation), which holds for all
         // standard fonts and virtually all Type3 fonts encountered in practice.
         let font_matrix_a = font.map(|f| f.font_matrix_a).unwrap_or(0.001);
-        let fs_factor = font_size * font_matrix_a;
-        let hs_factor = horizontal_scaling / 100.0;
-        let cs_hs = char_space * hs_factor;
-        let ws_hs = word_space * hs_factor;
+        let advance = state.show_advance(font_matrix_a);
 
         let total_width = if let Some(font) = font {
             if font.subtype != "Type0" {
@@ -9078,11 +8978,7 @@ impl<'doc> TextExtractor<'doc> {
                                 let width_table = font.get_byte_to_width_table();
                                 let mut w_sum = 0.0f32;
                                 for &byte in text {
-                                    let mut w = width_table[byte as usize] * fs_factor * hs_factor;
-                                    w += cs_hs;
-                                    if byte == 0x20 {
-                                        w += ws_hs;
-                                    }
+                                    let w = advance.horizontal(width_table[byte as usize], byte == 0x20);
                                     w_sum += w;
                                 }
                                 let char_count = decoded.chars().count();
@@ -9144,11 +9040,7 @@ impl<'doc> TextExtractor<'doc> {
                             }
                         }
                     }
-                    let mut w = width_table[byte as usize] * fs_factor * hs_factor;
-                    w += cs_hs;
-                    if byte == 0x20 {
-                        w += ws_hs;
-                    }
+                    let w = advance.horizontal(width_table[byte as usize], byte == 0x20);
                     w_sum += w;
                     // Count the characters this code produced, not the bytes.
                     // `unicode` is a `String`, so its `len()` is a byte count:
@@ -9185,11 +9077,7 @@ impl<'doc> TextExtractor<'doc> {
                 // codespace range (§9.7.5).
                 let mut w_sum = 0.0f32;
                 for (cid, nbytes) in TextCharIter::new(text, Some(font)) {
-                    let mut w = font.get_glyph_width(cid) * fs_factor * hs_factor;
-                    w += cs_hs;
-                    if nbytes == 1 && cid == 32 {
-                        w += ws_hs;
-                    }
+                    let w = advance.horizontal(font.get_glyph_width(cid), nbytes == 1 && cid == 32);
                     w_sum += w;
                     buffer.char_widths.push(w);
                 }
@@ -9204,11 +9092,7 @@ impl<'doc> TextExtractor<'doc> {
                 let mut w_sum = 0.0f32;
                 for (cid, nbytes) in TextCharIter::new(text, Some(font)) {
                     let w1y = font.get_vertical_metrics(cid).w1y;
-                    let mut w = w1y * fs_factor;
-                    w += char_space;
-                    if nbytes == 1 && cid == 32 {
-                        w += word_space;
-                    }
+                    let w = advance.vertical(w1y, nbytes == 1 && cid == 32);
                     w_sum += w;
                     buffer.char_widths.push(w);
                 }
@@ -9216,8 +9100,8 @@ impl<'doc> TextExtractor<'doc> {
             }
         } else {
             buffer.append(text)?;
-            let default_w = 500.0 * fs_factor * hs_factor + cs_hs;
-            let space_w = default_w + ws_hs;
+            let default_w = advance.horizontal(500.0, false);
+            let space_w = advance.horizontal(500.0, true);
             let mut w_sum = 0.0f32;
             for &byte in text {
                 let w = if byte == 0x20 { space_w } else { default_w };
@@ -9382,17 +9266,7 @@ impl<'doc> TextExtractor<'doc> {
     /// not apply in vertical mode. The matrix-side axis-swap lives in
     /// `advance_text_matrix`.
     fn advance_position_for_offset(&mut self, offset: f32) -> Result<()> {
-        let state = self.state_stack.current();
-        let font_size = state.font_size;
-        let horizontal_scaling = state.horizontal_scaling;
-        let wmode = state.text_wmode;
-
-        let tx = if wmode == 0 {
-            -offset / 1000.0 * font_size * horizontal_scaling / 100.0
-        } else {
-            -offset / 1000.0 * font_size
-        };
-
+        let tx = self.state_stack.current().offset_advance(offset);
         self.state_stack.current_mut().advance_text_matrix(tx);
 
         Ok(())
@@ -9412,12 +9286,7 @@ impl<'doc> TextExtractor<'doc> {
         let Some(last) = buffer.char_widths.last_mut() else {
             return;
         };
-        let state = self.state_stack.current();
-        let adv = if state.text_wmode == 0 {
-            -offset / 1000.0 * state.font_size * state.horizontal_scaling / 100.0
-        } else {
-            -offset / 1000.0 * state.font_size
-        };
+        let adv = self.state_stack.current().offset_advance(offset);
         *last += adv;
         buffer.accumulated_width += adv;
     }
@@ -9647,9 +9516,6 @@ impl<'doc> TextExtractor<'doc> {
         // Get current state values
         let state = self.state_stack.current();
         let font_size = state.font_size;
-        let horizontal_scaling = state.horizontal_scaling;
-        let char_space = state.char_space;
-        let word_space = state.word_space;
         let fill_color_rgb = state.fill_color_rgb;
         let ctm = state.ctm;
         let wmode = state.text_wmode;
@@ -9694,9 +9560,8 @@ impl<'doc> TextExtractor<'doc> {
             // Assumes FontMatrix[1] = 0 (no glyph-axis rotation), which holds for all
             // standard fonts and virtually all Type3 fonts encountered in practice.
             let font_matrix_a = font.map(|f| f.font_matrix_a).unwrap_or(0.001);
-            let fs_factor = font_size * font_matrix_a;
-            let hs_factor = horizontal_scaling / 100.0;
-            let glyph_width_user_space = glyph_width_font_units * fs_factor * hs_factor;
+            let advance = state.show_advance(font_matrix_a);
+            let glyph_width_user_space = advance.glyph(glyph_width_font_units);
 
             // Advance along the active writing axis per ISO 32000-1 §9.4.4:
             //   horizontal: tx = (w0 * Tfs + Tc + Tw) * Th
@@ -9708,18 +9573,12 @@ impl<'doc> TextExtractor<'doc> {
             // happens to be 32.
             let ws_applies = char_code == 32 && nbytes == 1;
             let mut tx = if wmode == 0 {
-                glyph_width_user_space
-                    + char_space * hs_factor
-                    + if ws_applies {
-                        word_space * hs_factor
-                    } else {
-                        0.0
-                    }
+                advance.horizontal(glyph_width_font_units, ws_applies)
             } else {
                 let w1y = font
                     .map(|f| f.get_vertical_metrics(char_code).w1y)
                     .unwrap_or(crate::fonts::VerticalMetrics::SPEC_DEFAULT.w1y);
-                w1y * fs_factor + char_space + if ws_applies { word_space } else { 0.0 }
+                advance.vertical(w1y, ws_applies)
             };
 
             // For TextChar, we use the device-space width

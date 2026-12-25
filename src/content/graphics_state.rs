@@ -3,6 +3,7 @@
 //! This module provides the graphics state machine that tracks transformations,
 //! text positioning, colors, and other parameters as operators are executed.
 
+use crate::content::operators::Operator;
 use crate::geometry::Point;
 
 /// A 2D transformation matrix.
@@ -206,6 +207,50 @@ impl Default for Matrix {
         Self::identity()
     }
 }
+
+// ── pdf_manipulator patch: the text operators and the glyph advance, once for every reader ──
+/// The displacement of the glyphs of one show, from
+/// [`GraphicsState::show_advance`].
+#[derive(Debug, Clone, Copy)]
+pub struct ShowAdvance {
+    size: f32,
+    stretch: f32,
+    char_space: f32,
+    word_space: f32,
+    vertical_char_space: f32,
+    vertical_word_space: f32,
+}
+
+impl ShowAdvance {
+    /// The width of a glyph alone, without the spacing.
+    #[inline]
+    pub fn glyph(&self, width: f32) -> f32 {
+        width * self.size * self.stretch
+    }
+
+    /// `(w0 × Tfs + Tc + Tw) × Th`; `word_space` for the single-byte code 32.
+    #[inline]
+    pub fn horizontal(&self, width: f32, word_space: bool) -> f32 {
+        let mut advance = self.glyph(width);
+        advance += self.char_space;
+        if word_space {
+            advance += self.word_space;
+        }
+        advance
+    }
+
+    /// `w1y × Tfs + Tc + Tw`: the horizontal scaling does not touch it.
+    #[inline]
+    pub fn vertical(&self, w1y: f32, word_space: bool) -> f32 {
+        let mut advance = w1y * self.size;
+        advance += self.vertical_char_space;
+        if word_space {
+            advance += self.vertical_word_space;
+        }
+        advance
+    }
+}
+// ── end pdf_manipulator patch ──
 
 /// Graphics state parameters.
 ///
@@ -475,6 +520,76 @@ impl GraphicsState {
         self.text_matrix.f += df;
         (de, df)
     }
+
+    // ── pdf_manipulator patch: the text operators and the glyph advance, once for every reader ──
+    /// Applies a text state or text positioning operator (`Tc` `Tw` `Tz` `TL`
+    /// `Ts` `Tr`, `BT`, `Td` `TD` `Tm` `T*`) and says whether `op` is one.
+    /// `Tf` is not: the writing mode it sets is the font's to tell.
+    pub fn apply_text(&mut self, op: &Operator) -> bool {
+        match op {
+            Operator::Tc { char_space } => self.char_space = *char_space,
+            Operator::Tw { word_space } => self.word_space = *word_space,
+            Operator::Tz { scale } => self.horizontal_scaling = *scale,
+            Operator::TL { leading } => self.leading = *leading,
+            Operator::Ts { rise } => self.text_rise = *rise,
+            Operator::Tr { render } => self.render_mode = *render,
+            Operator::BeginText => {
+                self.text_matrix = Matrix::identity();
+                self.text_line_matrix = Matrix::identity();
+            },
+            Operator::Td { tx, ty } => self.move_line(*tx, *ty),
+            Operator::TD { tx, ty } => {
+                self.leading = -*ty;
+                self.move_line(*tx, *ty);
+            },
+            Operator::Tm { a, b, c, d, e, f } => {
+                self.text_matrix = Matrix { a: *a, b: *b, c: *c, d: *d, e: *e, f: *f };
+                self.text_line_matrix = self.text_matrix;
+            },
+            Operator::TStar => self.next_line(),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Moves to the start of the next line, as `T*`, `'` and `"` do.
+    pub fn next_line(&mut self) {
+        self.move_line(0.0, -self.leading);
+    }
+
+    /// `Tlm := T(tx, ty) × Tlm`, `Tm := Tlm`.
+    fn move_line(&mut self, tx: f32, ty: f32) {
+        self.text_line_matrix = Matrix::translation(tx, ty).multiply(&self.text_line_matrix);
+        self.text_matrix = self.text_line_matrix;
+    }
+
+    /// How far each glyph shown in this state moves the pen, in a font whose
+    /// widths `glyph_to_text` maps to text space: 0.001, or the horizontal
+    /// scale of a Type 3 font's `/FontMatrix`.
+    #[inline]
+    pub fn show_advance(&self, glyph_to_text: f32) -> ShowAdvance {
+        let stretch = self.horizontal_scaling / 100.0;
+        ShowAdvance {
+            size: self.font_size * glyph_to_text,
+            stretch,
+            char_space: self.char_space * stretch,
+            word_space: self.word_space * stretch,
+            vertical_char_space: self.char_space,
+            vertical_word_space: self.word_space,
+        }
+    }
+
+    /// How far the number `offset` of a `TJ` array moves the pen along the
+    /// writing axis.
+    #[inline]
+    pub fn offset_advance(&self, offset: f32) -> f32 {
+        if self.text_wmode == 0 {
+            -offset / 1000.0 * self.font_size * self.horizontal_scaling / 100.0
+        } else {
+            -offset / 1000.0 * self.font_size
+        }
+    }
+    // ── end pdf_manipulator patch ──
 
     /// Check if the current line style is dashed (not solid).
     ///

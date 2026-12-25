@@ -3052,6 +3052,42 @@ impl FontInfo {
         self.default_width
     }
 
+    // ── pdf_manipulator patch: the width the file gives a code, never a guess ──
+    /// The width the file gives `char_code`, or `None` when it gives none and
+    /// [`Self::get_glyph_width`] answers with a typical one: the entry of
+    /// `/Widths` or `/W`, the `/DW` of a CID font (1000 when it is left out),
+    /// or the metrics of a standard font.
+    pub(crate) fn stated_width(&self, char_code: u16) -> Option<f32> {
+        if self.subtype == "Type0" {
+            let listed = self.cid_widths.as_ref().and_then(|widths| widths.get(&char_code));
+            return Some(listed.copied().unwrap_or(self.cid_default_width));
+        }
+        if let Some(widths) = &self.widths {
+            let index = u32::from(char_code).checked_sub(self.first_char?);
+            if let Some(width) = index.and_then(|index| widths.get(index as usize)) {
+                return Some(*width);
+            }
+        }
+        if self.is_zapf() {
+            return self.get_standard_font_width(char_code);
+        }
+        // The standard metrics are looked up by the code of the character, and
+        // `/Differences` may put the glyph of another one here.
+        let code = match u8::try_from(char_code).ok().and_then(|code| self.diff_glyph_names.get(&code)) {
+            Some(name) => {
+                let named = glyph_name_to_unicode(name)?;
+                if u32::from(named) == u32::from(char_code) || named.is_ascii() {
+                    u16::try_from(u32::from(named)).ok()?
+                } else {
+                    return None;
+                }
+            },
+            None => char_code,
+        };
+        self.get_standard_font_width(code)
+    }
+    // ── end pdf_manipulator patch ──
+
     /// The mark a `/Differences` glyph name of ZapfDingbats puts at `char_code`.
     /// Whether this font is ZapfDingbats: asked for every glyph, so it is
     /// answered from the memoized classification.

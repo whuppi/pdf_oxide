@@ -1,29 +1,72 @@
 //! Font metrics for the redaction pass: glyph widths and encodings come from
-//! the page's own `FontInfo`, the same source the text extractor reads, so the
-//! redactor's geometry cannot diverge from extraction.
+//! the page's own `FontInfo`, the same source the text extractor reads, and
+//! the text state and advances from the graphics state both keep, so the
+//! redactor's geometry cannot diverge from extraction. They part in one place:
+//! where the file states no width the extractor guesses one, and the redactor
+//! says it does not know.
 
 use super::text_engine::FontMetrics;
+use crate::content::graphics_state::Matrix;
 use crate::fonts::{Encoding, FontInfo};
+use crate::geometry::Rect;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 // ── pdf_manipulator patch: the font metrics the redaction pass reads ──
 
-/// [`FontMetrics`] over the real per-page `FontInfo` map (resource name
-/// → font). The single source of glyph widths is `FontInfo`
-/// (`get_glyph_width`) — the *same* metric the text extractor uses, so
-/// the redactor's geometry cannot diverge from extraction (DRY; feature
-/// plan §9 risk 1). An unknown font, or any composite/Type0 font, is
+/// A font as the redaction pass places its glyphs.
+#[derive(Clone)]
+pub struct ShownFont {
+    /// The font the text extractor reads.
+    pub info: Arc<FontInfo>,
+    /// The descriptor's `/MissingWidth`, when it states one.
+    pub missing_width: Option<f32>,
+    /// The glyph geometry of a Type 3 font.
+    pub type3: Option<Type3Glyphs>,
+}
+
+/// The glyph geometry of a Type 3 font, whose glyph space is its own.
+#[derive(Clone)]
+pub struct Type3Glyphs {
+    /// The font's `/FontMatrix`: glyph space to text space.
+    pub matrix: Matrix,
+    /// The font's `/FontBBox` in glyph space, `None` when it states no area.
+    pub font_box: Option<Rect>,
+    /// By code, the box in glyph space the glyph's `d1` declares.
+    pub code_boxes: HashMap<u8, Rect>,
+}
+
+impl Type3Glyphs {
+    /// The box of `code` in glyph space. Along the baseline it is the glyph's
+    /// own, since the font's box would take in the neighbours of every glyph;
+    /// across it the font's box joins it, so a declared box that is too low
+    /// hides no ink.
+    fn glyph_box(&self, code: u32) -> Option<Rect> {
+        let own = u8::try_from(code).ok().and_then(|code| self.code_boxes.get(&code));
+        match (own, &self.font_box) {
+            (Some(own), Some(font)) => Some(Rect::from_points(
+                own.left(),
+                own.top().min(font.top()),
+                own.right(),
+                own.bottom().max(font.bottom()),
+            )),
+            (Some(only), None) | (None, Some(only)) => Some(*only),
+            (None, None) => None,
+        }
+    }
+}
+
+/// [`FontMetrics`] over a page's fonts (resource name → font). An unknown
+/// font, or any composite/Type0 font but the horizontal identity one, is
 /// reported non-simple so the engine refuses rather than under-redacts.
 #[derive(Clone)]
 pub struct FontInfoMetrics {
-    fonts: HashMap<String, Arc<FontInfo>>,
+    fonts: HashMap<String, ShownFont>,
 }
 
 impl FontInfoMetrics {
-    /// Build from a page's resolved `/Font` resources (resource name
-    /// → parsed [`FontInfo`]).
-    pub fn new(fonts: HashMap<String, Arc<FontInfo>>) -> Self {
+    /// Build from the fonts of a content stream's resources, by resource name.
+    pub fn new(fonts: HashMap<String, ShownFont>) -> Self {
         Self { fonts }
     }
 
@@ -38,28 +81,46 @@ impl FontInfoMetrics {
     /// custom CMaps (their code lengths and code→CID mapping are not
     /// reconstructable here), so those stay fail-closed.
     fn is_identity_h(&self, font: &str) -> bool {
-        self.fonts.get(font).is_some_and(|fi| {
-            fi.subtype == "Type0" && matches!(fi.encoding, Encoding::Identity) && fi.wmode == 0
+        self.fonts.get(font).is_some_and(|font| {
+            font.info.subtype == "Type0"
+                && matches!(font.info.encoding, Encoding::Identity)
+                && font.info.wmode == 0
         })
     }
 }
 
 impl FontMetrics for FontInfoMetrics {
-    fn width(&self, font: &str, code: u32) -> f32 {
-        match self.fonts.get(font) {
-            // `get_glyph_width` returns /1000 glyph-space units.
-            Some(fi) => fi.get_glyph_width(code.min(u32::from(u16::MAX)) as u16),
-            // Unknown font: full-em over-estimate (the show is refused
-            // anyway via `is_simple`, but never under-size a box).
-            None => 1000.0,
-        }
+    fn width(&self, font: &str, code: u32) -> Option<f32> {
+        let font = self.fonts.get(font)?;
+        let code = u16::try_from(code).ok()?;
+        font.info.stated_width(code).or(font.missing_width)
+    }
+
+    fn glyph_to_text(&self, font: &str) -> f32 {
+        self.fonts
+            .get(font)
+            .and_then(|font| font.type3.as_ref())
+            .map_or(0.001, |glyphs| glyphs.matrix.a)
+    }
+
+    fn glyph_box(&self, font: &str, code: u32, advance: f32) -> Option<Rect> {
+        let Some(glyphs) = self.fonts.get(font).and_then(|font| font.type3.as_ref()) else {
+            return Some(super::text_engine::em_box(advance));
+        };
+        let ink = super::classify::transform_bbox(&glyphs.glyph_box(code)?, &glyphs.matrix);
+        Some(Rect::from_points(
+            ink.left().min(advance).min(0.0),
+            ink.top(),
+            ink.right().max(advance).max(0.0),
+            ink.bottom(),
+        ))
     }
 
     fn is_simple(&self, font: &str) -> bool {
         // Only single-byte simple fonts have a reliable byte→code→width
         // path here. Type0/CID and unknown ⇒ refuse (fail closed).
         match self.fonts.get(font) {
-            Some(fi) => fi.subtype != "Type0",
+            Some(font) => font.info.subtype != "Type0",
             None => false,
         }
     }

@@ -11,8 +11,8 @@ use crate::redaction::{RedactionOptions, RedactionRegion, RedactionReport, Regio
 struct Stub;
 
 impl FontMetrics for Stub {
-    fn width(&self, _font: &str, _code: u32) -> f32 {
-        500.0
+    fn width(&self, _font: &str, _code: u32) -> Option<f32> {
+        Some(500.0)
     }
 }
 
@@ -20,8 +20,8 @@ impl FontMetrics for Stub {
 struct Composite;
 
 impl FontMetrics for Composite {
-    fn width(&self, _font: &str, _code: u32) -> f32 {
-        500.0
+    fn width(&self, _font: &str, _code: u32) -> Option<f32> {
+        Some(500.0)
     }
 
     fn is_simple(&self, _font: &str) -> bool {

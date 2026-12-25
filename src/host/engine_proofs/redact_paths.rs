@@ -10,7 +10,7 @@ use crate::error::Result;
 use crate::geometry::Rect;
 use crate::host::content::{Mode, Operators};
 use crate::redaction::text_engine::FontMetrics;
-use crate::redaction::transform::{ImageResources, LineStyle, RedactPass};
+use crate::redaction::transform::{ImageResources, LineStyle, RedactPass, StateEntries};
 use crate::redaction::{RedactionOptions, RedactionRegion, RedactionReport, RegionSet};
 
 /// Tolerance for a point that lies on the cut, after the writer's six decimals.
@@ -20,8 +20,8 @@ const EPS: f32 = 1e-3;
 struct NoFont;
 
 impl FontMetrics for NoFont {
-    fn width(&self, _font: &str, _code: u32) -> f32 {
-        0.0
+    fn width(&self, _font: &str, _code: u32) -> Option<f32> {
+        Some(0.0)
     }
 }
 
@@ -217,13 +217,11 @@ fn clip_straddling_region_is_cut() {
 #[test]
 fn ext_gstate_line_width_sets_the_stroke_reach() {
     let mut images = ImageResources::none();
-    images.line_styles.insert(
+    images.states.insert(
         "GS1".to_string(),
-        Some(LineStyle {
-            lw: Some(4.0),
-            lj: None,
-            ml: None,
-            lc: None,
+        Some(StateEntries {
+            line: LineStyle { lw: Some(4.0), lj: None, ml: None, lc: None },
+            font: None,
         }),
     );
     let content = b"/GS1 gs 0 161 m 300 161 l S\n";
@@ -249,7 +247,7 @@ fn ext_gstate_line_width_sets_the_stroke_reach() {
 #[test]
 fn unreadable_ext_gstate_refuses() {
     let mut images = ImageResources::none();
-    images.line_styles.insert("GS1".to_string(), None);
+    images.states.insert("GS1".to_string(), None);
     assert!(redact_with(b"/GS1 gs 0 0 m 1 1 l S\n", 0.0, 0.0, 5.0, 5.0, &images).is_err());
     assert!(redact(b"/GS2 gs 0 0 m 1 1 l S\n", 0.0, 0.0, 5.0, 5.0).is_err());
 }

@@ -876,7 +876,7 @@ impl crate::redaction::transform::FormLoader for DocForms<'_> {
             matrix,
             bbox: Rect::from_points(b[0].min(b[2]), b[1].min(b[3]), b[0].max(b[2]), b[1].max(b[3])),
             resources: DocumentEditor::image_resources_of(self.source, &resources, None)?,
-            fonts: Box::new(DocumentEditor::font_metrics_of(self.source, &resources, self.flat)?),
+            fonts: Box::new(DocumentEditor::font_metrics_of(self.source, &resources, self.flat, true)?),
         })
     }
 
@@ -4877,9 +4877,9 @@ impl DocumentEditor {
             };
             patterns.insert(name.clone(), MeshPattern { reference, matrix, mesh });
         }
-        let mut line_styles = std::collections::HashMap::new();
+        let mut states = std::collections::HashMap::new();
         for (name, value) in &entries("ExtGState")? {
-            line_styles.insert(name.clone(), Self::line_style_of(source, value));
+            states.insert(name.clone(), Self::state_entries_of(source, name, value));
         }
         let mut mcids = std::collections::HashMap::new();
         let mut properties = std::collections::HashMap::new();
@@ -4908,49 +4908,71 @@ impl DocumentEditor {
             forms,
             meshes,
             patterns,
-            line_styles,
+            states,
             mcids,
             properties,
         })
     }
 
-    /// The metrics of the fonts `resources` name, by resource name. A font
-    /// that cannot be read is left out, so a show in it refuses.
+    /// The metrics of the fonts `resources` name, by resource name, and those
+    /// its ExtGStates set, by [`redact_fonts::state_font_key`]. A font that
+    /// cannot be read is left out, so a show in it refuses. `boxes` as in
+    /// [`redact_fonts::shown_font`].
+    ///
+    /// [`redact_fonts::state_font_key`]: crate::host::redact_fonts::state_font_key
+    /// [`redact_fonts::shown_font`]: crate::host::redact_fonts::shown_font
     fn font_metrics_of(
         source: &PdfDocument,
         resources: &Object,
         flat: Option<&FlatPage>,
+        boxes: bool,
     ) -> Result<crate::redaction::FontInfoMetrics> {
-        let mut map: HashMap<String, std::sync::Arc<crate::fonts::FontInfo>> = HashMap::new();
-        if let Some(res_dict) = resources.as_dict() {
-            if let Some(font_obj) = res_dict.get("Font") {
-                let font_dict_obj = match font_obj.as_reference() {
-                    Some(r) => source.load_object(r)?,
-                    None => font_obj.clone(),
-                };
-                if let Some(font_dict) = font_dict_obj.as_dict() {
-                    for (name, val) in font_dict {
-                        let resolved = match val.as_reference() {
-                            Some(r) => match flat.and_then(|flat| flat.extra(r.id)) {
-                                Some(extra) => flat.map_or_else(
-                                    || extra.clone(),
-                                    |flat| flat.inline_extras(extra, 8),
-                                ),
-                                None => match source.load_object(r) {
-                                    Ok(o) => o,
-                                    Err(_) => continue,
-                                },
-                            },
-                            None => val.clone(),
-                        };
-                        if let Ok(fi) = crate::fonts::FontInfo::from_dict(&resolved, source) {
-                            map.insert(name.clone(), std::sync::Arc::new(fi));
-                        }
-                    }
-                }
+        use crate::host::redact_fonts::{shown_font, state_font_key, state_fonts};
+        let mut named: Vec<(String, Object)> = Vec::new();
+        if let Some(fonts) = resources.as_dict().and_then(|d| d.get("Font")) {
+            let fonts = match fonts.as_reference() {
+                Some(r) => source.load_object(r)?,
+                None => fonts.clone(),
+            };
+            for (name, font) in fonts.as_dict().into_iter().flatten() {
+                named.push((name.clone(), font.clone()));
+            }
+        }
+        for set in state_fonts(source, resources) {
+            named.push((state_font_key(&set.state), Object::Reference(set.font)));
+        }
+        let mut map = HashMap::new();
+        for (name, font) in named {
+            let resolved = match font.as_reference() {
+                Some(r) => match flat.and_then(|flat| Some((flat, flat.extra(r.id)?))) {
+                    Some((flat, extra)) => flat.inline_extras(extra, 8),
+                    None => match source.load_object(r) {
+                        Ok(object) => object,
+                        Err(_) => continue,
+                    },
+                },
+                None => font,
+            };
+            if let Some(shown) = shown_font(source, &resolved, boxes) {
+                map.insert(name, shown);
             }
         }
         Ok(crate::redaction::FontInfoMetrics::new(map))
+    }
+
+    /// What the redaction pass reads of the ExtGState `value`, named `name`;
+    /// `None` when any of it cannot be read.
+    fn state_entries_of(
+        source: &PdfDocument,
+        name: &str,
+        value: &Object,
+    ) -> Option<crate::redaction::transform::StateEntries> {
+        let state = source.resolve_object(value).ok()?;
+        let font = crate::host::redact_fonts::state_font(source, state.as_dict()?).ok()?;
+        Some(crate::redaction::transform::StateEntries {
+            line: Self::line_style_of(source, &state)?,
+            font: font.map(|(_, size)| (crate::host::redact_fonts::state_font_key(name), size)),
+        })
     }
 
     /// The `/LW`, `/LJ`, `/ML` and `/LC` entries of an ExtGState; `None` when
@@ -12418,7 +12440,7 @@ impl DocumentEditor {
         // No resources ⇒ empty map ⇒ the engine reports unknown fonts
         // non-simple and *refuses* (fail closed, never under-redact).
         let resources = Self::inherited_resources(&self.source, source_page)?;
-        Self::font_metrics_of(&self.source, &resources, None)
+        Self::font_metrics_of(&self.source, &resources, None, true)
     }
 
     /// Destructively apply every queued redaction (programmatic

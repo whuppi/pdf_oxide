@@ -19,8 +19,8 @@ use crate::redaction::{RedactionOptions, RedactionRegion, RegionSet};
 struct Stub;
 
 impl FontMetrics for Stub {
-    fn width(&self, _font: &str, _code: u32) -> f32 {
-        500.0
+    fn width(&self, _font: &str, _code: u32) -> Option<f32> {
+        Some(500.0)
     }
 }
 

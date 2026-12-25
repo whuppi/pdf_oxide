@@ -33,6 +33,7 @@ pub mod engine_state;
 /// Per-op dispatch units (entry + handler + linker anchor).
 pub mod ops;
 pub(crate) mod page_prune;
+pub(crate) mod redact_fonts;
 pub(crate) mod sanitize_objects;
 #[cfg(feature = "rendering")]
 pub(crate) mod chunked;
