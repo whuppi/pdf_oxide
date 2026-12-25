@@ -27,6 +27,7 @@ use std::collections::{HashMap, HashSet};
 use crate::cancel::CancelCheck;
 use crate::document::PdfDocument;
 use crate::error::Result;
+use crate::host::font_subset::CodeSet;
 use crate::object::{Object, ObjectRef};
 
 type Dictionary = HashMap<String, Object>;
@@ -67,6 +68,8 @@ pub(crate) enum Key {
 pub(crate) enum Edit {
     Remove(&'static str),
     Set(&'static str, Object),
+    /// Sets an entry whose name the document chose.
+    Put(String, Object),
 }
 
 /// Where a dictionary is: the indirect object it is stored in, and the steps
@@ -144,9 +147,9 @@ pub(super) struct Walk<'a> {
     /// The fonts a content shows glyphs with (a rendering mode other than 3),
     /// wherever it is drawn from: each once.
     pub shown: Vec<ShownFont>,
-    /// Where each font of `shown` is, so one that is shown again is not noted
-    /// again.
-    shown_at: HashSet<Place>,
+    /// Where each font of `shown` is, and its index there, so one that is shown
+    /// again is not noted again.
+    shown_at: HashMap<Place, usize>,
 }
 
 /// Which font a `ShownFont` is: the place its dictionary is, or, for one with
@@ -173,20 +176,32 @@ fn read_by_embedding(font: &Object) -> String {
 pub(crate) struct ShownFont {
     pub id: Option<ObjectRef>,
     pub object: Object,
+    /// Where the dictionary is written.
+    pub at: Loc,
+    /// The one-byte codes shown with it, as a simple font reads them.
+    pub codes: CodeSet,
 }
 
 impl<'a> Walk<'a> {
     /// Notes a font a content shows glyphs with.
-    pub fn note_shown(&mut self, node: &Node) {
+    pub fn note_shown<'t>(&mut self, node: &Node, strings: impl Iterator<Item = &'t [u8]>) {
         let place = match node.at.root {
             Some(root) => Place::At(root, node.at.path.clone()),
             None => Place::Like(read_by_embedding(&node.object)),
         };
-        if !self.shown_at.insert(place) {
-            return;
+        let at = match self.shown_at.get(&place) {
+            Some(&at) => at,
+            None => {
+                let id = node.at.root.filter(|_| node.at.path.is_empty());
+                self.shown.push(ShownFont { id, object: node.object.clone(), at: node.at.clone(), codes: [0; 4] });
+                self.shown_at.insert(place, self.shown.len() - 1);
+                self.shown.len() - 1
+            },
+        };
+        let codes = &mut self.shown[at].codes;
+        for &code in strings.flatten() {
+            codes[usize::from(code >> 6)] |= 1 << (code & 63);
         }
-        let id = node.at.root.filter(|_| node.at.path.is_empty());
-        self.shown.push(ShownFont { id, object: node.object.clone() });
     }
 
     pub fn raise(&mut self, kind: IssueKind, clause: &'static str, message: String, patch: Option<Patch>) {
@@ -283,7 +298,7 @@ pub(crate) fn check(document: &mut PdfDocument, cancel: &CancelCheck, part1: boo
         model_bytes: 0,
         rendered: HashMap::new(),
         shown: Vec::new(),
-        shown_at: HashSet::new(),
+        shown_at: HashMap::new(),
     };
     content::pages(&mut walk)?;
     Ok(Found { issues: walk.issues, shown: walk.shown })
@@ -323,6 +338,9 @@ pub(crate) fn apply(editor: &mut crate::editor::DocumentEditor, patch: &Patch) -
             },
             Edit::Set(key, value) => {
                 dict.insert((*key).to_string(), value.clone());
+            },
+            Edit::Put(key, value) => {
+                dict.insert(key.clone(), value.clone());
             },
         }
     }

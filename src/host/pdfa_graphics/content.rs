@@ -377,7 +377,7 @@ impl Walk<'_> {
         self.paint(ctx, state, fill, stroke);
         if state.render != 3 {
             if let Some(node) = &state.font_node {
-                self.note_shown(node);
+                self.note_shown(node, strings.iter().map(|text| text.as_ref()));
             }
         }
         if self.part1 && state.render != 3 {
