@@ -1,7 +1,7 @@
 //! The advances of the standard text fonts for the characters above ASCII, from
 //! Adobe's Core 14 AFM files (the `WX` of each glyph, by the character its name
-//! stands for). A file may name one of these fonts without `/Widths`, and a
-//! redaction must know where the text after an accented letter stands.
+//! stands for). A file may name one of these fonts without `/Widths`, and the
+//! text after an accented letter stands where these put it.
 
 /// Character, then thousandths of an em in Helvetica, Helvetica-Bold,
 /// Times-Roman, Times-Bold, Times-Italic and Times-BoldItalic, by character.

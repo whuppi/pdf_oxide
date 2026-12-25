@@ -3053,11 +3053,12 @@ impl FontInfo {
                 }
             }
         }
-        // For standard 14 fonts without /Widths, use built-in metrics
-        if let Some(w) = self.get_standard_font_width(char_code) {
-            return w;
+        // ── pdf_manipulator patch: one width for a code, whoever asks ──
+        match u8::try_from(char_code) {
+            Ok(byte) if self.subtype != "Type0" => self.get_byte_to_width_table()[usize::from(byte)],
+            _ => self.default_width,
         }
-        self.default_width
+        // ── end pdf_manipulator patch ──
     }
 
     // ── pdf_manipulator patch: the width the file gives a code, never a guess ──
@@ -3076,28 +3077,7 @@ impl FontInfo {
                 return Some(*width);
             }
         }
-        if self.is_zapf() {
-            return self.get_standard_font_width(char_code);
-        }
-        // The standard metrics are looked up by the character: `/Differences` may
-        // put any glyph at a code.
-        let byte = u8::try_from(char_code).ok()?;
-        let shown = match (self.diff_glyph_names.get(&byte), &self.encoding) {
-            (Some(name), _) => Some(glyph_name_to_unicode(name)?),
-            (None, Encoding::Standard(encoding)) => {
-                standard_encoding_lookup(encoding, byte).and_then(|text| text.chars().next())
-            },
-            (None, Encoding::Custom(map)) => map.get(&byte).copied(),
-            (None, Encoding::Identity) => None,
-        };
-        match shown {
-            Some(c) if c.is_ascii() => self.get_standard_font_width(c as u16),
-            Some(c) => {
-                let name = self.base_font.split_once('+').map_or(&*self.base_font, |(_, name)| name);
-                super::standard_widths::above_ascii(name, c)
-            },
-            None => self.get_standard_font_width(char_code),
-        }
+        self.get_standard_font_width(char_code)
     }
     // ── end pdf_manipulator patch ──
 
@@ -3145,90 +3125,31 @@ impl FontInfo {
         // this runs once per glyph — so it is resolved once and memoized.
         let std14 = (*self.std14_memo.get_or_init(|| self.classify_std14()))?;
         let is_bold = std14.is_bold;
+        // ── pdf_manipulator patch: the metrics are the character's, not the code's ──
+        // An encoding or `/Differences` may put any glyph at a code, and the
+        // metrics belong to the glyph.
+        let byte = u8::try_from(char_code).ok()?;
+        let shown = match (self.diff_glyph_names.get(&byte), &self.encoding) {
+            (Some(name), _) => Some(glyph_name_to_unicode(name)?),
+            (None, Encoding::Standard(encoding)) => {
+                standard_encoding_lookup(encoding, byte).and_then(|text| text.chars().next())
+            },
+            (None, Encoding::Custom(map)) => map.get(&byte).copied(),
+            (None, Encoding::Identity) => None,
+        };
         if std14.is_courier {
             return Some(600.0); // Monospace
         }
-        let is_times = std14.is_times;
-        let code = char_code as u8;
-        if let Some(w) = self.winansi_punctuation_width(std14, is_times, is_bold, code) {
-            return Some(w);
-        }
-        self.std14_width(std14, is_times, is_bold, code)
-    }
-
-    /// Standard-14 widths for the WinAnsi punctuation above ASCII.
-    ///
-    /// The per-family tables in [`Self::std14_width`] run from 32 to 126 and
-    /// return `None` past that, so an en dash (150) or em dash (151) falls
-    /// through to the generic `default_width` of 550/1000 em. Helvetica advances
-    /// an em dash by a full em, so a caption reading
-    /// `TABLE 66.01-11(5)-COORDINATES` measured 3.648 pt narrower than its ink
-    /// — 3.600 from the em dash, 0.048 from the en dash — and the span ended
-    /// short of the run beside it.
-    ///
-    /// ISO 32000-1:2008 §9.6.2.2 (docs/spec/pdf.md:17706) has the reader supply
-    /// the metrics when a Standard-14 dictionary omits `/Widths`; §9.4.4
-    /// (:17433) then spends them on the text matrix. Annex D.2 gives the code
-    /// for each glyph. Values are the Adobe Core-14 AFM advances — the same
-    /// argument `5d711c2e` made for completing these tables across ASCII.
-    ///
-    /// WinAnsiEncoding names these glyphs at these codes. StandardEncoding is
-    /// admitted because Annex D.2 leaves 128..=159 unused there, so a byte in
-    /// that range against a Standard-14 font is a producer writing CP1252 and
-    /// the decoder already reads it that way. MacRomanEncoding *does* define
-    /// that range and keeps the previous behaviour, as does any `/Differences`.
-    fn winansi_punctuation_width(
-        &self,
-        std14: Std14Flags,
-        is_times: bool,
-        is_bold: bool,
-        code: u8,
-    ) -> Option<f32> {
-        // The two encodings put these glyphs at different codes, so which
-        // encoding is named decides which codes mean what. Annex D.2 lists
-        // both: WinAnsi has the em dash at 151, StandardEncoding at 208.
-        let is_italic = std14.is_italic || std14.is_bold_italic;
-        let endash = if is_times { 500.0 } else { 556.0 };
-        let emdash = if is_times && is_italic && !is_bold {
-            889.0
-        } else {
-            1000.0
+        let ascii = match shown {
+            Some(c) if !c.is_ascii() => {
+                let name = self.base_font.split_once('+').map_or(&*self.base_font, |(_, name)| name);
+                return super::standard_widths::above_ascii(name, c);
+            },
+            Some(c) => c as u8,
+            None => byte,
         };
-        let ellipsis = emdash;
-        let quotedbl = match (is_times, is_bold, is_italic) {
-            (true, false, true) => 556.0,
-            (true, true, true) => 500.0,
-            (true, _, _) => 444.0,
-            (false, true, _) => 500.0,
-            (false, false, _) => 333.0,
-        };
-        let quotesingle = if is_times {
-            333.0
-        } else if is_bold {
-            278.0
-        } else {
-            222.0
-        };
-        let Encoding::Standard(name) = &self.encoding else {
-            return None;
-        };
-        Some(match (name.as_str(), code) {
-            // WinAnsiEncoding: the CP1252 punctuation block.
-            ("WinAnsiEncoding", 150) => endash,
-            ("WinAnsiEncoding", 151) => emdash,
-            ("WinAnsiEncoding", 133) => ellipsis,
-            ("WinAnsiEncoding", 149) => 350.0,
-            ("WinAnsiEncoding", 145 | 146) => quotesingle,
-            ("WinAnsiEncoding", 147 | 148) => quotedbl,
-            // StandardEncoding places the same glyphs elsewhere entirely.
-            ("StandardEncoding", 177) => endash,
-            ("StandardEncoding", 208) => emdash,
-            ("StandardEncoding", 188) => ellipsis,
-            ("StandardEncoding", 183) => 350.0,
-            ("StandardEncoding", 170) => quotedbl,
-            ("StandardEncoding", 186) => quotedbl,
-            _ => return None,
-        })
+        self.std14_width(std14, std14.is_times, is_bold, ascii)
+        // ── end pdf_manipulator patch ──
     }
 
     /// Classify `base_font` against the Standard-14 set (ISO 32000-1 Annex D).
@@ -3295,7 +3216,8 @@ impl FontInfo {
         })
     }
 
-    /// Standard-14 width tables, keyed off the memoized classification.
+    /// The widths of the ASCII characters in the standard text fonts: `code` is
+    /// the character, so 39 is the straight quote and 96 the grave accent.
     fn std14_width(
         &self,
         std14: Std14Flags,
@@ -3315,7 +3237,7 @@ impl FontInfo {
                     36 => 500.0,
                     37 => 833.0,
                     38 => 778.0,
-                    39 => 333.0,
+                    39 => 278.0,
                     40 => 333.0,
                     41 => 333.0,
                     42 => 500.0,
@@ -3363,7 +3285,7 @@ impl FontInfo {
                     93 => 333.0,
                     94 => 570.0,
                     95 => 500.0,
-                    96 => 333.0, // StandardEncoding: quoteleft, not grave
+                    96 => 333.0,
                     97 => 500.0,
                     98 => 500.0,
                     99 => 444.0,
@@ -3407,7 +3329,7 @@ impl FontInfo {
                     36 => 500.0,
                     37 => 1000.0,
                     38 => 833.0,
-                    39 => 333.0,
+                    39 => 278.0,
                     40 => 333.0,
                     41 => 333.0,
                     42 => 500.0,
@@ -3455,7 +3377,7 @@ impl FontInfo {
                     93 => 333.0,
                     94 => 581.0,
                     95 => 500.0,
-                    96 => 333.0, // StandardEncoding: quoteleft, not grave
+                    96 => 333.0,
                     97 => 500.0,
                     98 => 556.0,
                     99 => 444.0,
@@ -3499,7 +3421,7 @@ impl FontInfo {
                     36 => 500.0,
                     37 => 833.0,
                     38 => 778.0,
-                    39 => 333.0,
+                    39 => 214.0,
                     40 => 333.0,
                     41 => 333.0,
                     42 => 500.0,
@@ -3547,7 +3469,7 @@ impl FontInfo {
                     93 => 389.0,
                     94 => 422.0,
                     95 => 500.0,
-                    96 => 333.0, // StandardEncoding: quoteleft, not grave
+                    96 => 333.0,
                     97 => 500.0,
                     98 => 500.0,
                     99 => 444.0,
@@ -3589,7 +3511,7 @@ impl FontInfo {
                 36 => 500.0,
                 37 => 833.0,
                 38 => 778.0,
-                39 => 333.0,
+                39 => 180.0,
                 40 => 333.0,
                 41 => 333.0,
                 42 => 500.0,
@@ -3646,7 +3568,7 @@ impl FontInfo {
                 93 => 333.0,
                 94 => 469.0,
                 95 => 500.0,
-                96 => 333.0, // StandardEncoding: quoteleft, not grave
+                96 => 333.0,
                 97 => 444.0,
                 98 => 500.0,
                 99 => 444.0,
@@ -3693,7 +3615,7 @@ impl FontInfo {
                     36 => 556.0,
                     37 => 889.0,
                     38 => 722.0,
-                    39 => 278.0, // StandardEncoding: quoteright, not quotesingle
+                    39 => 238.0,
                     40 => 333.0,
                     41 => 333.0,
                     42 => 389.0,
@@ -3741,7 +3663,7 @@ impl FontInfo {
                     93 => 333.0,
                     94 => 584.0,
                     95 => 556.0,
-                    96 => 278.0, // StandardEncoding: quoteleft, not grave
+                    96 => 333.0,
                     97 => 556.0,
                     98 => 611.0,
                     99 => 556.0,
@@ -3783,7 +3705,7 @@ impl FontInfo {
                 36 => 556.0,
                 37 => 889.0,
                 38 => 667.0,
-                39 => 222.0, // StandardEncoding: quoteright, not quotesingle
+                39 => 191.0,
                 40 => 333.0,
                 41 => 333.0,
                 42 => 389.0,
@@ -3831,7 +3753,7 @@ impl FontInfo {
                 93 => 278.0,
                 94 => 469.0,
                 95 => 556.0,
-                96 => 222.0, // StandardEncoding: quoteleft, not grave
+                96 => 333.0,
                 97 => 556.0,
                 98 => 556.0,
                 99 => 500.0,
@@ -4246,28 +4168,20 @@ impl FontInfo {
     #[inline]
     pub fn get_byte_to_width_table(&self) -> &[f32; 256] {
         self.byte_to_width_table.get_or_init(|| {
+            // ── pdf_manipulator patch: one width for a code, whoever asks ──
+            // The entry of `/Widths`; for a code it leaves out, the metrics of a
+            // standard font (ISO 32000-1 §9.6.2.2), else the typical width.
+            let listed = |code: u16| {
+                let index = u32::from(code).checked_sub(self.first_char?)?;
+                self.widths.as_ref()?.get(index as usize).copied()
+            };
             let mut tbl = [self.default_width; 256];
-            if let Some(widths) = &self.widths {
-                if let Some(first_char) = self.first_char {
-                    for (idx, &w) in widths.iter().enumerate() {
-                        let code = first_char as usize + idx;
-                        if code < 256 {
-                            tbl[code] = w;
-                        }
-                    }
-                }
-            } else {
-                // Standard-14 fonts ship without /Widths arrays; per PDF
-                // spec (ISO 32000-1 §9.6.2.2) readers must use built-in
-                // metrics. get_standard_font_width returns Some(w) for
-                // Helvetica/Times/Courier variants and None otherwise,
-                // so non-standard fonts retain the default_width fallback.
-                for byte_code in 0..256u16 {
-                    if let Some(w) = self.get_standard_font_width(byte_code) {
-                        tbl[byte_code as usize] = w;
-                    }
+            for (code, width) in (0u16..).zip(&mut tbl) {
+                if let Some(known) = listed(code).or_else(|| self.get_standard_font_width(code)) {
+                    *width = known;
                 }
             }
+            // ── end pdf_manipulator patch ──
             tbl
         })
     }
