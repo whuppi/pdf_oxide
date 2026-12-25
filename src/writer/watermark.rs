@@ -260,6 +260,31 @@ impl WatermarkAnnotation {
         operations
     }
 
+    /// The box of the appearance, relative to the rectangle's corner: the
+    /// rectangle and the text, turned, so that text wider or taller than the
+    /// box its position names is not cut at its edge.
+    fn extent(&self) -> [f32; 4] {
+        let (width, height) = (self.rect.width, self.rect.height);
+        let text_width = crate::host::builder_fonts::text_width(&self.text, &self.font_name, self.font_size);
+        let x = ((width - text_width) / 2.0).max(0.0);
+        let y = ((height - self.font_size) / 2.0).max(0.0);
+        let (sin, cos) = self.rotation.to_radians().sin_cos();
+        let (cx, cy) = (width / 2.0, height / 2.0);
+        let mut extent = [0.0, 0.0, width, height];
+        // Descenders reach below the baseline, ascenders up to the size.
+        for (px, py) in [
+            (x, y - 0.3 * self.font_size),
+            (x + text_width, y - 0.3 * self.font_size),
+            (x, y + self.font_size),
+            (x + text_width, y + self.font_size),
+        ] {
+            let (dx, dy) = (px - cx, py - cy);
+            let (tx, ty) = (cx + cos * dx - sin * dy, cy + sin * dx + cos * dy);
+            extent = [extent[0].min(tx), extent[1].min(ty), extent[2].max(tx), extent[3].max(ty)];
+        }
+        extent
+    }
+
     /// Routes the appearance's text to embedded fonts, before the fonts are
     /// subset: each run records the glyphs it uses.
     pub(crate) fn route(
@@ -312,12 +337,7 @@ impl WatermarkAnnotation {
         ap_stream_dict.insert("Subtype".to_string(), Object::Name("Form".to_string()));
         ap_stream_dict.insert(
             "BBox".to_string(),
-            Object::Array(vec![
-                Object::Real(0.0),
-                Object::Real(0.0),
-                Object::Real(self.rect.width as f64),
-                Object::Real(self.rect.height as f64),
-            ]),
+            Object::Array(self.extent().iter().map(|&v| Object::Real(f64::from(v))).collect()),
         );
         ap_stream_dict.insert("Length".to_string(), Object::Integer(ap_stream_len as i64));
 
@@ -375,14 +395,17 @@ impl WatermarkAnnotation {
         dict.insert("P".to_string(), Object::Reference(page_ref));
 
         // Rectangle
+        // The appearance's box, placed at the rectangle's corner, so that the
+        // viewer maps the one onto the other without scaling.
+        let [x0, y0, x1, y1] = self.extent();
         dict.insert(
             "Rect".to_string(),
-            Object::Array(vec![
-                Object::Real(self.rect.x as f64),
-                Object::Real(self.rect.y as f64),
-                Object::Real((self.rect.x + self.rect.width) as f64),
-                Object::Real((self.rect.y + self.rect.height) as f64),
-            ]),
+            Object::Array(
+                [self.rect.x + x0, self.rect.y + y0, self.rect.x + x1, self.rect.y + y1]
+                    .iter()
+                    .map(|&v| Object::Real(f64::from(v)))
+                    .collect(),
+            ),
         );
 
         // Flags

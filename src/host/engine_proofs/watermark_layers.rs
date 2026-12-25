@@ -112,6 +112,31 @@ fn a_background_watermark_holds_the_characters_asked_and_keeps_the_page() {
     assert!(extracted.contains("KEPT"), "the page lost its own text: {extracted:?}");
 }
 
+/// Text wider than the box its position names, turned, is drawn whole: the
+/// appearance's box covers it.
+#[test]
+fn a_turned_watermark_wider_than_its_box_is_not_cut() {
+    let _lane = EngineState::new();
+    install(Vec::new());
+    for layer in ["foreground", "background"] {
+        // At 100 points the box of a 300 point page is 240 by 120, and the
+        // word at 45 degrees reaches far above and below it.
+        let mut editor = editor();
+        edit_watermark(
+            &mut editor, None, "UNDERNEATH", 60.0, 45.0, 1.0, 0.0, 0.0, 0.0, layer,
+            WatermarkPosition::Centre,
+        )
+        .unwrap();
+        let img = render(&editor.save_to_bytes().unwrap());
+        let inked = |x: std::ops::Range<u32>, y: std::ops::Range<u32>| {
+            x.into_iter().any(|x| y.clone().into_iter().any(|y| img.get_pixel(x, y).0[0] < 128))
+        };
+        // The box spans y 90..210 (page), 90..210 in image rows too.
+        assert!(inked(0..300, 0..88), "{layer}: nothing above the box");
+        assert!(inked(0..300, 212..270), "{layer}: nothing below the box");
+    }
+}
+
 #[test]
 fn both_layers_blend_the_colour_with_the_alpha_over_white() {
     let _lane = EngineState::new();
