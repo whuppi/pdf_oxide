@@ -10,6 +10,7 @@ use crate::color::cmyk_to_rgb;
 use crate::config::ExtractionProfile;
 use crate::content::graphics_state::{GraphicsStateStack, Matrix};
 use crate::content::operators::{Operator, TextElement};
+use crate::host::state_fonts::{is_state_font_key, state_font_key, state_fonts};
 use crate::error::Result;
 use crate::extract_log_debug;
 use crate::fonts::unicode_decode::{fallback_char_to_unicode, DecodePolicy, TextCharIter};
@@ -2460,6 +2461,10 @@ pub struct TextExtractor<'doc> {
     /// Cached XObject name → ObjectRef mapping for current resources context.
     /// Avoids expensive repeated resolution of the resources/XObject dict chain.
     cached_xobject_refs: HashMap<String, Option<ObjectRef>>,
+    // ── pdf_manipulator patch: a font is selected by its name or by an ExtGState ──
+    /// The fonts the ExtGStates of [`Self::resources`] set, once a `gs` asked.
+    state_fonts: Option<HashMap<String, (ObjectRef, f32)>>,
+    // ── end pdf_manipulator patch ──
     /// Current XObject recursion depth (0 = page level)
     xobject_depth: u32,
     // ── pdf_manipulator patch: the page's operator source, for the placed-PDF count ──
@@ -2675,6 +2680,7 @@ impl<'doc> TextExtractor<'doc> {
             document: None,
             processed_xobjects: HashSet::new(),
             cached_xobject_refs: HashMap::new(),
+            state_fonts: None,
             xobject_depth: 0,
             // ── pdf_manipulator patch: the page's operator source, for the placed-PDF count ──
             page_source: None,
@@ -3802,8 +3808,10 @@ impl<'doc> TextExtractor<'doc> {
             .map(|s| {
                 // ── pdf_manipulator patch: a font the page names is read when its content selects it ──
                 self.base_font_named(&s.font_name)
-                    // ── end pdf_manipulator patch ──
                     .filter(|b| !b.is_empty())
+                    // The key of a font an ExtGState set is no name to give out.
+                    .or_else(|| is_state_font_key(&s.font_name).then(String::new))
+                    // ── end pdf_manipulator patch ──
             })
             .collect();
         // ── pdf_manipulator patch: the spans of one font hold its name once ──
@@ -5927,44 +5935,50 @@ impl<'doc> TextExtractor<'doc> {
         }
     }
 
+    // ── pdf_manipulator patch: a font is selected by its name or by an ExtGState ──
+    /// Selects the font `name` at `size`, as `Tf` and the `/Font` of an
+    /// ExtGState do.
+    fn select_font(&mut self, name: String, size: f32) -> Result<()> {
+        // Many PDFs set the font that is set already (e.g. after q/Q).
+        let state = self.state_stack.current();
+        if state.font_size == size && state.font_name.as_deref() == Some(name.as_str()) {
+            return Ok(());
+        }
+        // The buffer decodes bytes with the font set when it was created, so
+        // another font needs a new one.
+        self.flush_tj_span_buffer()?;
+        self.cached_current_font = self.font_named(&name);
+        // The writing mode is kept on the graphics state, where the advance
+        // reads it for every glyph.
+        let wmode = self.cached_current_font.as_deref().map_or(0, |font| font.wmode);
+        let state = self.state_stack.current_mut();
+        state.font_name = Some(name);
+        state.font_size = size;
+        state.text_wmode = wmode;
+        Ok(())
+    }
+
+    /// The font and size the ExtGState `name` of the resources in force sets.
+    /// The states are read once for each content stream's resources.
+    fn state_font_named(&mut self, name: &str) -> Option<(ObjectRef, f32)> {
+        if self.state_fonts.is_none() {
+            let found = match (self.document, &self.resources) {
+                (Some(document), Some(resources)) => state_fonts(document, resources),
+                _ => HashMap::new(),
+            };
+            self.state_fonts = Some(found);
+        }
+        self.state_fonts.as_ref()?.get(name).copied()
+    }
+    // ── end pdf_manipulator patch ──
+
     /// Execute a single operator.
     ///
     /// Updates the graphics state and extracts text as appropriate.
     fn execute_operator(&mut self, op: Operator) -> Result<()> {
         match op {
             // Text state operators
-            Operator::Tf { font, size } => {
-                // Skip flush + lookup when font name AND size haven't changed.
-                // Many PDFs redundantly set the same font (e.g., Tf after q/Q).
-                let same_font = {
-                    let state = self.state_stack.current();
-                    state.font_size == size && state.font_name.as_deref() == Some(font.as_str())
-                };
-                if !same_font {
-                    // Flush Tj buffer before changing font — the buffer decodes bytes
-                    // using the font set at creation time, so a font change requires a
-                    // new buffer to avoid decoding with the wrong ToUnicode CMap.
-                    self.flush_tj_span_buffer()?;
-
-                    // Cache font reference for advance_position_for_string
-                    // ── pdf_manipulator patch: a font the page names is read when its content selects it ──
-                    self.cached_current_font = self.font_named(&font);
-                    // ── end pdf_manipulator patch ──
-                    // Cache wmode on the graphics state so the advance hot
-                    // path branches on a single primitive read instead of
-                    // dereferencing the FontInfo every glyph.
-                    let new_wmode = self
-                        .cached_current_font
-                        .as_deref()
-                        .map(|f| f.wmode)
-                        .unwrap_or(0);
-
-                    let state = self.state_stack.current_mut();
-                    state.font_name = Some(font);
-                    state.font_size = size;
-                    state.text_wmode = new_wmode;
-                }
-            },
+            Operator::Tf { font, size } => self.select_font(font, size)?,
 
             // Text positioning operators
             Operator::Tm { a, b, c, d, e, f } => {
@@ -6988,27 +7002,13 @@ impl<'doc> TextExtractor<'doc> {
                 self.state_stack.current_mut().flatness = tolerance;
             },
             Operator::SetExtGState { dict_name } => {
-                // ExtGState operator - set graphics state from resource dictionary
-                // PDF Spec: ISO 32000-1:2008, Section 8.4.5
-                //
-                // This operator references an ExtGState dictionary in the page resources
-                // that contains transparency, blend modes, and other graphics state parameters.
-                //
-                // For now, we log the usage. Full implementation would require:
-                // 1. Access to page resources (/ExtGState dictionary)
-                // 2. Loading the named dictionary
-                // 3. Extracting /CA (fill alpha), /ca (stroke alpha), /BM (blend mode), etc.
-                // 4. Updating graphics state accordingly
-                //
-                // Future enhancement: Pass resources to text extractor for full support
-                log::debug!(
-                    "ExtGState '{}' referenced (transparency/blend modes not yet fully supported)",
-                    dict_name
-                );
-
-                // Apply default transparency values for now
-                // In a full implementation, we would look up dict_name in resources
-                // and apply the actual values from the ExtGState dictionary
+                // Of what the state sets, the text read here depends on the font
+                // alone; transparency and blend modes change no text.
+                if let Some((font, size)) = self.state_font_named(&dict_name) {
+                    let key = state_font_key(font);
+                    self.deferred_fonts.insert(key.clone(), font);
+                    self.select_font(key, size)?;
+                }
             },
             Operator::PaintShading { name } => {
                 // Shading operator - paint gradient/shading pattern
@@ -7460,8 +7460,8 @@ impl<'doc> TextExtractor<'doc> {
                 log::debug!("Processing Form XObject: {}", name);
 
                 // Pre-decode resource check: if the XObject's own /Resources has
-                // neither /Font nor /XObject entries, it cannot render text directly
-                // and cannot invoke nested XObjects. Skip it without decoding the
+                // neither /Font nor /XObject entries, and no ExtGState that sets a font,
+                // it cannot render text directly and cannot invoke nested XObjects. Skip it without decoding the
                 // stream, which avoids expensive FlateDecode decompression.
                 if let Some(xobj_resources) = xobject_dict.get("Resources") {
                     let xobj_res = if let Some(res_ref) = xobj_resources.as_reference() {
@@ -7474,7 +7474,7 @@ impl<'doc> TextExtractor<'doc> {
                         if let Some(res_dict) = res_obj.as_dict() {
                             let has_font = res_dict.contains_key("Font");
                             let has_xobject = res_dict.contains_key("XObject");
-                            if !has_font && !has_xobject {
+                            if !has_font && !has_xobject && state_fonts(doc, res_obj).is_empty() {
                                 log::debug!(
                                     "Skipping Form XObject '{}': no Font/XObject in Resources",
                                     name
@@ -7570,6 +7570,7 @@ impl<'doc> TextExtractor<'doc> {
                 let saved_fonts;
                 let saved_resources;
                 let saved_xobj_cache;
+                let saved_state_fonts;
 
                 if has_own_resources {
                     // ── pdf_manipulator patch: the deferred fonts are saved with the loaded ones ──
@@ -7577,6 +7578,7 @@ impl<'doc> TextExtractor<'doc> {
                     // ── end pdf_manipulator patch ──
                     saved_resources = self.resources.clone();
                     saved_xobj_cache = Some(std::mem::take(&mut self.cached_xobject_refs));
+                    saved_state_fonts = self.state_fonts.take();
 
                     // Safety: has_own_resources was set by contains_key("Resources")
                     // so get("Resources") will always return Some here
@@ -7605,6 +7607,7 @@ impl<'doc> TextExtractor<'doc> {
                     saved_fonts = None;
                     saved_resources = None;
                     saved_xobj_cache = None;
+                    saved_state_fonts = None;
                 }
 
                 // Track span count for result caching
@@ -7827,7 +7830,11 @@ impl<'doc> TextExtractor<'doc> {
                 // ── pdf_manipulator patch: the deferred fonts come back with the loaded ones ──
                 if let Some((fonts, deferred)) = saved_fonts {
                     self.fonts = fonts;
-                    self.deferred_fonts = deferred;
+                    // The spans of the form go on naming the fonts its ExtGStates
+                    // set, whose names mean the same everywhere.
+                    let set = std::mem::replace(&mut self.deferred_fonts, deferred);
+                    self.deferred_fonts
+                        .extend(set.into_iter().filter(|(name, _)| is_state_font_key(name)));
                 }
                 // ── end pdf_manipulator patch ──
                 if let Some(res) = saved_resources {
@@ -7835,6 +7842,7 @@ impl<'doc> TextExtractor<'doc> {
                 }
                 if let Some(cache) = saved_xobj_cache {
                     self.cached_xobject_refs = cache;
+                    self.state_fonts = saved_state_fonts;
                 }
                 // Re-evaluate ink exclusion against the restored color space
                 // and resources. The XObject may have set an excluded ink that

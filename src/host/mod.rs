@@ -34,6 +34,7 @@ pub mod engine_state;
 pub mod ops;
 pub(crate) mod page_prune;
 pub(crate) mod redact_fonts;
+pub(crate) mod state_fonts;
 pub(crate) mod sanitize_objects;
 #[cfg(feature = "rendering")]
 pub(crate) mod chunked;

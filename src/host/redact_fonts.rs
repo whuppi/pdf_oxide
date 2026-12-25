@@ -11,7 +11,8 @@ use crate::fonts::FontInfo;
 use crate::geometry::Rect;
 use crate::host::content::parts::decoded_reader;
 use crate::host::content::{Mode, Operators};
-use crate::object::{Object, ObjectRef};
+use crate::host::state_fonts::number;
+use crate::object::Object;
 use crate::redaction::engine::{ShownFont, Type3Glyphs};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -19,64 +20,6 @@ use std::sync::Arc;
 /// How many operators of a glyph procedure are read to find its `d0` or `d1`,
 /// which the format puts first.
 const LEADING_OPERATORS: usize = 16;
-
-/// The name the font of the ExtGState `state` goes by among the fonts of its
-/// resources. No font resource can have it: a PDF name holds no NUL.
-pub(crate) fn state_font_key(state: &str) -> String {
-    format!("\0{state}")
-}
-
-/// Whether `key` is a [`state_font_key`] and no name of a `/Font` entry.
-pub(crate) fn is_state_font_key(key: &str) -> bool {
-    key.starts_with('\0')
-}
-
-/// The font and size the ExtGState dictionary `state` sets, `None` when it
-/// sets none.
-///
-/// # Errors
-/// `Err(())` when its `/Font` is not `[reference number]`: a font that is no
-/// object cannot be followed to its scrub.
-pub(crate) fn state_font(
-    source: &PdfDocument,
-    state: &HashMap<String, Object>,
-) -> Result<Option<(ObjectRef, f32)>, ()> {
-    let Some(value) = state.get("Font") else { return Ok(None) };
-    let value = source.resolve_object(value).map_err(|_| ())?;
-    let Some([Object::Reference(font), size]) = value.as_array().map(Vec::as_slice) else {
-        return Err(());
-    };
-    match number(source, size) {
-        Some(size) => Ok(Some((*font, size))),
-        None => Err(()),
-    }
-}
-
-/// A font an ExtGState sets.
-pub(crate) struct StateFont {
-    /// The state's resource name.
-    pub state: String,
-    pub font: ObjectRef,
-    pub size: f32,
-}
-
-/// The fonts the ExtGStates of `resources` set. A state whose font cannot be
-/// read is left out.
-pub(crate) fn state_fonts(source: &PdfDocument, resources: &Object) -> Vec<StateFont> {
-    let states = resources
-        .as_dict()
-        .and_then(|d| d.get("ExtGState"))
-        .and_then(|states| source.resolve_object(states).ok());
-    let mut out = Vec::new();
-    for (name, state) in states.as_ref().and_then(Object::as_dict).into_iter().flatten() {
-        let Ok(state) = source.resolve_object(state) else { continue };
-        let Some(state) = state.as_dict() else { continue };
-        if let Ok(Some((font, size))) = state_font(source, state) {
-            out.push(StateFont { state: name.clone(), font, size });
-        }
-    }
-    out
-}
 
 /// The font `object` as the pass places its glyphs, or `None` when it cannot.
 /// `boxes` asks for the boxes of a Type 3 font's glyphs, which a pass without
@@ -105,12 +48,6 @@ pub(crate) fn shown_font(source: &PdfDocument, object: &Object, boxes: bool) -> 
         None
     };
     Some(ShownFont { info: Arc::new(info), missing_width, type3 })
-}
-
-fn number(source: &PdfDocument, object: &Object) -> Option<f32> {
-    let object = source.resolve_object(object).ok()?;
-    let value = object.as_real().or_else(|| object.as_integer().map(|i| i as f64))? as f32;
-    value.is_finite().then_some(value)
 }
 
 fn numbers<const N: usize>(source: &PdfDocument, object: &Object) -> Option<[f32; N]> {

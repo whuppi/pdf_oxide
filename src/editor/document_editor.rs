@@ -4891,7 +4891,7 @@ impl DocumentEditor {
         }
         let mut states = std::collections::HashMap::new();
         for (name, value) in &entries("ExtGState")? {
-            states.insert(name.clone(), Self::state_entries_of(source, name, value));
+            states.insert(name.clone(), Self::state_entries_of(source, value));
         }
         let mut mcids = std::collections::HashMap::new();
         let mut properties = std::collections::HashMap::new();
@@ -4928,11 +4928,11 @@ impl DocumentEditor {
     }
 
     /// The metrics of the fonts `resources` name, by resource name, and those
-    /// its ExtGStates set, by [`redact_fonts::state_font_key`]. A font that
+    /// its ExtGStates set, by [`state_font_key`]. A font that
     /// cannot be read is left out, so a show in it refuses. `boxes` as in
     /// [`redact_fonts::shown_font`].
     ///
-    /// [`redact_fonts::state_font_key`]: crate::host::redact_fonts::state_font_key
+    /// [`state_font_key`]: crate::host::state_fonts::state_font_key
     /// [`redact_fonts::shown_font`]: crate::host::redact_fonts::shown_font
     fn font_metrics_of(
         source: &PdfDocument,
@@ -4940,7 +4940,8 @@ impl DocumentEditor {
         flat: Option<&FlatPage>,
         boxes: bool,
     ) -> Result<crate::redaction::FontInfoMetrics> {
-        use crate::host::redact_fonts::{shown_font, state_font_key, state_fonts};
+        use crate::host::redact_fonts::shown_font;
+        use crate::host::state_fonts::{state_font_key, state_fonts};
         let mut named: Vec<(String, Object)> = Vec::new();
         if let Some(fonts) = resources.as_dict().and_then(|d| d.get("Font")) {
             let fonts = match fonts.as_reference() {
@@ -4951,8 +4952,8 @@ impl DocumentEditor {
                 named.push((name.clone(), font.clone()));
             }
         }
-        for set in state_fonts(source, resources) {
-            named.push((state_font_key(&set.state), Object::Reference(set.font)));
+        for (font, _) in state_fonts(source, resources).into_values() {
+            named.push((state_font_key(font), Object::Reference(font)));
         }
         let mut map = HashMap::new();
         for (name, font) in named {
@@ -4973,15 +4974,14 @@ impl DocumentEditor {
         Ok(crate::redaction::FontInfoMetrics::new(map))
     }
 
-    /// What the redaction pass reads of the ExtGState `value`, named `name`;
-    /// `None` when any of it cannot be read.
+    /// What the redaction pass reads of the ExtGState `value`; `None` when any
+    /// of it cannot be read.
     fn state_entries_of(
         source: &PdfDocument,
-        name: &str,
         value: &Object,
     ) -> Option<crate::redaction::transform::StateEntries> {
         let state = source.resolve_object(value).ok()?;
-        let font = crate::host::redact_fonts::state_font(source, state.as_dict()?).ok()?;
+        let font = crate::host::state_fonts::state_font(source, state.as_dict()?).ok()?;
         let mask = match state.as_dict()?.get("SMask") {
             Some(mask) => match source.resolve_object(mask).ok()? {
                 Object::Dictionary(mask) => Some(mask.get("G")?.as_reference()?),
@@ -4991,7 +4991,7 @@ impl DocumentEditor {
         };
         Some(crate::redaction::transform::StateEntries {
             line: Self::line_style_of(source, &state)?,
-            font: font.map(|(_, size)| (crate::host::redact_fonts::state_font_key(name), size)),
+            font: font.map(|(font, size)| (crate::host::state_fonts::state_font_key(font), size)),
             mask,
         })
     }

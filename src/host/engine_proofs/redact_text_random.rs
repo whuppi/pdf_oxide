@@ -1,7 +1,8 @@
 //! Text drawn the way producers draw it, redacted under random boxes: `q … Q`
 //! around the state and the text, lines moved by `Td`, `TD` and `T*`, kerned
 //! `TJ`, `'` and `"`, two fonts in a word, a Type 3 font whose matrix is not a
-//! thousandth, a CID font, rotated and scaled frames and a form drawn under
+//! thousandth, a CID font, a font an ExtGState sets, rotated and scaled frames
+//! and a form drawn under
 //! whatever state is left. The reader is the text extractor, over the source
 //! and over the saved file: every glyph it still finds stands where it stood,
 //! none stands under a box, and none far from every box is gone. The seed is
@@ -51,9 +52,9 @@ struct Producer {
     rng: Rng,
     out: String,
     face: Face,
-    /// The page is rendered, so it leaves out what the renderer places by a
-    /// rule of its own: the advance of a Type 3 font, and a `TJ` offset under a
-    /// horizontal scaling.
+    /// The page is rendered, so it leaves out what the renderer reads by a rule
+    /// of its own: the advance of a Type 3 font, a `TJ` offset under a
+    /// horizontal scaling, and the font of an ExtGState.
     rendered: bool,
 }
 
@@ -77,13 +78,19 @@ impl Producer {
     }
 
     fn font(&mut self) {
-        let (name, face) = match self.rng.pick(if self.rendered { 3 } else { 4 }) {
+        let (name, face) = match self.rng.pick(if self.rendered { 3 } else { 6 }) {
             0 => ("F1", Face::Simple),
             1 => ("F2", Face::Simple),
             2 => ("F4", Face::Cid),
-            _ => ("F3", Face::Type3),
+            3 => ("F3", Face::Type3),
+            4 => ("GS1", Face::Simple),
+            _ => ("GS2", Face::Cid),
         };
         self.face = face;
+        if name.starts_with("GS") {
+            self.out += &format!("/{name} gs\n");
+            return;
+        }
         let size = self.rng.grid(6, 12);
         self.out += &format!("/{name} {size} Tf\n");
     }
@@ -187,7 +194,8 @@ fn fixture(content: &str) -> Vec<u8> {
         obj(
             3,
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Resources << \
-             /Font << /F1 5 0 R /F2 6 0 R /F3 7 0 R /F4 10 0 R >> /XObject << /Fm0 12 0 R >> >> >>",
+             /Font << /F1 5 0 R /F2 6 0 R /F3 7 0 R /F4 10 0 R >> \
+             /ExtGState << /GS1 << /Font [6 0 R 11] >> /GS2 << /Font [10 0 R 7] >> >> /XObject << /Fm0 12 0 R >> >> >>",
         ),
         stream(4, content.as_bytes()),
         obj(5, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),

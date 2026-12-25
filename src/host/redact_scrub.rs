@@ -20,7 +20,7 @@ use crate::error::{Error, Result};
 use crate::fonts::cmap::parse_tounicode_cmap;
 use crate::host::content::{InlineImages, Operators};
 use crate::host::page_prune::PagePrune;
-use crate::host::redact_fonts::{is_state_font_key, state_font_key, state_fonts};
+use crate::host::state_fonts::{is_state_font_key, state_font_key, state_fonts};
 use crate::object::{Object, ObjectRef};
 use crate::redaction::font_scrub::{scrub_font, CodeSet, FontCodes, FontScrubInput};
 use crate::redaction::text_engine::{FontMetrics, TextPass};
@@ -159,11 +159,11 @@ impl Reader<'_> {
 /// The fonts of `resources` by resource name, and those its ExtGStates set by
 /// [`state_font_key`].
 ///
-/// [`state_font_key`]: crate::host::redact_fonts::state_font_key
+/// [`state_font_key`]: crate::host::state_fonts::state_font_key
 fn font_entries(source: &PdfDocument, resources: &Object) -> Result<HashMap<String, FontEntry>> {
     let mut out: HashMap<String, FontEntry> = state_fonts(source, resources)
-        .into_iter()
-        .map(|set| (state_font_key(&set.state), FontEntry::Reference(set.font)))
+        .into_values()
+        .map(|(font, _)| (state_font_key(font), FontEntry::Reference(font)))
         .collect();
     let Some(fonts) = resources.as_dict().and_then(|d| d.get("Font")) else {
         return Ok(out);
@@ -238,10 +238,7 @@ impl Counter<'_> {
         });
         let xobjects = xobject_refs(self.source, resources)?;
         let metrics = DocumentEditor::font_metrics_of(self.source, resources, None, false)?;
-        let sizes: HashMap<String, f32> = state_fonts(self.source, resources)
-            .into_iter()
-            .map(|set| (set.state, set.size))
-            .collect();
+        let set_by_state = state_fonts(self.source, resources);
         let none = RegionSet::new(0);
         let mut pass = TextPass::new(&none, 0.0, &metrics);
         let mut scratch = Vec::new();
@@ -261,8 +258,8 @@ impl Counter<'_> {
             }
             if planned {
                 if let Operator::SetExtGState { dict_name } = &op {
-                    if let Some(size) = sizes.get(dict_name.as_str()) {
-                        pass.select_font(&state_font_key(dict_name), *size);
+                    if let Some((font, size)) = set_by_state.get(dict_name.as_str()) {
+                        pass.select_font(&state_font_key(*font), *size);
                     }
                 }
                 scratch.clear();
