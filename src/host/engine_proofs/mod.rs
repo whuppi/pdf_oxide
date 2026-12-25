@@ -179,6 +179,8 @@ mod render_region_crop;
 mod render_resampling;
 #[cfg(feature = "rendering")]
 mod render_stream;
+#[cfg(feature = "rendering")]
+mod render_text_advance;
 mod scan_proof;
 #[cfg(feature = "rendering")]
 mod stencil_proof;
