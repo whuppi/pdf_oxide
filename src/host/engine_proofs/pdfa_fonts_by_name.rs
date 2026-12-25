@@ -1,6 +1,7 @@
 //! A PDF/A conversion gives each font name a program once, however many font
 //! objects bear it.
 
+use super::font_env::without_names;
 use super::support::{obj, open_editor_from_bytes, stream_object, write_pdf};
 use crate::cancel::CancelCheck;
 use crate::compliance::{ErrorCode, PdfALevel, PdfAValidator};
@@ -197,25 +198,6 @@ fn names_after_conversion(pdf: Vec<u8>) -> Vec<(String, String)> {
         .collect()
 }
 
-/// `face` with no name of its own to be embedded by: its PostScript name
-/// records are read as records of no known kind.
-fn without_postscript_name(face: &[u8]) -> Vec<u8> {
-    let mut out = face.to_vec();
-    let word = |out: &[u8], at: usize| usize::from(u16::from_be_bytes([out[at], out[at + 1]]));
-    let record = (0..word(&out, 4))
-        .map(|i| 12 + 16 * i)
-        .find(|&record| &out[record..record + 4] == b"name")
-        .expect("a name table");
-    let table = u32::from_be_bytes(out[record + 8..record + 12].try_into().unwrap()) as usize;
-    for i in 0..word(&out, table + 2) {
-        let id = table + 6 + 12 * i + 6;
-        if word(&out, id) == 6 {
-            out[id..id + 2].copy_from_slice(&999u16.to_be_bytes());
-        }
-    }
-    out
-}
-
 /// A subset is named by its tag and the face's own PostScript name, or the name
 /// it stands for when the face gives none.
 #[test]
@@ -225,8 +207,17 @@ fn a_subset_keeps_the_name_of_its_face() {
         std::sync::Arc::from(crate::host::font_embed::standard_text_face(name).expect("a bundled face"))
     };
     let of = |regular| FontSet { regular: Some(regular), ..FontSet::default() };
-    font_env::install(FontEnv::new(StandardFaces::Bundled, vec![("Brand".to_string(), of(face("Times-Bold")))], Vec::new()));
-    for (base_font, expected) in [("Helvetica", "LiberationSans"), ("Brand", "LiberationSerif-Bold")] {
+    let unnamed: std::sync::Arc<[u8]> = std::sync::Arc::from(without_names(&face("Courier-Bold"), &[6], None));
+    font_env::install(FontEnv::new(
+        StandardFaces::Bundled,
+        vec![("Brand".to_string(), of(face("Times-Bold"))), ("Plain".to_string(), of(unnamed))],
+        Vec::new(),
+    ));
+    for (base_font, expected) in [
+        ("Helvetica", "LiberationSans"),
+        ("Brand", "LiberationSerif-Bold"),
+        ("Plain", "LiberationMonoBold"),
+    ] {
         let pdf = String::from_utf8(document(1)).unwrap().replace("/BaseFont /Helvetica", &format!("/BaseFont /{base_font}"));
         for (font, descriptor) in names_after_conversion(pdf.into_bytes()) {
             let (tag, name) = font.split_once('+').expect("a subset tag");
@@ -236,9 +227,9 @@ fn a_subset_keeps_the_name_of_its_face() {
         }
     }
 
-    // A face with no PostScript name cannot enter an env, so the name it then
-    // takes is held at the embedder.
-    let nameless = without_postscript_name(&face("Courier"));
+    // A face with no name at all cannot enter an env through the host, so the
+    // name it then takes is held at the embedder.
+    let nameless = without_names(&face("Courier"), &[6, 4, 1, 16], None);
     let codes = codes_from(&Encoding::Standard("WinAnsiEncoding".to_string()), &Default::default(), &Default::default()).unwrap();
     for stands_for in ["Plain", "QWERTY+Plain"] {
         let mut id = 0;

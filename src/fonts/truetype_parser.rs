@@ -119,10 +119,8 @@ impl<'a> TrueTypeFont<'a> {
         self.face
             .names()
             .into_iter()
-            // ── pdf_manipulator patch: a face's first record may be a Macintosh one, which does not decode ──
-            .filter(|name| name.name_id == ttf_parser::name_id::POST_SCRIPT_NAME)
-            .find_map(|name| name.to_string())
-            // ── end pdf_manipulator patch ──
+            .find(|name| name.name_id == ttf_parser::name_id::POST_SCRIPT_NAME)
+            .and_then(|name| name.to_string())
     }
 
     /// Get the font family name.

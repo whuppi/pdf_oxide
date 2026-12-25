@@ -446,7 +446,7 @@ impl Router {
 
     /// The PostScript name of candidate `i`, which the writer names its subset by.
     pub(crate) fn name_of(&self, i: usize) -> Option<String> {
-        font_env::postscript_name(self.candidates()[i].bytes())
+        font_env::postscript_name(self.candidates()[i].bytes(), 0)
     }
 }
 

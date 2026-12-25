@@ -155,7 +155,7 @@ pub(crate) fn retrofit(
     let hash = Sha256::digest(&program);
     let tag: String = hash[..6].iter().map(|b| char::from(b'A' + b % 26)).collect();
     // ISO 32000-1, 9.6.4: the tag, a plus sign, and the name of the font.
-    let name = font.postscript_name().filter(|name| !name.is_empty()).unwrap_or_else(|| {
+    let name = crate::host::font_env::postscript_name(face, 0).unwrap_or_else(|| {
         let tagged = stands_for
             .split_once('+')
             .filter(|(tag, _)| tag.len() == 6 && tag.bytes().all(|b| b.is_ascii_uppercase()));
