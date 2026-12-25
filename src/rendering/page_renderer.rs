@@ -799,10 +799,8 @@ impl PageRenderer {
 
             let band_transform = transform;
 
-            // ── pdf_manipulator patch: a page's draws inside its forms are bounded ──
             // Every band walks the page's operators again.
             self.form_draws = 0;
-            // ── end pdf_manipulator patch ──
             let mut stream = doc.page_operators(page_num)?.with_cancel_every(cancel.clone(), 1);
             let mut operators = std::iter::from_fn(|| {
                 stream
@@ -825,12 +823,10 @@ impl PageRenderer {
                 self.render_annotations(&mut pixmap, band_transform, doc, page_num)?;
             }
 
-            // ── pdf_manipulator patch: a page's draws inside its forms are bounded ──
             // An annotation's appearance drops the errors of what it draws.
             if self.form_draws > MAX_DRAWS_IN_FORMS {
                 return Err(too_many_draws());
             }
-            // ── end pdf_manipulator patch ──
 
             on_band(top, &mut pixmap)?;
         }
