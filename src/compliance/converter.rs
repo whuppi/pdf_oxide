@@ -2319,9 +2319,9 @@ fn advance_difference(
     widths: Option<&[f32]>,
     first_char: Option<u32>,
 ) -> bool {
-    let (Some(widths), Ok(font)) = (widths, crate::fonts::TrueTypeFont::parse(face)) else {
-        return false;
-    };
+    // Without `/Widths` there is nothing to differ, and no face to parse.
+    let Some(widths) = widths else { return false };
+    let Ok(font) = crate::fonts::TrueTypeFont::parse(face) else { return false };
     let first = first_char.unwrap_or(0) as usize;
     (0..=255u8)
         .filter(|&code| shown[usize::from(code >> 6)] >> (code & 63) & 1 == 1)
