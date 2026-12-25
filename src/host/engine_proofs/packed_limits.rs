@@ -91,10 +91,10 @@ fn request(op: &str, handle: Option<i32>) -> Vec<u8> {
     out
 }
 
+#[cfg(feature = "native-bridge")]
 /// No Dart battery sees it apart from a gigabyte of text: the font map this
 /// file's text is read with is past the limit, and text extraction reads on
 /// past a map it cannot load.
-#[cfg(feature = "native-bridge")]
 #[test]
 fn an_op_that_met_a_refusal_answers_it_whatever_the_code_above_made_of_it() {
     use super::support::{stream_object, write_pdf};

@@ -68,8 +68,8 @@ fn a_predictor_row_past_the_limit_is_refused() {
     refused(object.decode_stream_data(), "a predictor row of 1.2 GB");
 }
 
-/// No Dart battery sees it: the raster it refuses is 1.2 GB.
 #[cfg(feature = "rendering")]
+/// No Dart battery sees it: the raster it refuses is 1.2 GB.
 #[test]
 fn a_jpeg_frame_past_the_limit_is_refused() {
     let mut jpeg = Vec::new();
@@ -94,8 +94,8 @@ fn a_jpeg_frame_past_the_limit_is_refused() {
     refused(file.to_dynamic_image(), "decoding the file of 20,000 squared");
 }
 
-/// No Dart battery sees it: the raster it refuses is past a gigabyte.
 #[cfg(feature = "rendering")]
+/// No Dart battery sees it: the raster it refuses is past a gigabyte.
 #[test]
 fn a_cmyk_jpeg_frame_past_the_limit_is_refused() {
     let mut jpeg = Vec::new();
@@ -114,8 +114,8 @@ fn a_cmyk_jpeg_frame_past_the_limit_is_refused() {
     refused(crate::extractors::images::decode_cmyk_jpeg_to_rgb_with_profile(&jpeg, None), "CMYK with a profile");
 }
 
-/// No Dart battery sees it: the raster it refuses is past a gigabyte.
 #[cfg(all(feature = "rendering", feature = "jpeg2000"))]
+/// No Dart battery sees it: the raster it refuses is past a gigabyte.
 #[test]
 fn a_jpx_frame_past_the_limit_is_refused() {
     let mut jp2 = include_bytes!("../../../tests/fixtures/jpx/sample_gray.jp2").to_vec();
@@ -147,8 +147,8 @@ fn a_row_cursor_over_a_row_past_the_limit_is_refused() {
     );
 }
 
-/// No Dart battery sees it: the mask it refuses is 1.25 GB.
 #[cfg(feature = "rendering")]
+/// No Dart battery sees it: the mask it refuses is 1.25 GB.
 #[test]
 fn a_stencil_mask_past_the_limit_is_refused() {
     let (doc, object) = holding(

@@ -160,6 +160,7 @@ fn a_form_that_draws(times: usize) -> Vec<u8> {
     )
 }
 
+/// No Dart battery can observe it: it takes the smaller budget of a test build, on both sides of it.
 #[test]
 fn draws_inside_forms_up_to_the_limit_render() {
     rendered(a_form_that_draws(20_000)).expect("at the limit");

@@ -203,6 +203,7 @@ fn must_be(bytes: Vec<u8>, status: &str, what: &str) {
     assert_eq!(all, Some(status), "{what}: {each:?}");
 }
 
+/// No Dart battery can observe it: it signs files whose bytes are laid out by hand.
 #[test]
 fn an_honest_signature_is_valid_and_covers_the_file() {
     assert_eq!(verdict(signed(Layout::default())), (Some("valid"), vec![("valid", true)]));

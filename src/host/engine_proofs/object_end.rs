@@ -27,6 +27,7 @@ fn last_entry(body: &str) -> Option<i64> {
     loaded(body).as_dict()?.get("After")?.as_integer()
 }
 
+/// No Dart battery can observe it: it reads single objects as the loader gives them, many shapes of each.
 #[test]
 fn a_string_that_holds_the_keyword_does_not_end_its_object() {
     for body in [
@@ -56,6 +57,7 @@ fn a_broken_object_still_ends_at_its_keyword() {
 }
 
 #[cfg(feature = "rendering")]
+/// No Dart battery can observe it: image reduction keeps an image its encoder refuses, so the refusal reaches no caller.
 #[test]
 fn a_jpeg_side_past_the_format_is_a_limit() {
     use crate::host::images::encode::encode_jpeg;

@@ -81,6 +81,7 @@ fn reads_whole(bytes: Vec<u8>, pages: u32, rewrite: bool) {
     worker.expect("spawns").join().expect("the walks end");
 }
 
+/// No Dart battery can observe it: it calls the walks one by one, on a stack of the job's size.
 #[test]
 fn a_tree_of_300_levels_is_read_whole() {
     let (bytes, pages) = chain(300, |_| true);
