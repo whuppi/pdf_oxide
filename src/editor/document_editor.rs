@@ -43,6 +43,7 @@ mod image_mods;
 // ── pdf_manipulator patch: images a page draws through forms ──
 #[path = "../host/nested_images.rs"]
 mod nested_images;
+use nested_images::PageOperators;
 pub use nested_images::ImagePlacement;
 // ── end pdf_manipulator patch ──
 
@@ -6655,10 +6656,12 @@ impl DocumentEditor {
                                 // ── end pdf_manipulator patch ──
 
                                 // ── pdf_manipulator patch: the page draws the copies of the forms whose images were moved ──
-                                if let (Some(resources), Some(page_dict)) = (
-                                    self.nested_page_resources(source_page_index)?,
-                                    final_page_obj.as_dict(),
-                                ) {
+                                if let Some((resources, page_dict)) = match final_page_obj.as_dict() {
+                                    Some(page_dict) => self
+                                        .nested_page_resources(source_page_index, page_dict)?
+                                        .map(|resources| (resources, page_dict)),
+                                    None => None,
+                                } {
                                     let mut new_dict = page_dict.clone();
                                     new_dict.insert("Resources".to_string(), resources);
                                     final_page_obj = Object::Dictionary(new_dict);
@@ -7006,6 +7009,7 @@ impl DocumentEditor {
                                         redacted,
                                         &redaction_ids,
                                     )?;
+                                    let resources = self.redacted_nested_resources(source_page_index, resources)?;
                                     new_dict.insert("Resources".to_string(), resources);
                                     // ── end pdf_manipulator patch ──
                                     // ── pdf_manipulator patch: the redacted page's dropped annotations leave /Annots ──
@@ -7271,6 +7275,7 @@ impl DocumentEditor {
                                         // save, and the original content is never written
                                         // in its place.
                                         if let Some(ids) = image_mods_content {
+                                            let ops = self.staged_page_operators(source_page_index)?;
                                             let mods = &self.image_modifications[&source_page_index];
                                             Self::write_pass_stream(
                                                 ids,
@@ -7281,12 +7286,7 @@ impl DocumentEditor {
                                                 deflate,
                                                 &mut xref_entries,
                                                 |out| {
-                                                    Self::write_image_mods_content(
-                                                        &self.source,
-                                                        source_page_index,
-                                                        mods,
-                                                        out,
-                                                    )
+                                                    Self::write_image_mods_content(ops, mods, out)
                                                 },
                                             )?;
                                         // ── end pdf_manipulator patch ──
@@ -13316,20 +13316,18 @@ impl DocumentEditor {
     }
 
     // ── pdf_manipulator patch: image bounds are edited on the belt ──
-    /// The page `page_index`'s content with `mods` applied, written to `out`
-    /// one operator at a time. The modifications are in page space: they are
+    /// A page's content with `mods` applied, written to `out` one operator at
+    /// a time. `ops` are those of the content the save writes, staged streams
+    /// included ([`Self::staged_page_operators`]). The modifications are in page space: they are
     /// made on the composed matrix and mapped back through the enclosing
     /// transform, so an image drawn under `q 1 0 0 1 56 700 cm` moves to the
     /// position asked for and not 56 past it. Any error reaches the caller.
     pub(crate) fn write_image_mods_content(
-        source: &PdfDocument,
-        page_index: usize,
+        ops: PageOperators,
         mods: &HashMap<String, ImageModification>,
         out: &mut dyn Write,
     ) -> Result<()> {
-        let mut ops = source
-            .page_operators(page_index)?
-            .with_inline_images(crate::host::content::InlineImages::Collect);
+        let mut ops = ops.with_inline_images(crate::host::content::InlineImages::Collect);
         let mut stage = image_mods::ImageModStage::new(mods, out);
         let mut stride = crate::cancel::Stride::job();
         for item in ops.by_ref() {

@@ -63,6 +63,8 @@ pub(super) fn walk(source: &PdfDocument, page_index: usize) -> Result<Walk> {
 /// The moves of a page that are staged and not yet saved.
 #[derive(Default, Clone, Copy)]
 struct Staged<'a> {
+    /// The editor that holds the moves, which reads the page as it stages it.
+    editor: Option<&'a DocumentEditor>,
     /// The moves of the images the page's own content draws.
     page: Option<&'a HashMap<String, ImageModification>>,
     /// The moves of the images drawn by the form at each path.
@@ -73,20 +75,24 @@ struct Staged<'a> {
 /// move is rewritten and read, every other one is read from the source.
 fn walk_edited(source: &PdfDocument, page_index: usize, staged: Staged<'_>) -> Result<Walk> {
     let page_ref = source.get_page_ref(page_index)?;
-    let resources = inherited_resources(source, page_ref)?.unwrap_or_default();
+    let resources = match staged.editor {
+        Some(editor) => editor.page_resources_staged(&editor.staged_page(page_index)?, page_ref)?,
+        None => inherited_resources(source, page_ref)?.unwrap_or_default(),
+    };
     let mut out = Walk::default();
     let (mut path, mut open) = (Vec::new(), Vec::new());
+    let operators = match staged.editor {
+        Some(editor) => editor.staged_page_operators(page_index)?,
+        None => source.page_operators(page_index)?,
+    };
     match staged.page {
         Some(mods) => {
             let mut content = Vec::new();
-            DocumentEditor::write_image_mods_content(source, page_index, mods, &mut content)?;
+            DocumentEditor::write_image_mods_content(operators, mods, &mut content)?;
             let operators = Operators::new(content.as_slice(), Mode::Full);
             walk_content(source, operators, IDENTITY, &resources, staged, &mut path, &mut open, &mut out)?;
         },
-        None => {
-            let operators = source.page_operators(page_index)?;
-            walk_content(source, operators, IDENTITY, &resources, staged, &mut path, &mut open, &mut out)?;
-        },
+        None => walk_content(source, operators, IDENTITY, &resources, staged, &mut path, &mut open, &mut out)?,
     }
     Ok(out)
 }
@@ -275,6 +281,7 @@ impl DocumentEditor {
         }
         let (source_page, _) = self.source_page(page, "reading images")?;
         let staged = Staged {
+            editor: Some(self),
             page: self.image_modifications.get(&source_page),
             forms: self.nested_image_edits.get(&source_page).map(|edits| &edits.mods),
         };
@@ -388,16 +395,20 @@ impl DocumentEditor {
     /// The `/Resources` the page `source_page` is written with when it draws
     /// copies of forms: its own, with each first form of an edited path
     /// replaced by its copy. None when no nested image of the page is edited.
-    pub(super) fn nested_page_resources(&self, source_page: usize) -> Result<Option<Object>> {
+    pub(super) fn nested_page_resources(
+        &self,
+        source_page: usize,
+        page: &HashMap<String, Object>,
+    ) -> Result<Option<Object>> {
         let Some(edits) = self.nested_image_edits.get(&source_page) else {
             return Ok(None);
         };
         let page_ref = self.source.get_page_ref(source_page)?;
-        let mut resources = inherited_resources(&self.source, page_ref)?.unwrap_or_default();
-        let mut xobjects = resources
-            .get("XObject")
-            .and_then(|x| xobject_dict(&self.source, x))
-            .unwrap_or_default();
+        let mut resources = self.page_resources_staged(page, page_ref)?;
+        let mut xobjects = match resources.get("XObject") {
+            Some(value) => self.staged_dict(value)?.unwrap_or_default(),
+            None => HashMap::new(),
+        };
         for (path, id) in &edits.copies {
             if let [first] = &path[..] {
                 xobjects.insert(first.clone(), Object::Reference(ObjectRef::new(*id, 0)));
@@ -406,4 +417,86 @@ impl DocumentEditor {
         resources.insert("XObject".to_string(), Object::Dictionary(xobjects));
         Ok(Some(Object::Dictionary(resources)))
     }
+
+    /// `resources`, a redacted page's as the redaction rebuilt them, with the
+    /// copies of the forms whose images were moved. A copy is made from the
+    /// source's form, so a form the redaction rewrote cannot be drawn from one
+    /// without bringing back what was removed: that is refused.
+    pub(super) fn redacted_nested_resources(&self, source_page: usize, resources: Object) -> Result<Object> {
+        let Some(edits) = self.nested_image_edits.get(&source_page) else {
+            return Ok(resources);
+        };
+        let Object::Dictionary(mut resources) = resources else {
+            return Err(Error::InvalidPdf("a redacted page's /Resources are not a dictionary".into()));
+        };
+        let page_ref = self.source.get_page_ref(source_page)?;
+        let source = inherited_resources(&self.source, page_ref)?.unwrap_or_default();
+        let source = source.get("XObject").and_then(|x| xobject_dict(&self.source, x)).unwrap_or_default();
+        let mut xobjects = match resources.get("XObject") {
+            Some(value) => self.staged_dict(value)?.unwrap_or_default(),
+            None => HashMap::new(),
+        };
+        let reference = |of: &HashMap<String, Object>, name: &str| of.get(name).and_then(Object::as_reference);
+        for (path, id) in &edits.copies {
+            let [first] = &path[..] else { continue };
+            if reference(&xobjects, first) != reference(&source, first) {
+                return Err(Error::Unsupported(format!(
+                    "the redaction of this page rewrote the form {first:?} whose image was moved; \
+                     save the redaction first, then move the image"
+                )));
+            }
+            xobjects.insert(first.clone(), Object::Reference(ObjectRef::new(*id, 0)));
+        }
+        resources.insert("XObject".to_string(), Object::Dictionary(xobjects));
+        Ok(Object::Dictionary(resources))
+    }
+
+    /// The object `r` as the editor has it: staged, else the source's.
+    fn staged_or_loaded(&self, r: ObjectRef) -> Result<Object> {
+        match self.modified_objects.get(&r.id) {
+            Some(staged) => Ok(staged.clone()),
+            None => self.source.load_object(r),
+        }
+    }
+
+    /// The dictionary `value` is or refers to, as the editor has it.
+    fn staged_dict(&self, value: &Object) -> Result<Option<HashMap<String, Object>>> {
+        let object = match value.as_reference() {
+            Some(r) => self.staged_or_loaded(r)?,
+            None => value.clone(),
+        };
+        Ok(object.as_dict().cloned())
+    }
+
+    /// The dictionary of source page `source_page` as the editor has it.
+    pub(super) fn staged_page(&self, source_page: usize) -> Result<HashMap<String, Object>> {
+        let page_ref = self.source.get_page_ref(source_page)?;
+        let page = self.staged_or_loaded(page_ref)?;
+        page.as_dict().cloned().ok_or_else(|| Error::InvalidPdf("page is not a dictionary".into()))
+    }
+
+    /// The `/Resources` of the page dictionary `page`, staged objects first,
+    /// else the ones it inherits.
+    pub(super) fn page_resources_staged(
+        &self,
+        page: &HashMap<String, Object>,
+        page_ref: ObjectRef,
+    ) -> Result<HashMap<String, Object>> {
+        let own = match page.get("Resources") {
+            Some(value) => self.staged_dict(value)?,
+            None => inherited_resources(&self.source, page_ref)?,
+        };
+        Ok(own.unwrap_or_default())
+    }
+
+    /// The operators of the content source page `source_page` is written with,
+    /// a stream another edit has staged read as staged.
+    pub(crate) fn staged_page_operators(&self, source_page: usize) -> Result<PageOperators> {
+        let page = self.staged_page(source_page)?;
+        self.source
+            .content_operators(source_page, page.get("Contents"), |r| self.staged_or_loaded(r))
+    }
 }
+
+/// The operators of a page's content.
+pub(crate) type PageOperators = crate::host::content::Operators<crate::host::content::PartsReader>;

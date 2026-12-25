@@ -218,3 +218,150 @@ fn an_image_a_form_does_not_draw_is_refused() {
     }
     assert!(!editor.is_modified());
 }
+
+/// One page that draws the image `Im0` itself and the form `Fm1`, which draws
+/// `Im1`.
+fn page_and_form_images() -> Vec<u8> {
+    pdf_from_objects(&[
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec(),
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_vec(),
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] \
+          /Resources << /XObject << /Im0 5 0 R /Fm1 6 0 R >> >> /Contents 4 0 R >>\nendobj\n"
+            .to_vec(),
+        stream_object(4, "", b"q 100 0 0 50 10 20 cm /Im0 Do Q /Fm1 Do"),
+        stream_object(5, "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", &[128]),
+        stream_object(
+            6,
+            "/Type /XObject /Subtype /Form /BBox [0 0 600 800] /Resources << /XObject << /Im1 5 0 R >> >>",
+            b"q 20 0 0 20 300 400 cm /Im1 Do Q",
+        ),
+    ])
+}
+
+fn under_watermark(editor: &mut DocumentEditor) {
+    crate::host::dispatch::edit_watermark(
+        editor,
+        Some(&[0]),
+        "UNDER",
+        24.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        "background",
+        crate::host::dispatch::WatermarkPosition::Centre,
+    )
+    .unwrap();
+}
+
+/// The content of page 0 and the names of its fonts and XObjects, in the saved
+/// file.
+fn saved_page(editor: &mut DocumentEditor) -> (String, Vec<String>, Vec<String>) {
+    let doc = PdfDocument::from_bytes(editor.save_to_bytes().unwrap()).unwrap();
+    let page = doc.get_page(0).unwrap();
+    let resources = doc.resolve_object(page.as_dict().unwrap().get("Resources").unwrap()).unwrap();
+    let names = |key: &str| -> Vec<String> {
+        resources
+            .as_dict()
+            .unwrap()
+            .get(key)
+            .map(|v| {
+                let mut names: Vec<String> =
+                    doc.resolve_object(v).unwrap().as_dict().unwrap().keys().cloned().collect();
+                names.sort();
+                names
+            })
+            .unwrap_or_default()
+    };
+    let content = String::from_utf8_lossy(&doc.get_page_content_data(0).unwrap()).into_owned();
+    (content, names("Font"), names("XObject"))
+}
+
+/// The under watermark draws with a font the page's staged `/Resources` name.
+/// A move inside a form rebuilds those resources, so it has to start from the
+/// staged ones, in either order of the two edits.
+#[test]
+fn a_move_inside_a_form_keeps_the_font_of_an_under_watermark() {
+    for watermark_first in [true, false] {
+        let mut editor = open_editor_from_bytes(&page_and_form_images(), "form_images");
+        let moved = |editor: &mut DocumentEditor| {
+            editor.set_nested_image_bounds(0, &path(&["Fm1"]), "Im1", [200.0, 300.0, 40.0, 20.0]).unwrap();
+        };
+        if watermark_first {
+            under_watermark(&mut editor);
+            moved(&mut editor);
+        } else {
+            moved(&mut editor);
+            under_watermark(&mut editor);
+        }
+        let (content, fonts, xobjects) = saved_page(&mut editor);
+        assert!(content.contains("UNDER"), "{watermark_first}: {content}");
+        assert_eq!(fonts, ["WMF0"], "{watermark_first}");
+        assert!(xobjects.contains(&"Fm1".to_string()), "{watermark_first}");
+        let mut saved = reopened(&mut editor);
+        assert!(
+            seen(&mut saved, 0).contains(&(path(&["Fm1"]), "Im1".to_string(), [200.0, 300.0, 40.0, 20.0])),
+            "{watermark_first}"
+        );
+    }
+}
+
+/// A move of an image the page draws itself rewrites the page's content, which
+/// has to be the content the page is saved with, watermark and all.
+#[test]
+fn a_move_on_the_page_keeps_an_under_watermark() {
+    for watermark_first in [true, false] {
+        let mut editor = open_editor_from_bytes(&page_and_form_images(), "form_images");
+        let moved = |editor: &mut DocumentEditor| {
+            editor.set_image_bounds(0, "Im0", 200.0, 300.0, 40.0, 20.0).unwrap();
+        };
+        if watermark_first {
+            under_watermark(&mut editor);
+            moved(&mut editor);
+        } else {
+            moved(&mut editor);
+            under_watermark(&mut editor);
+        }
+        let (content, fonts, _) = saved_page(&mut editor);
+        assert!(content.contains("UNDER"), "{watermark_first}: {content}");
+        assert_eq!(fonts, ["WMF0"], "{watermark_first}");
+        let mut saved = reopened(&mut editor);
+        let listed = seen(&mut saved, 0);
+        assert!(
+            listed.contains(&(path(&[]), "Im0".to_string(), [200.0, 300.0, 40.0, 20.0])),
+            "{watermark_first}: {listed:?}"
+        );
+    }
+}
+
+/// A redaction that rewrote the form leaves nothing to copy it from: the save
+/// refuses, and never draws the source's form again.
+#[test]
+fn a_move_inside_a_form_the_redaction_rewrote_is_refused() {
+    let mut editor = open_editor_from_bytes(&page_and_form_images(), "form_images");
+    editor.add_redaction(0, [300.0, 400.0, 310.0, 410.0], None).unwrap();
+    editor
+        .apply_redactions_destructive(crate::redaction::RedactionOptions::default())
+        .unwrap();
+    editor.set_nested_image_bounds(0, &path(&["Fm1"]), "Im1", [200.0, 300.0, 40.0, 20.0]).unwrap();
+    let refused = editor.save_to_bytes();
+    assert!(matches!(refused, Err(crate::error::Error::Unsupported(_))), "{:?}", refused.map(|b| b.len()));
+}
+
+/// A redacted page keeps a move inside a form too.
+#[test]
+fn a_move_inside_a_form_of_a_redacted_page_is_written() {
+    let mut editor = open_editor_from_bytes(&page_and_form_images(), "form_images");
+    editor.add_redaction(0, [500.0, 700.0, 520.0, 720.0], None).unwrap();
+    editor
+        .apply_redactions_destructive(crate::redaction::RedactionOptions::default())
+        .unwrap();
+    editor.set_nested_image_bounds(0, &path(&["Fm1"]), "Im1", [200.0, 300.0, 40.0, 20.0]).unwrap();
+    let mut saved = reopened(&mut editor);
+    let listed = seen(&mut saved, 0);
+    assert!(
+        listed.iter().any(|s| s.1 == "Im1" && s.2 == [200.0, 300.0, 40.0, 20.0]),
+        "{listed:?}"
+    );
+}
