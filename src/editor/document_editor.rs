@@ -1338,6 +1338,7 @@ pub struct ModifiedPageProps {
     // ── end pdf_manipulator patch ──
 }
 
+// ── pdf_manipulator patch: an added annotation's dictionary carries its appearance ──
 /// The dictionary of an added annotation. Types whose build emits no `/AP`
 /// (stamp) get one from the appearance generator, as an inline stream: without
 /// it the annotation is viewer-synthesized at best and flattening finds
