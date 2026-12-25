@@ -54,6 +54,7 @@ mod unembedded_faces;
 mod filter_readers;
 #[cfg(all(feature = "rendering", feature = "pdfa"))]
 mod builder_fonts;
+mod builder_text_marks;
 mod font_env;
 mod form_images;
 #[cfg(feature = "rendering")]
