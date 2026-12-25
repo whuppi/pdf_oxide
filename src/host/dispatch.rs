@@ -98,8 +98,10 @@ pub struct SearchHit {
 
 /// Result of a text search across pages.
 pub struct SearchResult {
-    /// All matches found.
+    /// The matches found, at most [`SearchMode::limit`] of them.
     pub hits: Vec<SearchHit>,
+    /// There is at least one match more than `hits` holds.
+    pub truncated: bool,
 }
 
 /// Metadata for one digital signature in the document.
@@ -381,12 +383,14 @@ pub struct SearchMode {
     /// A match does not run into a word character where the query starts or
     /// ends with one.
     pub whole_word: bool,
+    /// The most hits the search gives; `None` for all of them.
+    pub limit: Option<usize>,
 }
 
 impl Default for SearchMode {
-    /// Plain text, case-sensitive, anywhere in a word.
+    /// Plain text, case-sensitive, anywhere in a word, every hit.
     fn default() -> Self {
-        Self { regex: false, case_sensitive: true, whole_word: false }
+        Self { regex: false, case_sensitive: true, whole_word: false, limit: None }
     }
 }
 
@@ -409,9 +413,13 @@ pub fn search_text(
         use crate::search::{SearchOptions, TextSearcher};
         // An empty pattern matches at every position, which no caller wants.
         if query.is_empty() {
-            return Ok(SearchResult { hits: Vec::new() });
+            return Ok(SearchResult { hits: Vec::new(), truncated: false });
         }
+        // One hit past the limit tells a cut result from a complete one, and
+        // no page after it is read.
+        let enough = mode.limit.map_or(0, |limit| limit.saturating_add(1));
         let opts = SearchOptions::new()
+            .with_max_results(enough)
             .with_literal(!mode.regex)
             .with_case_insensitive(!mode.case_sensitive)
             .with_whole_word(mode.whole_word);
@@ -425,8 +433,10 @@ pub fn search_text(
             )?,
             None => TextSearcher::search_cancellable(doc, query, &opts, cancel)?,
         };
+        let truncated = mode.limit.is_some_and(|limit| found.len() > limit);
         let hits: Vec<SearchHit> = found
             .into_iter()
+            .take(mode.limit.unwrap_or(usize::MAX))
             .map(|h| SearchHit {
                 page: h.page,
                 text: h.text,
@@ -434,7 +444,7 @@ pub fn search_text(
                 rects: h.span_boxes,
             })
             .collect();
-        Ok(SearchResult { hits })
+        Ok(SearchResult { hits, truncated })
     }
 }
 

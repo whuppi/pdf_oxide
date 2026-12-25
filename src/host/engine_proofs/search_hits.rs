@@ -225,27 +225,70 @@ fn a_hit_in_a_field_value_is_the_fields_box() {
     assert_eq!(found[0].rects, [Rect::new(20.0, 150.0, 200.0, 20.0)]);
 }
 
-/// A search of some pages reads those pages alone, in one pass.
-#[test]
-fn a_search_of_some_pages_reads_only_them() {
-    let kids: String = (0..10).map(|i| format!("{} 0 R ", 10 + i)).collect();
+/// A document whose page `i` shows `contents[i]` in Helvetica.
+fn pages_of_content(contents: &[String]) -> PdfDocument {
+    let count = contents.len() as u32;
+    let kids: String = (0..count).map(|i| format!("{} 0 R ", 10 + i)).collect();
     let mut objects = vec![
         obj(1, "<< /Type /Catalog /Pages 2 0 R >>"),
-        obj(2, &format!("<< /Type /Pages /Kids [{kids}] /Count 10 >>")),
+        obj(2, &format!("<< /Type /Pages /Kids [{kids}] /Count {count} >>")),
         obj(5, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
     ];
-    for i in 0..10 {
+    for (i, content) in (0..count).zip(contents) {
         objects.push(obj(
             10 + i,
             &format!(
-                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] \
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 3000] \
                  /Resources << /Font << /F1 5 0 R >> >> /Contents {} 0 R >>",
-                30 + i
+                10 + count + i
             ),
         ));
-        objects.push(stream(30 + i, format!("BT /F1 12 Tf 20 150 Td (word {i}) Tj ET").as_bytes()));
+        objects.push(stream(10 + count + i, content.as_bytes()));
     }
-    let mut doc = PdfDocument::from_bytes(write_pdf(&objects)).unwrap();
+    PdfDocument::from_bytes(write_pdf(&objects)).unwrap()
+}
+
+fn limited(doc: &mut PdfDocument, query: &str, limit: Option<usize>) -> (usize, bool) {
+    let mode = SearchMode { limit, ..SearchMode::default() };
+    let found = search_text(doc, query, mode, None, &CancelCheck::none()).unwrap();
+    (found.hits.len(), found.truncated)
+}
+
+/// The cut is said when, and only when, a match was left out. A Dart battery
+/// cannot build pages of an exact number of matches as cheaply.
+#[test]
+fn a_search_says_that_it_cut_when_a_match_was_left_out() {
+    let mut full = String::from("BT /F1 1 Tf 12 TL 1 0 0 1 0 2990 Tm ");
+    for _ in 0..200 {
+        full += "(eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee) ' ";
+    }
+    full += "ET\n";
+    let one = "BT /F1 12 Tf 20 150 Td (e) Tj ET\n".to_string();
+
+    let mut exactly = pages_of_content(std::slice::from_ref(&full));
+    assert_eq!(limited(&mut exactly, "e", Some(10_000)), (10_000, false));
+    let mut one_more = pages_of_content(&[full, one]);
+    assert_eq!(limited(&mut one_more, "e", Some(10_000)), (10_000, true));
+    assert_eq!(limited(&mut one_more, "e", None), (10_001, false));
+}
+
+/// No page is read once a match past the limit is found. The page indexes a
+/// document holds are not on the wire.
+#[test]
+fn a_search_past_its_limit_reads_no_later_page() {
+    let contents: Vec<String> =
+        (0..10).map(|i| format!("BT /F1 12 Tf 20 150 Td (word {i}) Tj ET\n")).collect();
+    let mut doc = pages_of_content(&contents);
+    assert_eq!(limited(&mut doc, "word", Some(2)), (2, true));
+    assert_eq!(doc.search_indexed_pages(), 3);
+}
+
+/// A search of some pages reads those pages alone, in one pass.
+#[test]
+fn a_search_of_some_pages_reads_only_them() {
+    let contents: Vec<String> =
+        (0..10).map(|i| format!("BT /F1 12 Tf 20 150 Td (word {i}) Tj ET\n")).collect();
+    let mut doc = pages_of_content(&contents);
     let found = search_text(
         &mut doc,
         "word",

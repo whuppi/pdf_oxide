@@ -82,9 +82,11 @@ op_unit!(SEARCH, "search", pdf_op_search_anchor, |ctx| {
             regex: req.get_bool("regex").unwrap_or(false),
             case_sensitive: !req.get_bool("caseInsensitive").unwrap_or(false),
             whole_word: req.get_bool("wholeWord").unwrap_or(false),
+            limit: req.get_i64("limit").map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
         };
         let result = dispatch::search_text(doc, query, mode, pages.as_deref(), ctx.cancel)?;
         let mut w = ResponseWriter::ok();
+        w.put_bool("truncated", result.truncated);
         w.put_map_list("hits", result.hits.len(), |i, item| {
             let h = &result.hits[i];
             item.put_i32("page", h.page as i32);
