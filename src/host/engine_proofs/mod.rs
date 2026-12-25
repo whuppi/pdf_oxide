@@ -210,3 +210,4 @@ mod zapf_dingbats;
 #[cfg(feature = "rendering")]
 mod editor_redact_overlay;
 mod word_offsets;
+mod rotated_lines;

@@ -6783,6 +6783,10 @@ impl PdfDocument {
         page_index: usize,
         spans: Vec<crate::layout::TextSpan>,
     ) -> (Vec<crate::layout::TextSpan>, Option<ReadingFrame>) {
+        // ── pdf_manipulator patch: the text is assembled where it was drawn, whatever the page's /Rotate ──
+        let mut spans = spans;
+        self.map_spans_out_of_rotated_frame(page_index, &mut spans);
+        // ── end pdf_manipulator patch ──
         match self.map_dominant_rotation_into_reading_frame(page_index, spans) {
             Ok((mapped, frame)) => (mapped, Some(frame)),
             Err(original) => (original, None),
@@ -6792,10 +6796,8 @@ impl PdfDocument {
     /// Map a dominant-rotation page's spans into their rotated reading
     /// frame so the standard horizontal assembler applies.
     ///
-    /// Returns `Ok(mapped)` when the page is unrotated (`/Rotate 0` — on
-    /// rotated pages `postprocess_spans` already handles content rotation,
-    ///) and at least half its non-whitespace spans share one
-    /// quadrant text rotation; the mapped spans are horizontal in the
+    /// Returns `Ok(mapped)` when at least half the page's non-whitespace spans
+    /// share one quadrant text rotation; the mapped spans are horizontal in the
     /// frame a reader turns the page into, with `rotation_degrees` cleared
     /// so downstream passes treat them as the upright text they now are.
     /// Returns `Err(spans)` — the input unchanged — on every other page,
@@ -6814,9 +6816,6 @@ impl PdfDocument {
         (Vec<crate::layout::TextSpan>, ReadingFrame),
         Vec<crate::layout::TextSpan>,
     > {
-        if self.get_page_rotation(page_index).unwrap_or(0) != 0 {
-            return Err(spans);
-        }
         let Some(deg) = crate::utils::dominant_rotation(&spans) else {
             return Err(spans);
         };
@@ -14294,8 +14293,12 @@ impl PdfDocument {
         //   for ordering) into the correct upright displayed frame; leaving it raw
         //   reads the page sideways. These ARE mapped.
         //
-        // 180° maps everything (text stays horizontal; both axes just mirror —
-        // numerically identical to the legacy mirror).
+        // ── pdf_manipulator patch: upright content is left raw on a half turn too ──
+        // At 180° upright content stays raw as well: mirrored into the shown
+        // frame each line runs right to left, and the assembler reads the next
+        // line as further along the same one. A reader turns the page to read
+        // it, as poppler does.
+        // ── end pdf_manipulator patch ──
         //
         // Captured so the same transform is applied to annotation spans appended
         // later (their /Rect is in unrotated page space too). `None` for rot == 0
@@ -14313,9 +14316,9 @@ impl PdfDocument {
             };
         if let Some((rot, llx, lly, w, h)) = page_rotation {
             for s in spans.iter_mut() {
-                // 90°/270°: only map runs whose own content is rotated; horizontal
+                // Only runs whose own content is rotated are mapped; upright
                 // content stays in raw user space (see rationale above).
-                if rot != 180 && s.rotation_degrees == 0.0 {
+                if s.rotation_degrees == 0.0 {
                     continue;
                 }
                 Self::map_span_into_rotated_frame(s, rot, llx, lly, w, h);
@@ -14405,13 +14408,13 @@ impl PdfDocument {
         // regular extractor. On a /Rotate'd page their /Rect-derived bboxes are
         // in unrotated page space, so map the appended spans into the same
         // displayed frame as the content spans (no-op for unrotated pages).
-        // Annotation text is horizontal (rotation_degrees == 0), so on a 90°/270°
-        // page it stays raw, matching the horizontal content spans above.
+        // Annotation text is horizontal (rotation_degrees == 0), so it stays raw,
+        // matching the horizontal content spans above.
         let pre_annotation_len = spans.len();
         spans.extend(self.annotation_content_spans(page_index));
         if let Some((rot, llx, lly, w, h)) = page_rotation {
             for s in spans[pre_annotation_len..].iter_mut() {
-                if rot != 180 && s.rotation_degrees == 0.0 {
+                if s.rotation_degrees == 0.0 {
                     continue;
                 }
                 Self::map_span_into_rotated_frame(s, rot, llx, lly, w, h);
@@ -14550,13 +14553,11 @@ impl PdfDocument {
     /// no-op, never a regression. `char_widths` is never touched (a downstream
     /// word-boundary heuristic keys off its length).
     ///
-    /// 180° pages are skipped entirely: the spans are mirrored into the displayed
-    /// frame while the accurate chars remain in unrotated page space, so a
-    /// horizontal-x stamp would not correspond. On 90°/270° pages, horizontal
-    /// content spans stay in raw user space and ARE stamped, but rotated-content
-    /// spans (`rotation_degrees != 0`) have been mapped into the displayed frame
-    /// (see `postprocess_spans`) and their glyphs run along a rotated axis, so a
-    /// horizontal-x stamp would misalign — those individual spans are skipped.
+    /// Horizontal content spans stay in raw user space on every `/Rotate` and
+    /// are stamped; rotated-content spans (`rotation_degrees != 0`) have been
+    /// mapped into the displayed frame (see `postprocess_spans`) and their
+    /// glyphs run along a rotated axis, so a horizontal-x stamp would misalign:
+    /// those are skipped.
     // ── pdf_manipulator patch: the memory proofs run this stage alone ──
     pub(crate) fn stamp_char_x_offsets(
         // ── end pdf_manipulator patch ──
@@ -14567,17 +14568,6 @@ impl PdfDocument {
         cancel: &crate::cancel::CancelCheck,
         // ── end pdf_manipulator patch ──
     ) {
-        // Horizontal-x offsets only make sense in an unrotated frame; the 180°
-        // mirror is the one rotation that leaves ALL spans in the displayed frame.
-        if self
-            .get_page_rotation(page_index)
-            .unwrap_or(0)
-            .rem_euclid(360)
-            == 180
-        {
-            return;
-        }
-
         // ── pdf_manipulator patch: the glyphs are read for this pass alone, as compact records, and freed with it, not kept beside the spans ──
         let accurate = match self
             .extract_aligned_impl(page_index, cancel)
