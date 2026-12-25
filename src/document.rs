@@ -4432,7 +4432,7 @@ impl PdfDocument {
 
         // The requested object's own xref entry names this stream, so a
         // stale copy in another stream of an incremental update is not read.
-        match decoded.member(obj_ref.id) {
+        match decoded.member(obj_ref.id)? {
             Some(obj) => {
                 self.object_cache
                     .lock_or_recover()

@@ -16,7 +16,10 @@ mod cancel_polls;
 mod content_inline;
 mod content_stream;
 mod depth_limits;
+mod packed_limits;
 mod image_limits;
+#[cfg(feature = "office")]
+mod office_depth;
 #[cfg(feature = "rendering")]
 mod render_limits;
 mod determinism;
