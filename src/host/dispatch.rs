@@ -2239,6 +2239,7 @@ fn route_marks(
     let mut resources = std::collections::HashMap::new();
     let mut staged = Vec::new();
     for (at, (_, mut font)) in fonts.into_iter().enumerate() {
+        crate::cancel::poll()?;
         let (ids, objects, remapper) = crate::writer::build_embedded_font_objects(
             &mut font,
             || editor.alloc_id(),
