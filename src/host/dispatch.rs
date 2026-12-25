@@ -1677,6 +1677,12 @@ pub fn edit_convert_to_pdf_a(
     // it was: a font without a face names that font, so the caller can add
     // its family; any other problem is listed.
     editor.undoable(|editor| {
+        if pdf_level.xmp_part() == "1" && editor.staged_uses_transparency() {
+            return Err(Error::PdfARefused(vec![
+                "6.4: a watermark, stamp or image added in this session uses transparency, which PDF/A-1 does not allow"
+                    .to_string(),
+            ]));
+        }
         let result = converter.convert_with_editor(editor)?;
         // A problem no font cures outranks a font that needs a face: a caller
         // who added the face would still be refused.

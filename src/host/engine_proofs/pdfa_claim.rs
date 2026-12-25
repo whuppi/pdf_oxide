@@ -32,6 +32,56 @@ fn document(fonts: &[&str]) -> Vec<u8> {
     document_showing(fonts, "Hello")
 }
 
+/// A background watermark below full opacity is transparency, which PDF/A-1
+/// does not allow: the conversion to it refuses the marked file, and one added
+/// after the conversion makes `validatePdfA` report the claim broken.
+#[test]
+fn a_translucent_mark_is_refused_or_reported_at_level_a1() {
+    let _lane = crate::host::engine_state::EngineState::new();
+    let file = document(&["<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]);
+    let mark = |editor: &mut crate::editor::DocumentEditor| {
+        crate::host::dispatch::edit_watermark(
+            editor, None, "DRAFT", 40.0, 0.0, 0.3, 0.5, 0.5, 0.5, "background",
+            crate::host::dispatch::WatermarkPosition::Centre,
+        )
+        .unwrap();
+    };
+
+    let mut editor = open_editor_from_bytes(&file, "pdfa_claim_marked");
+    mark(&mut editor);
+    let refused = edit_convert_to_pdf_a(&mut editor, 1, &CancelCheck::none()).unwrap_err();
+    assert!(matches!(refused, crate::Error::PdfARefused(_)), "{refused:?}");
+    // A translucent stamp, not yet written, is refused too; an opaque mark is not.
+    let mut editor = open_editor_from_bytes(&file, "pdfa_claim_stamped");
+    crate::host::dispatch::edit_add_stamp(&mut editor, &[0], "Draft", 10.0, 10.0, 80.0, 30.0, 0.4).unwrap();
+    assert!(edit_convert_to_pdf_a(&mut editor, 1, &CancelCheck::none()).is_err(), "a translucent stamp");
+    assert!(edit_convert_to_pdf_a(&mut editor, 2, &CancelCheck::none()).is_ok(), "level a2 allows it");
+    let mut editor = open_editor_from_bytes(&file, "pdfa_claim_opaque");
+    crate::host::dispatch::edit_watermark(
+        &mut editor, None, "DRAFT", 40.0, 0.0, 1.0, 0.5, 0.5, 0.5, "background",
+        crate::host::dispatch::WatermarkPosition::Centre,
+    )
+    .unwrap();
+    edit_convert_to_pdf_a(&mut editor, 1, &CancelCheck::none()).unwrap();
+
+    let mut editor = open_editor_from_bytes(&file, "pdfa_claim_then_marked");
+    edit_convert_to_pdf_a(&mut editor, 1, &CancelCheck::none()).unwrap();
+    let claimed = editor.save_to_bytes().unwrap();
+    let validate = |bytes: Vec<u8>| {
+        let mut doc = crate::PdfDocument::from_bytes(bytes).unwrap();
+        crate::host::dispatch::validate_pdf_a(&mut doc, 1, &CancelCheck::none()).unwrap()
+    };
+    assert!(validate(claimed.clone()).compliant, "the converted file is level a1");
+    let mut editor = open_editor_from_bytes(&claimed, "pdfa_claim_marked_after");
+    mark(&mut editor);
+    let marked = editor.save_to_bytes().unwrap();
+    if let Some(dir) = std::env::var_os("ZZ_OUT") {
+        std::fs::write(std::path::Path::new(&dir).join("claimed.pdf"), &claimed).unwrap();
+        std::fs::write(std::path::Path::new(&dir).join("marked.pdf"), &marked).unwrap();
+    }
+    assert!(!validate(marked).compliant, "a translucent mark breaks level a1");
+}
+
 /// A conversion that cannot embed a font is refused and stages neither the
 /// identification nor the output intent, so the file is not taken for PDF/A. No Dart battery
 /// can observe this: no Dart read reports the XMP packet or the output intent.
