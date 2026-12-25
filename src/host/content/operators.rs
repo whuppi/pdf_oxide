@@ -479,6 +479,10 @@ impl<R: Read, N: Lexical> Operators<R, N> {
             },
             Some(Frame::Dict { entries, key }) => match key.take() {
                 Some(name) => {
+                    let grows = entries.capacity() * std::mem::size_of::<(String, Object)>();
+                    if entries.len() == entries.capacity() && !crate::host::heap::room_for(grows) {
+                        return Err(crate::host::heap::past_limit());
+                    }
                     entries.insert(name, object);
                 },
                 None => match object {
@@ -487,6 +491,10 @@ impl<R: Read, N: Lexical> Operators<R, N> {
                 },
             },
             Some(Frame::Array(items)) => {
+                let grows = items.capacity() * std::mem::size_of::<Object>();
+                if items.len() == items.capacity() && !crate::host::heap::room_for(grows) {
+                    return Err(crate::host::heap::past_limit());
+                }
                 if lone_array && items.len() == TJ_CHUNK {
                     let chunk = std::mem::take(items);
                     items.push(object);

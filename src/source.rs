@@ -260,6 +260,11 @@ impl<'a> Window<'a> {
             return Ok(false);
         }
         let have = self.buf.len();
+        // ── pdf_manipulator patch: a job holds no more than its limit ──
+        if have + self.want > self.buf.capacity() && !crate::host::heap::room_for(self.buf.capacity().max(self.want)) {
+            return Err(crate::host::heap::past_limit());
+        }
+        // ── end pdf_manipulator patch ──
         self.buf.resize(have + self.want, 0);
         let n = self.source.read_at(self.base + have as u64, &mut self.buf[have..])?;
         self.buf.truncate(have + n);

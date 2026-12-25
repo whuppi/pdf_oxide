@@ -70,8 +70,8 @@ impl Forward {
             if skipped < skip {
                 return Ok(Vec::new());
             }
-            let mut out = Vec::new();
-            reader.0.by_ref().take(len).read_to_end(&mut out)?;
+            let out = crate::decoders::stream::read_whole(reader.0.by_ref().take(len), 0)
+                .map_err(io::Error::other)?;
             *here += out.len() as u64;
             Ok(out)
         })();

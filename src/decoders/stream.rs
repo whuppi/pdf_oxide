@@ -245,6 +245,13 @@ fn reserve(out: &mut Vec<u8>, extra: usize, exact: bool) -> std::result::Result<
             return Err(());
         }
     }
+    // ── pdf_manipulator patch: a job holds no more than its limit ──
+    // What the buffer will have grown by, a doubling included.
+    let grows = if exact { extra } else { extra.max(out.capacity()) };
+    if !crate::host::heap::room_for(grows) {
+        return Err(());
+    }
+    // ── end pdf_manipulator patch ──
     let grown = if exact { out.try_reserve_exact(extra) } else { out.try_reserve(extra) };
     grown.map_err(|_| ())
 }

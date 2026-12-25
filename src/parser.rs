@@ -468,6 +468,13 @@ fn parse_array<N: crate::host::file_facts::Lexical>(input: &[u8], depth: usize) 
                 match parse_nested::<N>(remaining, depth) {
                 // ── end pdf_manipulator patch ──
                     Ok((inp, obj)) => {
+                        // ── pdf_manipulator patch: a job holds no more than its limit ──
+                        if objects.len() == objects.capacity()
+                            && !crate::host::heap::room_for(objects.capacity() * std::mem::size_of::<Object>())
+                        {
+                            return Err(past_limit(inp));
+                        }
+                        // ── end pdf_manipulator patch ──
                         objects.push(obj);
                         remaining = inp;
                     },
@@ -489,6 +496,15 @@ fn parse_array<N: crate::host::file_facts::Lexical>(input: &[u8], depth: usize) 
         }
     }
 }
+
+// ── pdf_manipulator patch: a job holds no more than its limit ──
+/// How a parse refused for the job's memory limit fails.
+pub(crate) const PAST_LIMIT: nom::error::ErrorKind = nom::error::ErrorKind::ManyMN;
+
+fn past_limit(at: &[u8]) -> nom::Err<nom::error::Error<&[u8]>> {
+    nom::Err::Failure(nom::error::Error::new(at, PAST_LIMIT))
+}
+// ── end pdf_manipulator patch ──
 
 /// Parse a PDF dictionary: `<< /Key1 value1 /Key2 value2 ... >>`
 ///
@@ -551,7 +567,7 @@ fn parse_entries<N: crate::host::file_facts::Lexical>(input: &[u8], depth: usize
                         let value_result = parse_nested::<N>(inp, depth).or_else(|e| {
                         // ── end pdf_manipulator patch ──
                             // ── pdf_manipulator patch: a value refused for its depth stays refused ──
-                            if matches!(&e, nom::Err::Failure(f) if f.code == nom::error::ErrorKind::TooLarge) {
+                            if matches!(&e, nom::Err::Failure(f) if f.code == nom::error::ErrorKind::TooLarge || f.code == PAST_LIMIT) {
                                 return Err(e);
                             }
                             // ── end pdf_manipulator patch ──
@@ -568,6 +584,13 @@ fn parse_entries<N: crate::host::file_facts::Lexical>(input: &[u8], depth: usize
                         });
                         match value_result {
                             Ok((inp, value)) => {
+                                // ── pdf_manipulator patch: a job holds no more than its limit ──
+                                if dict.len() == dict.capacity()
+                                    && !crate::host::heap::room_for(dict.capacity() * std::mem::size_of::<(String, Object)>())
+                                {
+                                    return Err(past_limit(inp));
+                                }
+                                // ── end pdf_manipulator patch ──
                                 dict.insert(key, value);
                                 remaining = inp;
                             },

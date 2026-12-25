@@ -4111,7 +4111,7 @@ impl PdfDocument {
 
         // Corrupted objects degrade to Null so extraction can continue on
         // partial PDFs rather than aborting.
-        let parse_or_null = |data: &[u8]| -> Object {
+        let parse_or_null = |data: &[u8]| -> Result<Object> {
             // Parse the object data
             log::debug!(
                 "About to parse object {} gen {} ({} bytes)",
@@ -4120,7 +4120,10 @@ impl PdfDocument {
                 data.len()
             );
             match crate::parser::parse_object_with::<N>(data) {
-                Ok((_, parsed_obj)) => parsed_obj,
+                Ok((_, parsed_obj)) => Ok(parsed_obj),
+                Err(nom::Err::Failure(e)) if e.code == crate::parser::PAST_LIMIT => {
+                    Err(crate::host::heap::past_limit())
+                },
                 Err(e) => {
                     let error_kind = match &e {
                         nom::Err::Incomplete(_) => "Incomplete data",
@@ -4138,7 +4141,7 @@ impl PdfDocument {
                         offset,
                         error_kind
                     );
-                    Object::Null
+                    Ok(Object::Null)
                 },
             }
         };
@@ -4153,7 +4156,7 @@ impl PdfDocument {
                     facts.bad_endobj_start = before;
                     facts.bad_endobj_end = after;
                 });
-                parse_or_null(&window.buf[content_start..at])
+                parse_or_null(&window.buf[content_start..at])?
             },
             Some(BodyEnd::Stream(keyword)) => {
                 self.load_stream_object::<N>(obj_ref, offset, &mut window, content_start, keyword, facts)?
@@ -4173,7 +4176,7 @@ impl PdfDocument {
                     spec_section: Some("7.5"),
                 });
                 // Don't fail - try to parse what we have
-                parse_or_null(&window.buf[content_start..])
+                parse_or_null(&window.buf[content_start..])?
             },
         };
         // ── end pdf_manipulator patch ──
@@ -4244,6 +4247,9 @@ impl PdfDocument {
 
         let mut dict = match crate::parser::parse_object_with::<N>(&window.buf[content_start..keyword]) {
             Ok((rest, Object::Dictionary(d))) if rest.iter().all(|&b| is_space(b)) => d,
+            Err(nom::Err::Failure(e)) if e.code == crate::parser::PAST_LIMIT => {
+                return Err(crate::host::heap::past_limit());
+            },
             _ => {
                 log::warn!(
                     "Object {} at offset {} is corrupted (stream dictionary), using Null \
