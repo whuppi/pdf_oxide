@@ -18,16 +18,15 @@
 //!   the mailbox sender, the executor cancel flag, the cancel-flag map,
 //!   and the I/O channel registry. Each is documented at its site.
 //!
-//! ## Terminate protocol (why no notify callback ever fires after a terminate)
+//! ## Terminate protocol (why no request is ever posted after a terminate)
 //!
 //! Terminating an executor or cancelling a job wakes parked I/O by taking each
 //! channel's SyncPair mutex, setting FLAG_CANCELLED, and notifying.
 //! Readers/writers hold that same mutex from request-write through
-//! their notify call into the condvar wait. Therefore a terminate can only
+//! their post into the condvar wait. Therefore a terminate can only
 //! land while the executor thread is parked (or absent) — never between
-//! its cancel-flag re-check and its notify call. Once the terminate returns, the
-//! executor thread will never invoke a Dart notify callback again, so the
-//! caller may close NativeCallables immediately.
+//! its cancel-flag re-check and its post. Once the terminate returns, the
+//! executor thread posts no further request.
 
 use crate::host::bridge_api::{handle_request, BoxedReader, BoxedWriter};
 use crate::host::binary_codec::ResponseWriter;
@@ -296,6 +295,9 @@ pub struct ExecutorController {
     /// Why the executor got no thread, once it was refused one. It then takes
     /// no lease, and every job and reset is answered with this.
     pub(crate) refusal: std::sync::OnceLock<String>,
+    /// True once the host's isolate has ended. Held while the executor posts,
+    /// so no post can start after [`ExecutorController::host_gone`] returns.
+    gone: Mutex<bool>,
 }
 
 impl ExecutorController {
@@ -312,7 +314,21 @@ impl ExecutorController {
             last_lease: AtomicU64::new(0),
             heap_peak: AtomicUsize::new(0),
             refusal: std::sync::OnceLock::new(),
+            gone: Mutex::new(false),
         }
+    }
+
+    /// Posts `bytes` to the host's `port`, unless the host is gone.
+    pub(crate) fn answer(&self, port: i64, bytes: Vec<u8>) {
+        let gone = self.gone.lock().unwrap();
+        if !*gone {
+            post_result(port, bytes);
+        }
+    }
+
+    /// The host's isolate has ended: nothing is posted to it from here on.
+    pub(crate) fn host_gone(&self) {
+        *self.gone.lock().unwrap() = true;
     }
 
     /// The executor's peak heap since its last reset; see the field.
@@ -457,7 +473,7 @@ pub fn executor_main(mailbox: Receiver<Mail>, controller: Arc<ExecutorController
                     }
                     None => ResponseWriter::error(ENGINE_DEAD_MESSAGE),
                 };
-                post_result(result_port, answer);
+                controller.answer(result_port, answer);
             }
         }
     }
@@ -493,7 +509,7 @@ fn submitted_bytes(job: &Job) -> usize {
 
 /// Post the executor-dead error for a job that arrives after a panic.
 fn fail_job(controller: &ExecutorController, job: Job) {
-    post_result(job.result_port, ResponseWriter::error(ENGINE_DEAD_MESSAGE));
+    controller.answer(job.result_port, ResponseWriter::error(ENGINE_DEAD_MESSAGE));
     controller.cancel_flags.lock().unwrap().remove(&job.job_id);
 }
 
@@ -555,7 +571,7 @@ fn run_job(state: &mut EngineState, controller: &ExecutorController, job: Job) -
     // owns completion after terminate); this post is a harmless no-op if
     // the port is closed.
     if controller.cancel.load(Ordering::SeqCst) || job.cancel.load(Ordering::SeqCst) {
-        post_result(job.result_port, ResponseWriter::cancelled());
+        controller.answer(job.result_port, ResponseWriter::cancelled());
         controller.cancel_flags.lock().unwrap().remove(&job.job_id);
         *controller.running.lock().unwrap() = None;
         return true;
@@ -638,7 +654,7 @@ fn run_job(state: &mut EngineState, controller: &ExecutorController, job: Job) -
     }
     *controller.running.lock().unwrap() = None;
     controller.heap_peak.store(heap::peak(), Ordering::SeqCst);
-    post_result(job.result_port, bytes);
+    controller.answer(job.result_port, bytes);
     survives
 }
 
@@ -648,7 +664,12 @@ fn run_job(state: &mut EngineState, controller: &ExecutorController, job: Job) -
 /// Handing Dart the buffer to free later would free it twice at a process's
 /// end: once the VM has torn its ports down, `Dart_PostCObject` runs the
 /// finalizer of the message it drops and still answers false, on which the
-/// poster must free the buffer it is told it still owns.
+/// poster must free the buffer it is told it still owns. Read in Dart SDK
+/// 3.14.0, `runtime/vm/port.cc`.
+///
+/// A thread of an executor posts through [`ExecutorController::answer`], which
+/// posts nothing to a host that is gone. The refused post is the second wall,
+/// for a process that ends without running the host's finalizer.
 pub(crate) fn post_result(port: i64, mut bytes: Vec<u8>) {
     // allo-isolate frees the buffer after the post as a Vec whose capacity is
     // its length.

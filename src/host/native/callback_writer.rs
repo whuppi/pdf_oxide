@@ -82,7 +82,11 @@ impl CallbackWriter {
             return Err(crate::host::native::cancel::cancelled());
         }
 
-        self.notify.ring();
+        // A refused post is a host that is gone: nothing will answer.
+        if !self.notify.ring() {
+            self.pending = 0;
+            return Err(crate::host::native::cancel::cancelled());
+        }
 
         let flags = sb::wait_for_response(
             pair,
@@ -190,6 +194,24 @@ mod tests {
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
     /// The host's acknowledgement of the chunk just announced.
+    #[test]
+    fn a_write_whose_request_is_refused_ends_at_once() {
+        // Leaked: a write that hangs must keep its buffer.
+        let buf = Box::leak(vec![0u8; wc::TOTAL_SIZE].into_boxed_slice()).as_mut_ptr();
+        unsafe { sb::init_sync(buf, wc::OFFSET_SYNC_PTR) };
+        let address = buf as usize;
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut writer = unsafe {
+                CallbackWriter::new(address as *mut u8, Notify::Refusing, CancelFlags::unconnected())
+            };
+            let ended = writer.write_all(&[1u8; 4]).and_then(|()| writer.flush());
+            sent.send(ended.is_err()).ok();
+        });
+        let refused = received.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(refused, Ok(true), "the write waited for a host that is gone");
+    }
+
     unsafe extern "C" fn acknowledging_notify(_: i64) {
         CHUNKS.fetch_add(1, Ordering::SeqCst);
         let buf = CHANNEL.load(Ordering::SeqCst);

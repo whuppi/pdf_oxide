@@ -111,7 +111,7 @@ fn answer_pending(p: PendingStart, answer: &[u8]) {
             Mail::Job(job) => job.result_port,
             Mail::Reset { result_port } => result_port,
         };
-        post_result(port, answer.to_vec());
+        p.controller.answer(port, answer.to_vec());
     }
     p.controller.cancel_flags.lock().unwrap().clear();
 }
@@ -510,7 +510,18 @@ pub extern "C" fn executor_terminate(executor_key: u64) {
 /// the executor's key. A key is a count from 1, so it fits a 32-bit pointer.
 #[no_mangle]
 pub extern "C" fn executor_terminate_token(token: *mut std::ffi::c_void) {
-    terminate(token as usize as u64);
+    abandon_in(budget(), token as usize as u64);
+}
+
+/// Terminates the executor of a host that is gone: from here on nothing is
+/// posted to it, neither a request (the terminate cancels every channel under
+/// its pair lock) nor a result (the flag is set under the lock of every post).
+fn abandon_in(budget: &Mutex<Budget>, executor_key: u64) {
+    let controller = table().lock().unwrap().get(&executor_key).cloned();
+    if let Some(controller) = controller {
+        controller.host_gone();
+    }
+    terminate_in(budget, executor_key);
 }
 
 /// Release one held channel (its handle was disposed). The caller
@@ -1016,6 +1027,53 @@ mod tests {
         let key = boot();
         executor_terminate_token(key as usize as *mut std::ffi::c_void);
         assert!(controller_for(key).is_none());
+    }
+
+    /// The port whose posts [`recording`] counts.
+    const WATCHED: i64 = 0x5EEE_0001;
+
+    static WATCHED_POSTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// A `Dart_PostCObject` that takes every post and counts the watched
+    /// port's.
+    unsafe extern "C" fn recording(port: i64, _message: *mut allo_isolate::ffi::DartCObject) -> bool {
+        if port == WATCHED {
+            WATCHED_POSTS.fetch_add(1, Ordering::SeqCst);
+        }
+        true
+    }
+
+    #[test]
+    fn an_executor_whose_host_is_gone_posts_no_result() {
+        unsafe { allo_isolate::store_dart_post_cobject(recording) };
+        let (key, lease) = spawn_leased();
+        let controller = controller_for(key).unwrap();
+        let mut source = ParkedSource::new();
+        let mut running = parked_job(1, &mut source);
+        running.result_port = WATCHED;
+        submit(key, lease, running);
+        assert!(wait_running(&controller), "lane never started the job");
+        let mut queued = quiet_job(2);
+        queued.result_port = WATCHED;
+        submit(key, lease, queued);
+
+        executor_terminate_token(key as usize as *mut std::ffi::c_void);
+        assert!(wait_until(Duration::from_secs(5), || tickets_empty(&controller)));
+        assert_eq!(WATCHED_POSTS.load(Ordering::SeqCst), 0, "a gone host was posted a result");
+    }
+
+    #[test]
+    fn a_queued_executor_whose_host_is_gone_posts_nothing() {
+        unsafe { allo_isolate::store_dart_post_cobject(recording) };
+        let budget = impatient_budget(0, Duration::from_secs(30));
+        let key = boot_in(budget);
+        let lease = begin_lease(key);
+        let mut job = quiet_job(1);
+        job.result_port = WATCHED;
+        submit(key, lease, job);
+        abandon_in(budget, key);
+        assert!(budget.lock().unwrap().waiters.is_empty());
+        assert_eq!(WATCHED_POSTS.load(Ordering::SeqCst), 0, "a gone host was posted a result");
     }
 
     #[test]

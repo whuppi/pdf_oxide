@@ -109,7 +109,10 @@ fn trip(
         return Err(cancelled_read());
     }
 
-    notify.ring();
+    // A refused post is a host that is gone: nothing will answer.
+    if !notify.ring() {
+        return Err(cancelled_read());
+    }
 
     let flags = sb::wait_for_response(
         pair,
@@ -224,6 +227,29 @@ mod tests {
         assert_eq!(reader.seek(SeekFrom::Start(0)).unwrap(), 0);
 
         unsafe { sb::destroy_sync(buf.as_mut_ptr(), rc::OFFSET_SYNC_PTR); }
+    }
+
+    /// Runs `work` on a thread of its own and answers what it ended with, or
+    /// nothing when it is still waiting after five seconds.
+    fn within_five_seconds<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sent.send(work()).ok());
+        received.recv_timeout(std::time::Duration::from_secs(5)).ok()
+    }
+
+    #[test]
+    fn a_read_whose_request_is_refused_ends_at_once() {
+        // Leaked: a read that hangs must keep its buffer.
+        let buf = Box::leak(vec![0u8; rc::TOTAL_SIZE].into_boxed_slice()).as_mut_ptr();
+        unsafe { sb::init_sync(buf, rc::OFFSET_SYNC_PTR) };
+        let address = buf as usize;
+        let ended = within_five_seconds(move || {
+            let mut reader = unsafe {
+                CallbackReader::new(address as *mut u8, Notify::Refusing, 1000, CancelFlags::unconnected(), Plan::native(1, rc::DATA_CAPACITY))
+            };
+            reader.read(&mut [0u8; 16]).map_err(|error| error.kind())
+        });
+        assert!(ended.expect("the read waited for a host that is gone").is_err());
     }
 
     #[test]
