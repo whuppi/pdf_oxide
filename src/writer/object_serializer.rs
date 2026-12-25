@@ -627,10 +627,7 @@ pub(crate) fn hoist_appearance_streams(
     let mut extracted = Vec::new();
     let mut hoist = |slot: &mut Object, out: &mut Vec<(u32, Object)>| {
         if matches!(slot, Object::Stream { .. }) {
-            let id = *next_id;
-            *next_id += 1;
-            let stream = std::mem::replace(slot, Object::Reference(ObjectRef::new(id, 0)));
-            out.push((id, stream));
+            hoist_stream(slot, next_id, out);
         }
     };
 
@@ -651,6 +648,31 @@ pub(crate) fn hoist_appearance_streams(
     }
 
     extracted
+}
+
+/// The stream in `slot` and, first, the forms its resources hold inline (a
+/// transparency group of an appearance), each moved to `out` under an id of its
+/// own, the slot left as a reference to it.
+fn hoist_stream(slot: &mut Object, next_id: &mut u32, out: &mut Vec<(u32, Object)>) {
+    if let Object::Stream { dict, .. } = slot {
+        if let Some(resources) = dict.get_mut("Resources") {
+            hoist_resource_forms(resources, next_id, out);
+        }
+    }
+    let id = *next_id;
+    *next_id += 1;
+    out.push((id, std::mem::replace(slot, Object::Reference(ObjectRef::new(id, 0)))));
+}
+
+/// Moves each form held inline in the `/XObject` entry of `resources` to `out`.
+pub(crate) fn hoist_resource_forms(resources: &mut Object, next_id: &mut u32, out: &mut Vec<(u32, Object)>) {
+    let Object::Dictionary(resources) = resources else { return };
+    let Some(Object::Dictionary(forms)) = resources.get_mut("XObject") else { return };
+    for form in forms.values_mut() {
+        if matches!(form, Object::Stream { .. }) {
+            hoist_stream(form, next_id, out);
+        }
+    }
 }
 
 #[cfg(test)]

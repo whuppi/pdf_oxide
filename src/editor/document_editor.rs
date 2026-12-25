@@ -9668,11 +9668,13 @@ impl DocumentEditor {
 
     /// Draws into `flat` the first `count` annotations the session added to
     /// source page `page`, built as the save would write them.
-    fn draw_added_annotations(&self, page: usize, count: usize, flat: &mut Flattened) {
+    fn draw_added_annotations(&mut self, page: usize, count: usize, flat: &mut Flattened) {
         let Some(added) = self.modified_annotations.get(&page).filter(|_| count > 0) else {
             return;
         };
         let page_refs = self.source.all_page_refs().unwrap_or_default();
+        // A form an appearance holds inline is written as an object of its own.
+        let mut next_id = self.next_object_id;
         let reals = |object: Option<&Object>| -> Option<Vec<f32>> {
             Some(
                 object?
@@ -9694,14 +9696,19 @@ impl DocumentEditor {
                 let normal = dict.get("AP")?.as_dict()?.get("N")?;
                 let form = normal.as_dict()?;
                 let (rest, body) = AnnotationAppearance::stream_of(normal);
+                let mut resources = form.get("Resources").cloned();
+                let mut extra_objects = Vec::new();
+                if let Some(resources) = &mut resources {
+                    crate::writer::hoist_resource_forms(resources, &mut next_id, &mut extra_objects);
+                }
                 Some(AnnotationAppearance {
                     dict: rest,
                     body,
                     bbox: reals(form.get("BBox"))?.try_into().ok()?,
                     annot_rect: reals(dict.get("Rect"))?.try_into().ok()?,
                     matrix: reals(form.get("Matrix")).and_then(|m| m.try_into().ok()),
-                    resources: form.get("Resources").cloned(),
-                    extra_objects: Vec::new(),
+                    resources,
+                    extra_objects,
                 })
             });
             if let Some(appearance) = drawn {
@@ -9709,6 +9716,7 @@ impl DocumentEditor {
                 flat.added.insert(at);
             }
         }
+        self.next_object_id = next_id;
     }
     // ── end pdf_manipulator patch ──
 

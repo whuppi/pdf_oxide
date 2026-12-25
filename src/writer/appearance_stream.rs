@@ -621,14 +621,47 @@ impl AppearanceStreamBuilder {
     }
 
     // ── pdf_manipulator patch: an appearance carries its own opacity ──
-    /// Paints the whole appearance at `opacity`, stroking and filling alike:
-    /// ISO 32000-1 Table 170 has a viewer ignore the annotation's `/CA` when it
-    /// has an appearance.
+    /// Paints the whole appearance at `opacity`, as one thing: ISO 32000-1
+    /// Table 170 has a viewer ignore the annotation's `/CA` when it has an
+    /// appearance, and an alpha on each object would darken where two of them
+    /// overlap (a label over a border). The drawing becomes a transparency
+    /// group of its own, which the appearance paints once at that alpha. The
+    /// group is a stream inside the resources until the save makes it an
+    /// object (`hoist_appearance_streams`).
     pub(crate) fn with_opacity(mut self, opacity: f32) -> Self {
         if opacity < 1.0 {
-            let mut content = b"/GS1 gs\n".to_vec();
-            content.append(&mut self.content);
-            self.content = content;
+            let (mut group, content) = self.build();
+            group.insert(
+                "Group".to_string(),
+                Object::Dictionary(HashMap::from([(
+                    "S".to_string(),
+                    Object::Name("Transparency".to_string()),
+                )])),
+            );
+            // The appearance's own matrix places it; the group draws inside.
+            group.remove("Matrix");
+            // The appearance's /BBox clips the whole. The group's own box must
+            // not clip a second time: a border stroked on the edge and a label
+            // wider than the box reach past it, and are drawn as at full
+            // opacity.
+            let b = self.bbox;
+            group.insert(
+                "BBox".to_string(),
+                Object::Array(
+                    [b.x - b.width, b.y - b.height, b.x + 2.0 * b.width, b.y + 2.0 * b.height]
+                        .into_iter()
+                        .map(|v| Object::Real(f64::from(v)))
+                        .collect(),
+                ),
+            );
+            self.content = b"/GS1 gs\n/Faded Do\n".to_vec();
+            self.resources = HashMap::from([(
+                "XObject".to_string(),
+                Object::Dictionary(HashMap::from([(
+                    "Faded".to_string(),
+                    Object::stream(group, bytes::Bytes::from(content)),
+                )])),
+            )]);
             self.add_ext_gstate("GS1", opacity.max(0.0));
         }
         self
