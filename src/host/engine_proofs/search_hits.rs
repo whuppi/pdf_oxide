@@ -187,6 +187,34 @@ fn a_match_over_two_lines_has_one_box_for_each_line() {
     }
 }
 
+/// The space the index puts between two runs is no glyph, so a match of it
+/// alone is no hit.
+#[test]
+fn a_match_of_separators_alone_is_no_hit() {
+    let source = page_with(
+        "BT /F1 12 Tf 1 0 0 1 60 150 Tm (one) Tj 1 0 0 1 200 150 Tm (two) Tj ET\n",
+        "",
+    );
+    assert_eq!(hits(&source, " ").len(), 0);
+    let mode = SearchMode { regex: true, ..SearchMode::default() };
+    assert_eq!(search(&source, r"\s+", mode).len(), 0);
+    assert_eq!(hits(&source, "one two").len(), 1);
+}
+
+/// Two cells of one row are two boxes, so nothing between them is covered.
+#[test]
+fn a_match_across_a_table_row_has_a_box_for_each_cell() {
+    let source = page_with(
+        "BT /F1 12 Tf 1 0 0 1 60 150 Tm (total) Tj 1 0 0 1 300 150 Tm (42) Tj ET\n",
+        "",
+    );
+    let found = hits(&source, "total 42");
+    assert_eq!(found.len(), 1);
+    let rects = &found[0].rects;
+    assert_eq!(rects.len(), 2, "{rects:?}");
+    assert!(rects[0].x + rects[0].width < 100.0 && rects[1].x > 299.0, "{rects:?}");
+}
+
 /// A run with a kern in it and a word space is cut where its glyphs are.
 #[test]
 fn a_hit_after_a_kern_is_where_the_glyphs_are() {
@@ -366,4 +394,29 @@ fn a_word_drawn_in_two_fonts_reads_in_search_as_in_text() {
     let text = doc.extract_text(0).unwrap();
     let joined = text.split_whitespace().any(|w| w == "Hypertext");
     assert_eq!(hits(&source, "Hypertext").len(), usize::from(joined), "{text:?}");
+}
+
+/// The bytes the index of a page takes, which its cache holds at most
+/// [`SEARCH_INDEX_BYTES`](crate::host::font_budget::SEARCH_INDEX_BYTES) of:
+/// a page of 5,000 glyphs in 100 lines, and one of 600 short runs. No Dart
+/// battery can observe the cache's entries.
+#[test]
+fn the_index_of_a_page_takes_its_declared_bytes() {
+    let mut dense = String::from("BT /F1 6 Tf 7 TL 20 780 Td ");
+    for _ in 0..100 {
+        dense += "(lorem ipsum dolor sit amet consectetur adipiscing) ' ";
+    }
+    dense += "ET";
+    let mut words = String::from("BT /F1 9 Tf ");
+    for row in 0..60 {
+        for column in 0..10 {
+            words += &format!("1 0 0 1 {} {} Tm (word) Tj ", 20 + column * 55, 750 - row * 12);
+        }
+    }
+    words += "ET";
+    for (content, most) in [(dense, 28_295), (words, 34_295)] {
+        let doc = pages_of_content(std::slice::from_ref(&content));
+        let bytes = doc.search_page_index(0).unwrap().bytes();
+        assert!(bytes <= most, "{bytes} bytes");
+    }
 }

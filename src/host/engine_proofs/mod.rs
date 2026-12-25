@@ -183,6 +183,7 @@ mod render_resampling;
 #[cfg(feature = "rendering")]
 mod render_stream;
 mod scan_proof;
+mod row_snapping_same;
 #[cfg(feature = "extract")]
 mod search_hits;
 #[cfg(feature = "rendering")]
@@ -223,3 +224,4 @@ mod zapf_dingbats;
 #[cfg(feature = "rendering")]
 mod editor_redact_overlay;
 mod word_offsets;
+mod rotated_lines;
