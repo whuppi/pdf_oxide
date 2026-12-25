@@ -20732,15 +20732,26 @@ impl PdfDocument {
         &self,
         page_index: usize,
     ) -> Result<crate::host::content::Operators<crate::host::content::PartsReader, N>> {
-        use crate::host::content::{Mode, Operators, PartsReader};
-        use std::sync::atomic::{AtomicU64, Ordering};
-
         self.ensure_encryption_initialized()?;
         let page = self.get_page(page_index)?;
         let page_dict = page.as_dict().ok_or_else(|| Error::ParseError {
             offset: 0,
             reason: "Page is not a dictionary".to_string(),
         })?;
+        self.content_operators(page_index, page_dict.get("Contents"), |r| self.load_object(r))
+    }
+
+    /// The operators of a page's `/Contents` value, its references loaded by
+    /// `load`: the editor's own read a page it has staged.
+    pub(crate) fn content_operators<N: crate::host::file_facts::Lexical>(
+        &self,
+        page_index: usize,
+        contents: Option<&Object>,
+        load: impl Fn(ObjectRef) -> Result<Object>,
+    ) -> Result<crate::host::content::Operators<crate::host::content::PartsReader, N>> {
+        use crate::host::content::{Mode, Operators, PartsReader};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
         let unreadable = Arc::new(AtomicU64::new(0));
 
         // The parts of an array: a reference that cannot be loaded is skipped
@@ -20752,7 +20763,7 @@ impl PdfDocument {
                     continue;
                 }
                 match item.as_reference() {
-                    Some(r) => match self.load_object(r) {
+                    Some(r) => match load(r) {
                         Ok(part) => parts.push(part),
                         Err(e) => {
                             log::warn!(
@@ -20769,11 +20780,11 @@ impl PdfDocument {
             parts
         };
 
-        let source = match page_dict.get("Contents") {
+        let source = match contents {
             Some(Object::Null) | None => PartsReader::of_array(Vec::new(), Arc::clone(&unreadable)),
             Some(contents) => {
                 let loaded = match contents.as_reference() {
-                    Some(r) => Some(self.load_object(r)?),
+                    Some(r) => Some(load(r)?),
                     None => None,
                 };
                 let object = loaded.as_ref().unwrap_or(contents);
@@ -25554,6 +25565,9 @@ impl PdfDocument {
         let mut ctm_stack = vec![crate::content::Matrix::identity()];
         let mut paint_order: usize = 0;
         let mut xobject_stack: Vec<crate::object::ObjectRef> = Vec::new();
+        // ── pdf_manipulator patch: forms that draw each other many times over are a limit ──
+        let mut draws_in_forms = 0usize;
+        // ── end pdf_manipulator patch ──
 
         // ── pdf_manipulator patch: a cancel stops the page's operators within a stride ──
         let mut stride = crate::cancel::Stride::job();
@@ -25585,16 +25599,21 @@ impl PdfDocument {
                             .last()
                             .copied()
                             .unwrap_or_else(crate::content::Matrix::identity);
-                        if let Ok(mut more) = self.collect_handles_from_do(
+                        // ── pdf_manipulator patch: a limit is the page's error ──
+                        match self.collect_handles_from_do(
                             &name,
                             xobj_dict_map,
                             resources.as_ref(),
                             ctm,
                             &mut paint_order,
                             &mut xobject_stack,
+                            &mut draws_in_forms,
                         ) {
-                            handles.append(&mut more);
+                            Ok(mut more) => handles.append(&mut more),
+                            Err(e @ Error::ResourceLimit(_)) => return Err(e),
+                            Err(_) => {},
                         }
+                        // ── end pdf_manipulator patch ──
                     }
                 },
                 Operator::InlineImage { dict, data } => {
@@ -25630,6 +25649,7 @@ impl PdfDocument {
         ctm: crate::content::Matrix,
         paint_order: &mut usize,
         xobject_stack: &mut Vec<crate::object::ObjectRef>,
+        draws_in_forms: &mut usize,
     ) -> Result<Vec<crate::extractors::images::PdfImageHandle<'s>>> {
         use crate::extractors::images::image_handle_from_xobject;
 
@@ -25684,6 +25704,7 @@ impl PdfDocument {
                         ctm,
                         paint_order,
                         xobject_stack,
+                        draws_in_forms,
                     )
                 } else {
                     Ok(Vec::new())
@@ -25716,6 +25737,7 @@ impl PdfDocument {
         parent_ctm: crate::content::Matrix,
         paint_order: &mut usize,
         xobject_stack: &mut Vec<crate::object::ObjectRef>,
+        draws_in_forms: &mut usize,
     ) -> Result<Vec<crate::extractors::images::PdfImageHandle<'s>>> {
         use crate::content::Operator;
         use crate::extractors::images::image_handle_from_inline;
@@ -25821,16 +25843,29 @@ impl PdfDocument {
                             .last()
                             .copied()
                             .unwrap_or_else(crate::content::Matrix::identity);
-                        if let Ok(mut more) = self.collect_handles_from_do(
+                        // ── pdf_manipulator patch: draws inside forms are bounded, and a limit is the page's error ──
+                        *draws_in_forms += 1;
+                        if *draws_in_forms > crate::host::images::inventory::MAX_DRAWS_IN_FORMS {
+                            xobject_stack.pop();
+                            return Err(crate::host::images::inventory::too_many_draws());
+                        }
+                        match self.collect_handles_from_do(
                             &name,
                             xobj_d,
                             Some(&form_resources),
                             current_ctm,
                             paint_order,
                             xobject_stack,
+                            draws_in_forms,
                         ) {
-                            handles.append(&mut more);
+                            Ok(mut more) => handles.append(&mut more),
+                            Err(e @ Error::ResourceLimit(_)) => {
+                                xobject_stack.pop();
+                                return Err(e);
+                            },
+                            Err(_) => {},
                         }
+                        // ── end pdf_manipulator patch ──
                     }
                 },
 

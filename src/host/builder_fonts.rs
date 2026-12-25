@@ -31,7 +31,9 @@ use crate::error::{Error, Result};
 use crate::fonts::encoding::{math_alphanumeric_base, unicode_to_winansi};
 use crate::host::font_env;
 use crate::writer::{ContentStreamOp, FontManager, FontWeight};
+use std::borrow::Cow;
 use std::sync::Arc;
+use unicode_normalization::UnicodeNormalization;
 
 /// Whether the standard fonts' encoding has a glyph for `c`.
 pub(crate) fn encodable(c: char) -> bool {
@@ -42,6 +44,48 @@ pub(crate) fn encodable(c: char) -> bool {
 /// Whether `text` holds a character the standard fonts cannot encode.
 pub(crate) fn needs_fallback(text: &str) -> bool {
     !text.chars().all(encodable)
+}
+
+/// Whether `c` draws nothing of itself, so no font has to hold it: the code
+/// points Unicode marks default-ignorable that text carries, such as joiners,
+/// the zero-width space, the byte-order mark, direction marks and variation
+/// selectors.
+fn ignorable(c: char) -> bool {
+    matches!(c as u32,
+        0x034F | 0x180B..=0x180E | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064
+        | 0x2066..=0x206F | 0xFE00..=0xFE0F | 0xFEFF | 0xE0000..=0xE0FFF)
+}
+
+/// `text` as it is drawn: composed (NFC), so a letter and its mark that the
+/// standard font holds as one stay one, without the characters that draw
+/// nothing.
+fn composed(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(text.nfc().filter(|&c| !ignorable(c)).collect())
+}
+
+/// Whether a zero-width joiner makes one picture of emoji on both sides of it.
+fn joins_emoji(text: &str) -> bool {
+    let pictograph = |c: char| matches!(c as u32, 0x2600..=0x27BF | 0x1F000..=0x1FAFF);
+    let mut before = false;
+    let mut joined = false;
+    for c in text.chars() {
+        match c {
+            '\u{200d}' => joined = before,
+            // A selector or a skin tone belongs to the emoji before it.
+            '\u{fe0f}' | '\u{1f3fb}'..='\u{1f3ff}' => {},
+            c => {
+                if joined && pictograph(c) {
+                    return true;
+                }
+                joined = false;
+                before = pictograph(c);
+            },
+        }
+    }
+    false
 }
 
 /// The script of `c` when its text needs shaping to be right: joining and
@@ -171,6 +215,14 @@ fn char_width(faces: &Faces<'_>, metrics: &FontManager, c: char, font_name: &str
 /// written in must encode it, or a fallback must cover it. `op` names the
 /// call that writes the text.
 pub(crate) fn check_text(text: &str, font_name: &str, op: &str) -> Result<()> {
+    if joins_emoji(text) {
+        return Err(Error::Unsupported(format!(
+            "{op}: an emoji sequence joined into one picture needs shaping, which the builder does not do; \
+             nothing was written"
+        )));
+    }
+    let text = composed(text);
+    let text = text.as_ref();
     if !needs_fallback(text) {
         return Ok(());
     }
@@ -204,7 +256,14 @@ pub(crate) fn check_text(text: &str, font_name: &str, op: &str) -> Result<()> {
 }
 
 /// The width of `text` at `size` with each character in the face that draws it.
+/// Text the standard font encodes whole is measured in it alone, so no face is
+/// decoded or fetched for it.
 pub(crate) fn text_width(text: &str, font_name: &str, size: f32) -> f32 {
+    let text = composed(text);
+    if !needs_fallback(&text) {
+        let metrics = FontManager::new();
+        return text.chars().map(|c| metrics.char_width(c, font_name, size)).sum();
+    }
     let env = font_env::current();
     let candidates = candidates(&env);
     let faces = Faces::new(&candidates);
@@ -217,6 +276,8 @@ pub(crate) fn text_width(text: &str, font_name: &str, size: f32) -> f32 {
 /// characters; a piece wider than a line stands alone on one, as the standard
 /// layout does.
 pub(crate) fn wrap_paragraph(text: &str, font_name: &str, size: f32, max_width: f32) -> Vec<(String, f32)> {
+    let text = composed(text);
+    let text = text.as_ref();
     let env = font_env::current();
     let candidates = candidates(&env);
     let faces = Faces::new(&candidates);
@@ -319,6 +380,9 @@ pub(crate) fn forget_advances() {
 /// of Han wraps and aligns by the width of its glyphs, not by the 500 units
 /// the standard font's table gives a character it has no glyph for.
 pub(crate) fn advance_em(c: char) -> f32 {
+    if ignorable(c) {
+        return 0.0;
+    }
     let env = font_env::current();
     ADVANCES.with(|cell| {
         let mut cell = cell.borrow_mut();
@@ -394,6 +458,11 @@ impl Router {
                 ContentStreamOp::SetFont(name, size) => font = (name.clone(), *size),
                 ContentStreamOp::ShowText(text) if needs_fallback(text) => {
                     check_text(text, &font.0, op)?;
+                    let text = composed(text);
+                    if !needs_fallback(&text) {
+                        routed.push(ContentStreamOp::ShowText(text.into_owned()));
+                        continue;
+                    }
                     let faces = faces.get_or_insert_with(|| Faces::new(self.candidates()));
                     let mut runs: Vec<(Option<usize>, String)> = Vec::new();
                     for c in text.chars() {
@@ -433,7 +502,7 @@ impl Router {
         let faces = Faces::new(self.candidates());
         (0..self.candidates().len())
             .find(|&i| {
-                text.chars().filter(|c| !c.is_control()).all(|c| {
+                text.chars().filter(|&c| !c.is_control() && !ignorable(c)).all(|c| {
                     faces.allowed[i] && faces.parsed[i].as_ref().is_some_and(|f| has_glyph(f, c))
                 })
             })

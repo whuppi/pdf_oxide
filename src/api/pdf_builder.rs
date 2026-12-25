@@ -3147,6 +3147,7 @@ impl PdfBuilder {
                 // transparent PNGs added via `Pdf::from_image[s]`
                 // render with their alpha channel intact.
                 soft_mask: image.soft_mask.clone(),
+                orientation: image.orientation,
                 matrix: None,
                 is_artifact: false,
                 // ── pdf_manipulator patch: the image streams from its source ──

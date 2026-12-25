@@ -186,6 +186,11 @@ pub fn decide(kind: &Kind, uses: &[Use], policy: &Policy) -> Decision {
     let Some(ppi) = ppi_min(kind, uses) else {
         return Decision::Keep(KeepReason::NoPlacement);
     };
+    // Every rewrite holds 8 bits a sample: a deeper image would lose half of
+    // what it stores, which a lossless policy does not allow.
+    if !policy.allow_lossy && kind.bits > 8 {
+        return Decision::Keep(KeepReason::AlreadyOptimal);
+    }
     if let Some(target) = target_ppi(kind, policy) {
         if ppi > target * policy.downsample_threshold {
             let scale = target / ppi;
@@ -503,9 +508,22 @@ mod tests {
         );
     }
 
+    /// The writer's samples are 8 bits, so a lossless policy keeps a 16-bit
+    /// image whole, downsampled or not.
+    #[test]
+    fn lossless_policy_keeps_a_sixteen_bit_image() {
+        let deep = kind(Encoding::Raw, ColorModel::Gray, 16, 64, 64);
+        for uses in [[placed(64.0)], [placed(8.0)]] {
+            assert_eq!(
+                decide(&deep, &uses, &lossless()),
+                Decision::Keep(KeepReason::AlreadyOptimal)
+            );
+        }
+    }
+
     #[test]
     fn lossless_policy_never_picks_a_lossy_codec_and_leaves_palettes_alone() {
-        let rgb = kind(Encoding::Raw, ColorModel::Rgb, 16, 64, 64);
+        let rgb = kind(Encoding::Raw, ColorModel::Rgb, 8, 64, 64);
         assert_eq!(
             decide(&rgb, &[placed(64.0)], &lossless()),
             Decision::Reencode {

@@ -203,6 +203,12 @@ impl Drop for JobGuard {
     }
 }
 
+/// The check installed by [`enter`] on this thread, or one that never
+/// cancels: for a decoder that takes its own.
+pub(crate) fn current() -> CancelCheck {
+    CURRENT.with(|current| current.borrow().clone().unwrap_or_default())
+}
+
 /// Polls the check installed by [`enter`]: the cancelled error once the job
 /// is cancelled, `Ok` when nothing is installed.
 pub fn poll() -> Result<()> {

@@ -18,6 +18,7 @@ use std::io::{self, BufReader, Read, Write};
 use crate::cancel::CancelCheck;
 use crate::encryption::stream::from_io;
 use crate::error::{Error, Result};
+use crate::host::images::{JpegColor, JpegColorFacts};
 use std::num::Wrapping;
 use crate::object::StreamBody;
 
@@ -61,6 +62,13 @@ const AC_VALUES: [[u8; 162]; 2] = [
 ];
 
 const EOI: u8 = 0xD9;
+
+/// The most scans a progressive frame may hold. A decoder is opened for each
+/// and reads the stream up to it, so a file of many scans costs their number
+/// times its size; an encoder writes about ten. libjpeg-turbo sets no limit of
+/// its own (`TJPARAM_SCANLIMIT` defaults to none), and its decompression fuzzer
+/// sets 50 and 100.
+const MAX_PROGRESSIVE_SCANS: usize = 256;
 
 fn refuse(why: &str) -> Error {
     Error::Unsupported(format!(
@@ -150,6 +158,8 @@ struct Frame {
     vmax: u32,
     mcus_x: u32,
     mcus_y: u32,
+    /// SOF2: a component is coded by several scans.
+    progressive: bool,
 }
 
 impl Frame {
@@ -203,6 +213,10 @@ pub(crate) struct Jpeg {
     dc_quant: [u32; 4],
     /// The APP14 (Adobe) payload when the frame has one.
     app14: Option<Vec<u8>>,
+    /// Whether the stream has an APP0 JFIF marker.
+    jfif: bool,
+    /// The image dictionary's `/ColorTransform`, when the caller gave it.
+    color_transform: Option<i64>,
     scans: Vec<Scan>,
 }
 
@@ -327,6 +341,7 @@ impl Jpeg {
         let mut quant = Vec::new();
         let mut dc_quant = [0u32; 4];
         let mut app14 = None;
+        let mut jfif = false;
         let mut restart = 0u32;
         let mut scans = Vec::new();
         while let Some(m) = walk.marker()? {
@@ -337,7 +352,7 @@ impl Jpeg {
                     if frame.is_some() {
                         return Err(refuse("the stream has two frame headers"));
                     }
-                    frame = Some(parse_frame(&walk.segment()?)?);
+                    frame = Some(parse_frame(&walk.segment()?, m == 0xC2)?);
                 },
                 0xC3 | 0xC5..=0xC7 | 0xC8 | 0xC9..=0xCB | 0xCC | 0xCD..=0xCF => {
                     return Err(refuse("the frame is lossless, hierarchical or arithmetic-coded"));
@@ -402,9 +417,20 @@ impl Jpeg {
                 0xDA => {
                     let frame = frame.as_ref().ok_or_else(|| corrupt("a scan precedes the frame header"))?;
                     let payload = walk.segment()?;
+                    let most = if frame.progressive {
+                        MAX_PROGRESSIVE_SCANS
+                    } else {
+                        frame.components.len()
+                    };
+                    if scans.len() == most {
+                        return Err(crate::host::images::limit(format!(
+                            "a JPEG holds more than {most} scans"
+                        )));
+                    }
                     scans.push(parse_scan(&payload, frame, &dc_tables, &ac_tables, restart, walk.pos)?);
                     walk.skip_entropy()?;
                 },
+                0xE0 => jfif |= walk.segment()?.starts_with(b"JFIF\0"),
                 0xEE => {
                     let payload = walk.segment()?;
                     if payload.starts_with(b"Adobe") {
@@ -420,10 +446,6 @@ impl Jpeg {
         if scans.is_empty() {
             return Err(corrupt("the stream has no scan"));
         }
-        let nc = frame.components.len();
-        if !matches!(nc, 1 | 3 | 4) {
-            return Err(refuse("the frame has a component count other than one, three or four"));
-        }
         for c in &frame.components {
             if dc_quant[c.tq] == 0 {
                 return Err(refuse("a component names no quantisation table before the first scan"));
@@ -434,18 +456,32 @@ impl Jpeg {
             quant,
             dc_quant,
             app14,
+            jfif,
+            color_transform: None,
             scans,
         })
+    }
+
+    /// Takes the image dictionary's `/ColorTransform`, which speaks where no
+    /// marker of the stream says what its components are.
+    pub(crate) fn with_color_transform(mut self, color_transform: Option<i64>) -> Self {
+        self.color_transform = color_transform;
+        self
+    }
+
+    fn color(&self) -> JpegColor {
+        JpegColorFacts {
+            ids: self.frame.components.iter().map(|c| c.id).collect(),
+            jfif: self.jfif,
+            adobe: self.app14.as_ref().and_then(|p| p.get(11).copied()),
+            color_transform: self.color_transform,
+        }
+        .color()
     }
 
     /// The frame's `(width, height)`.
     pub(crate) fn size(&self) -> (u32, u32) {
         (self.frame.width, self.frame.height)
-    }
-
-    /// The Adobe APP14 colour transform: 0 none, 1 YCbCr, 2 YCCK.
-    fn transform(&self) -> Option<u8> {
-        self.app14.as_ref().and_then(|p| p.get(11).copied())
     }
 
     /// The stored sample values of a fill given as straight colour samples: the
@@ -470,13 +506,13 @@ impl Jpeg {
                 byte(128.0 + 0.5 * r - 0.418_688 * g - 0.081_312 * b),
             ]
         };
-        Ok(match (nc, self.transform()) {
+        Ok(match self.color() {
             // The decoder's YCbCr to RGB, read back: the fill's RGB, converted.
-            (3, t) if t != Some(0) => ycc(samples).to_vec(),
+            JpegColor::YCbCr => ycc(samples).to_vec(),
             // jpeg-decoder hands back the stored YCC's RGB and 255 - K, and the
             // extractor inverts all four: the RGB it reads is the inverse of the
             // fill's CMY, so the YCC is that inverse's YCC.
-            (4, Some(2)) => {
+            JpegColor::Ycck => {
                 let inverse: Vec<u32> = samples[..3].iter().map(|&s| 255 - s.min(255)).collect();
                 let [y, cb, cr] = ycc(&inverse);
                 vec![y, cb, cr, samples[3].min(255) as u8]
@@ -486,7 +522,7 @@ impl Jpeg {
     }
 }
 
-fn parse_frame(payload: &[u8]) -> Result<Frame> {
+fn parse_frame(payload: &[u8], progressive: bool) -> Result<Frame> {
     if payload.len() < 6 || payload[0] != 8 {
         return Err(refuse("the frame is not 8-bit"));
     }
@@ -499,6 +535,10 @@ fn parse_frame(payload: &[u8]) -> Result<Frame> {
     if payload.len() != 6 + 3 * nc {
         return Err(corrupt("the frame header's length does not match its components"));
     }
+    // Every later step holds the components in arrays of four.
+    if !matches!(nc, 1 | 3 | 4) {
+        return Err(refuse("the frame has a component count other than one, three or four"));
+    }
     let mut components = Vec::with_capacity(nc);
     for i in 0..nc {
         let at = 6 + 3 * i;
@@ -506,6 +546,9 @@ fn parse_frame(payload: &[u8]) -> Result<Frame> {
         let tq = usize::from(payload[at + 2]);
         if !(1..=4).contains(&h) || !(1..=4).contains(&v) || tq > 3 {
             return Err(corrupt("a component's sampling or quantisation table is out of range"));
+        }
+        if components.iter().any(|c: &Component| c.id == payload[at]) {
+            return Err(corrupt("two components of the frame have one id"));
         }
         components.push(Component { id: payload[at], h, v, tq });
     }
@@ -523,6 +566,7 @@ fn parse_frame(payload: &[u8]) -> Result<Frame> {
         vmax,
         mcus_x: width.div_ceil(8 * hmax),
         mcus_y: height.div_ceil(8 * vmax),
+        progressive,
     })
 }
 
@@ -535,7 +579,8 @@ fn parse_scan(
     offset: u64,
 ) -> Result<Scan> {
     let ns = usize::from(*payload.first().ok_or_else(|| corrupt("a scan header is empty"))?);
-    if ns == 0 || payload.len() != 4 + 2 * ns {
+    // ITU-T T.81 B.2.3: one to four components.
+    if !(1..=4).contains(&ns) || payload.len() != 4 + 2 * ns {
         return Err(corrupt("a scan header's length does not match its components"));
     }
     let (ss, se) = (u32::from(payload[1 + 2 * ns]), u32::from(payload[2 + 2 * ns]));
@@ -552,6 +597,9 @@ fn parse_scan(
             .position(|c| c.id == id)
             .ok_or_else(|| corrupt("a scan names a component the frame does not have"))?;
         let (td, ta) = (usize::from(payload[2 + 2 * i] >> 4), usize::from(payload[2 + 2 * i] & 15));
+        if comps.iter().any(|c: &ScanComponent| c.index == index) {
+            return Err(corrupt("a scan names a component twice"));
+        }
         if td > 3 || ta > 3 {
             return Err(corrupt("a scan names a Huffman table out of range"));
         }
@@ -569,8 +617,14 @@ fn parse_scan(
         };
         comps.push(ScanComponent { index, dc, ac });
     }
-    if ns > 1 && ss > 0 {
-        return Err(corrupt("an interleaved scan carries AC coefficients"));
+    if ns > 1 {
+        if ss > 0 {
+            return Err(corrupt("an interleaved scan carries AC coefficients"));
+        }
+        let blocks: u32 = comps.iter().map(|c| frame.components[c.index].h * frame.components[c.index].v).sum();
+        if blocks > 10 {
+            return Err(corrupt("a scan's minimum coded unit holds more than ten blocks"));
+        }
     }
     Ok(Scan {
         comps,
@@ -674,20 +728,28 @@ impl ScanDecoder<'_> {
         self.acc = 0;
         self.n = 0;
         let marker = match self.marker.take() {
-            Some(m) => m,
-            None => {
-                let mut b = self.byte()?.ok_or_else(|| corrupt("the scan ends before a restart marker"))?;
-                if b != 0xFF {
-                    return Err(corrupt("a restart marker is missing"));
-                }
-                while b == 0xFF {
-                    b = self.byte()?.ok_or_else(|| corrupt("the scan ends before a restart marker"))?;
-                }
-                b
+            Some(m) => Some(m),
+            None => match self.byte()? {
+                None => None,
+                Some(mut b) => {
+                    if b != 0xFF {
+                        return Err(corrupt("a restart marker is missing"));
+                    }
+                    while b == 0xFF {
+                        b = match self.byte()? {
+                            Some(next) => next,
+                            None => EOI,
+                        };
+                    }
+                    Some(b)
+                },
             },
         };
-        if !(0xD0..=0xD7).contains(&marker) {
-            return Err(corrupt("a restart interval ends at a marker other than RST"));
+        match marker {
+            Some(0xD0..=0xD7) => {},
+            // The data ended: the marker stays, and the MCUs left are zeroed.
+            None | Some(EOI) => self.marker = Some(EOI),
+            Some(_) => return Err(corrupt("a restart interval ends at a marker other than RST")),
         }
         self.preds = [0; 4];
         self.eobrun = 0;
@@ -702,7 +764,10 @@ impl ScanDecoder<'_> {
         Ok(())
     }
 
-    /// Decodes this scan's part of MCU row `row` into `planes`.
+    /// Decodes this scan's part of MCU row `row` into `planes`. An MCU past
+    /// the marker the data ended at is left zeroed, as libjpeg leaves it
+    /// (`jdhuff.c`, `decode_mcu`: "If we've run out of data, just leave the
+    /// MCU set to zeroes"), until a restart marker starts the data again.
     fn decode_row(&mut self, row: u32, planes: &mut [Vec<i16>]) -> Result<()> {
         let scan = self.scan;
         let frame = self.frame;
@@ -715,20 +780,26 @@ impl ScanDecoder<'_> {
             for by in first..last {
                 for bx in 0..bw {
                     self.restart_check()?;
+                    if self.marker.is_some() {
+                        continue;
+                    }
                     let at = ((by - first) as usize * stride + bx as usize) * 64;
-                    self.block(0, only, &mut planes[only.index][at..at + 64])?;
+                    self.block(only, &mut planes[only.index][at..at + 64])?;
                 }
             }
         } else {
             for mx in 0..frame.mcus_x {
                 self.restart_check()?;
-                for (slot, sc) in scan.comps.iter().enumerate() {
+                if self.marker.is_some() {
+                    continue;
+                }
+                for sc in &scan.comps {
                     let comp = frame.components[sc.index];
                     let stride = frame.stride(comp) as usize;
                     for vv in 0..comp.v as usize {
                         for hh in 0..comp.h as usize {
                             let at = (vv * stride + mx as usize * comp.h as usize + hh) * 64;
-                            self.block(slot, sc, &mut planes[sc.index][at..at + 64])?;
+                            self.block(sc, &mut planes[sc.index][at..at + 64])?;
                         }
                     }
                 }
@@ -737,7 +808,7 @@ impl ScanDecoder<'_> {
         Ok(())
     }
 
-    fn block(&mut self, slot: usize, sc: &ScanComponent, blk: &mut [i16]) -> Result<()> {
+    fn block(&mut self, sc: &ScanComponent, blk: &mut [i16]) -> Result<()> {
         let scan = self.scan;
         if scan.ss == 0 {
             if scan.ah == 0 {
@@ -748,8 +819,10 @@ impl ScanDecoder<'_> {
                 }
                 // ITU-T T.81 F.2.2.1: a category of 0 is a difference of 0, with no bits.
                 let diff = if size == 0 { 0 } else { extend(self.bits(size)?, size) };
-                self.preds[slot] += diff;
-                blk[0] = (self.preds[slot] << scan.al) as i16;
+                // Only a crafted stream passes `i32`; it wraps, never panics.
+                let pred = &mut self.preds[sc.index];
+                *pred = pred.wrapping_add(diff);
+                blk[0] = (*pred << scan.al) as i16;
             } else if self.bit()? == 1 {
                 blk[0] |= (1i32 << scan.al) as i16;
             }
@@ -846,7 +919,7 @@ impl ScanDecoder<'_> {
 
     fn refine(&mut self, coef: &mut i16, p1: i16, m1: i16) -> Result<()> {
         if self.bit()? == 1 && (*coef & p1) == 0 {
-            *coef += if *coef >= 0 { p1 } else { m1 };
+            *coef = coef.wrapping_add(if *coef >= 0 { p1 } else { m1 });
         }
         Ok(())
     }
@@ -1031,8 +1104,21 @@ impl Jpeg {
     /// Annex K tables, one scan over every component.
     fn write_header(&self, out: &mut dyn Write) -> Result<()> {
         out.write_all(&[0xFF, 0xD8])?;
+        // The markers that decide what the components are go into the copy.
+        if self.jfif {
+            segment(out, 0xE0, b"JFIF\0\x01\x02\0\0\x01\0\x01\0\0")?;
+        }
         if let Some(app) = &self.app14 {
             segment(out, 0xEE, app)?;
+        } else if !self.jfif && self.color_transform.is_some() {
+            // The copy's dictionary keeps no `/DecodeParms`: what they said
+            // goes into an Adobe marker.
+            let transform = match self.color() {
+                JpegColor::YCbCr => 1,
+                JpegColor::Ycck => 2,
+                JpegColor::Gray | JpegColor::Rgb | JpegColor::Cmyk => 0,
+            };
+            segment(out, 0xEE, &[b'A', b'd', b'o', b'b', b'e', 0, 100, 0, 0, 0, 0, transform])?;
         }
         for q in &self.quant {
             segment(out, 0xDB, q)?;
@@ -1169,6 +1255,7 @@ impl<'a> Rows<'a> {
     fn open_with(open: &dyn Fn() -> Result<Box<dyn Read + 'a>>, jpeg: &'a Jpeg) -> Result<Self> {
         let mut decoders = Vec::with_capacity(jpeg.scans.len());
         for scan in &jpeg.scans {
+            crate::cancel::poll()?;
             let mut raw = open()?;
             io::copy(&mut raw.by_ref().take(scan.offset), &mut io::sink()).map_err(from_io)?;
             decoders.push(ScanDecoder {
@@ -1221,19 +1308,6 @@ pub(crate) struct Samples {
     pub(crate) channels: usize,
 }
 
-/// The size of the inverse DCT, 1, 2, 4 or 8 samples a block side, for a
-/// target of `want` samples each way: the first that reaches one of the target's
-/// sides, as `jpeg-decoder` chooses, so a reduced image has the same size
-/// either decoder gives it.
-fn idct_size(width: u32, height: u32, want: Option<(u32, u32)>) -> usize {
-    let Some((want_w, want_h)) = want else { return 8 };
-    let scaled = |len: u32, size: u32| (len * size - 1) / 8 + 1;
-    [1u32, 2, 4]
-        .into_iter()
-        .find(|&size| scaled(width, size) >= want_w || scaled(height, size) >= want_h)
-        .unwrap_or(8) as usize
-}
-
 /// The N-point inverse DCT as a matrix: `m[x * n + u]` is the weight of
 /// frequency `u` in sample `x`.
 fn idct_matrix(n: usize) -> Vec<f32> {
@@ -1282,11 +1356,12 @@ impl Jpeg {
     }
 
     /// The frame as gray or RGB samples, at the size of the first inverse DCT
-    /// that reaches a side of `want` (the full size without a target). One MCU
+    /// that reaches `want` each way (the full size without a target). One MCU
     /// row of coefficients is held at a time, whatever the number of scans, and
     /// the samples are the only raster. A chroma plane is widened to the pixels
     /// it covers the way `jpeg-decoder` does, and converted to RGB by its
-    /// fixed-point formula, so the samples are the ones it gives.
+    /// fixed-point formula. What the components are is decided by
+    /// [`JpegColorFacts::color`].
     pub(crate) fn samples<'a>(
         &'a self,
         open: &dyn Fn() -> Result<Box<dyn Read + 'a>>,
@@ -1294,7 +1369,7 @@ impl Jpeg {
     ) -> Result<Samples> {
         let f = &self.frame;
         let quant = self.quantisers()?;
-        let n = idct_size(f.width, f.height, want);
+        let n = crate::host::images::idct_size(f.width, f.height, want);
         let scale = n as f32 / 8.0;
         let out_w = ((f.width as usize * n - 1) / 8 + 1) as u32;
         let out_h = ((f.height as usize * n - 1) / 8 + 1) as u32;
@@ -1355,7 +1430,7 @@ impl Jpeg {
                 natural_table
             })
             .collect();
-        let adobe_rgb = channels == 3 && self.transform() == Some(0);
+        let rgb = self.color() == JpegColor::Rgb;
         let mut line = vec![vec![0u8; sizes.iter().map(|s| s.0).max().unwrap_or(0) * f.hmax as usize]; channels];
         let mut tmp = vec![0f32; n * n];
         let mut coef = vec![0f32; n * n];
@@ -1371,7 +1446,7 @@ impl Jpeg {
                 for x in 0..out_w as usize {
                     if channels == 1 {
                         out[x] = line[0][x];
-                    } else if adobe_rgb {
+                    } else if rgb {
                         out[x * 3..x * 3 + 3].copy_from_slice(&[line[0][x], line[1][x], line[2][x]]);
                     } else {
                         let (r, g, b) = ycbcr_to_rgb(line[0][x], line[1][x], line[2][x]);

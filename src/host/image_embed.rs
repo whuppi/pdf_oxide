@@ -38,6 +38,7 @@ use crate::host::bridge_api::BoxedReader;
 use crate::host::positioned_write::PositionedWrite;
 use crate::object::{Extent, Object, ObjectRef, StreamBody};
 use crate::source::Source;
+use crate::writer::{display_size, jpeg_header, tiff_orientation};
 use crate::writer::{ColorSpace, ImageData, ImageFormat};
 use crate::writer::ObjectSerializer;
 
@@ -50,9 +51,10 @@ struct JpegShape {
     width: u32,
     height: u32,
     components: u8,
-    /// The size `image_pixel_dimensions` reads from the head of the file,
-    /// which sizes the page the image is placed on.
-    placement: (u32, u32),
+    /// The EXIF orientation, 1 to 8.
+    orientation: u8,
+    /// An Adobe marker: a CMYK file's inks are inverted.
+    adobe: bool,
 }
 
 /// What the PNG decoder will produce, rows of 8 or 16 bit samples.
@@ -64,6 +66,8 @@ struct PngShape {
     depth: png::BitDepth,
     /// Adam7: the rows come in seven passes.
     interlaced: bool,
+    /// The `eXIf` orientation, 1 to 8.
+    orientation: u8,
 }
 
 impl PngShape {
@@ -162,7 +166,7 @@ pub(crate) fn take(mut reader: BoxedReader) -> Result<Taken> {
     reader.seek(SeekFrom::Start(0))?;
 
     let shape = if got >= 2 && magic[0] == 0xFF && magic[1] == 0xD8 {
-        match jpeg_shape(&mut reader, length)? {
+        match jpeg_shape(&mut reader)? {
             Some(shape) => Shape::Jpeg(shape),
             None => return Ok(Taken::Unreadable),
         }
@@ -181,85 +185,16 @@ pub(crate) fn take(mut reader: BoxedReader) -> Result<Taken> {
     }))))
 }
 
-/// The frame of the JPEG at the start of `reader`, found by walking its
-/// marker segments up to the first scan: the header, never the entropy-coded
-/// data. `None` when no frame comes before the scan.
-fn jpeg_shape(reader: &mut BoxedReader, length: u64) -> Result<Option<JpegShape>> {
-    let Some((mut shape, frame_end)) = jpeg_frame(reader)? else {
-        return Ok(None);
-    };
-    // The page is sized by the same reading of the head as ever; the head it
-    // needs ends two bytes past the frame's fixed part.
-    reader.seek(SeekFrom::Start(0))?;
-    let mut head = vec![0u8; length.min(frame_end + 2) as usize];
-    let got = read_head(reader, &mut head)?;
-    head.truncate(got);
-    match crate::host::ops::builder::image_pixel_dimensions(&head) {
-        Some(placement) => {
-            shape.placement = placement;
-            Ok(Some(shape))
-        },
-        None => Ok(None),
-    }
-}
-
-/// The frame header and the offset just past its fixed part.
-fn jpeg_frame(reader: &mut BoxedReader) -> Result<Option<(JpegShape, u64)>> {
-    let mut head = BufReader::with_capacity(PIECE, &mut *reader);
-    let mut byte = [0u8; 1];
-    let mut two = [0u8; 2];
-    head.read_exact(&mut two)?;
-    loop {
-        crate::cancel::poll()?;
-        // Skip to the next 0xFF, then past its fill bytes to the marker.
-        loop {
-            if head.read(&mut byte)? == 0 {
-                return Ok(None);
-            }
-            if byte[0] == 0xFF {
-                break;
-            }
-        }
-        let marker = loop {
-            if head.read(&mut byte)? == 0 {
-                return Ok(None);
-            }
-            if byte[0] != 0xFF {
-                break byte[0];
-            }
-        };
-        match marker {
-            // A stuffed zero, a standalone marker: no segment follows.
-            0x00 | 0x01 | 0xD0..=0xD8 => continue,
-            // End of image, start of scan: no frame came first.
-            0xD9 | 0xDA => return Ok(None),
-            // The frame headers: C0 to CF but the tables and the extension.
-            0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) => {
-                let mut frame = [0u8; 8];
-                if read_head(&mut head, &mut frame)? < frame.len() {
-                    return Ok(None);
-                }
-                let height = u32::from(u16::from_be_bytes([frame[3], frame[4]]));
-                let width = u32::from(u16::from_be_bytes([frame[5], frame[6]]));
-                if width == 0 || height == 0 {
-                    return Ok(None);
-                }
-                let end = head.stream_position()?;
-                let shape = JpegShape { width, height, components: frame[7], placement: (0, 0) };
-                return Ok(Some((shape, end)));
-            },
-            _ => {
-                if read_head(&mut head, &mut two)? < 2 {
-                    return Ok(None);
-                }
-                let length = u64::from(u16::from_be_bytes(two));
-                if length < 2 {
-                    return Ok(None);
-                }
-                head.seek_relative(length as i64 - 2)?;
-            },
-        }
-    }
+/// The shape of the JPEG at the start of `reader`, from its headers. `None`
+/// when no frame comes before the scan, or the frame is one a PDF cannot hold.
+fn jpeg_shape(reader: &mut BoxedReader) -> Result<Option<JpegShape>> {
+    Ok(jpeg_header(reader)?.filter(|h| h.color_space().is_some()).map(|h| JpegShape {
+        width: h.width,
+        height: h.height,
+        components: h.components,
+        orientation: h.orientation,
+        adobe: h.adobe,
+    }))
 }
 
 fn png_decoder<R: Read + Seek>(reader: R) -> png::Decoder<BufReader<R>> {
@@ -276,12 +211,13 @@ fn png_shape(reader: &mut BoxedReader) -> Option<PngShape> {
     reader.seek(SeekFrom::Start(0)).ok()?;
     let rows = png_decoder(reader).read_info().ok()?;
     let interlaced = rows.info().interlaced;
+    let orientation = rows.info().exif_metadata.as_deref().map_or(1, tiff_orientation);
     let (width, height) = rows.info().size();
     let (color, depth) = rows.output_color_type();
     if width == 0 || height == 0 {
         return None;
     }
-    Some(PngShape { width, height, color, depth, interlaced })
+    Some(PngShape { width, height, color, depth, interlaced, orientation })
 }
 
 fn image_error(what: &str, e: impl std::fmt::Display) -> Error {
@@ -299,12 +235,17 @@ pub(crate) struct StreamedIds {
 }
 
 impl StreamedImage {
-    /// The size `image_pixel_dimensions` reads from the head of the file,
-    /// which sizes the page the image is placed on.
+    /// The size the image is shown at, which sizes the page it is placed on.
     pub(crate) fn pixel_dimensions(&self) -> (u32, u32) {
+        let (width, height) = self.size();
+        display_size(self.orientation(), width, height)
+    }
+
+    /// The EXIF orientation of the file, 1 to 8.
+    pub(crate) fn orientation(&self) -> u8 {
         match self.shape {
-            Shape::Jpeg(s) => s.placement,
-            Shape::Png(s) => (s.width, s.height),
+            Shape::Jpeg(s) => s.orientation,
+            Shape::Png(s) => s.orientation,
         }
     }
 
@@ -349,6 +290,8 @@ impl StreamedImage {
             format,
             data: Vec::new(),
             soft_mask: self.has_mask().then(Vec::new),
+            orientation: self.orientation(),
+            inverted_cmyk: matches!(self.shape, Shape::Jpeg(s) if s.adobe && s.components == 4),
         }
     }
 
@@ -698,6 +641,7 @@ fn narrow_row(row: &[u8], shape: PngShape, pass: Pass, line: &mut Vec<u8>) {
 /// carry no `/Length` and no `/SMask`: the save states the one, the caller
 /// the other.
 pub(crate) struct Staged {
+    pub orientation: u8,
     pub image: (std::collections::HashMap<String, Object>, StreamBody),
     pub mask: Option<(std::collections::HashMap<String, Object>, StreamBody)>,
 }
@@ -874,7 +818,7 @@ impl StreamedImage {
             Shape::Jpeg(_) => {
                 let reader = Shared { image: Arc::clone(self), at: 0 };
                 let body = extent_over(Box::new(reader), self.length);
-                Ok(Staged { image: (dict, body), mask: None })
+                Ok(Staged { orientation: self.orientation(), image: (dict, body), mask: None })
             },
             Shape::Png(shape) => {
                 let stream = |pass| -> Result<StreamBody> {
@@ -887,7 +831,7 @@ impl StreamedImage {
                     Some(mask_dict) => Some((mask_dict, stream(Pass::Alpha)?)),
                     None => None,
                 };
-                Ok(Staged { image, mask })
+                Ok(Staged { orientation: self.orientation(), image, mask })
             },
         }
     }

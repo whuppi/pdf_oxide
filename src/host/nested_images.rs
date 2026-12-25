@@ -12,15 +12,22 @@
 //! A form drawn more than once on the page, or reached by one path from
 //! several `Do`s, is one form: the edit shows in every draw of it on that page.
 
-use super::image_mods::{mul, ImageModStage, IDENTITY, M};
+use super::image_mods::{damaged, mul, ImageModStage, Moved, Stage, IDENTITY, M};
 use super::{DocumentEditor, ImageModification};
 use crate::content::operators::Operator;
 use crate::document::PdfDocument;
 use crate::error::{Error, Result};
-use crate::host::content::{InlineImages, Mode, Operators};
-use crate::host::images::inventory::{inherited_resources, xobject_dict};
+use crate::host::content::InlineImages;
+use crate::host::images::inventory::{inherited_resources, too_many_draws, xobject_dict, MAX_DRAWS_IN_FORMS};
 use crate::object::{Object, ObjectRef};
 use std::collections::HashMap;
+use std::rc::Rc;
+
+#[cfg(test)]
+thread_local! {
+    /// The forms the walk has read on this thread.
+    pub(crate) static FORM_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// The deepest chain of forms a page's images are looked for in.
 const MAX_DEPTH: usize = 8;
@@ -63,6 +70,8 @@ pub(super) fn walk(source: &PdfDocument, page_index: usize) -> Result<Walk> {
 /// The moves of a page that are staged and not yet saved.
 #[derive(Default, Clone, Copy)]
 struct Staged<'a> {
+    /// The editor that holds the moves, which reads the page as it stages it.
+    editor: Option<&'a DocumentEditor>,
     /// The moves of the images the page's own content draws.
     page: Option<&'a HashMap<String, ImageModification>>,
     /// The moves of the images drawn by the form at each path.
@@ -73,26 +82,37 @@ struct Staged<'a> {
 /// move is rewritten and read, every other one is read from the source.
 fn walk_edited(source: &PdfDocument, page_index: usize, staged: Staged<'_>) -> Result<Walk> {
     let page_ref = source.get_page_ref(page_index)?;
-    let resources = inherited_resources(source, page_ref)?.unwrap_or_default();
-    let mut out = Walk::default();
-    let (mut path, mut open) = (Vec::new(), Vec::new());
-    match staged.page {
+    let resources = match staged.editor {
+        Some(editor) => editor.page_resources_staged(&editor.staged_page(page_index)?, page_ref)?,
+        None => inherited_resources(source, page_ref)?.unwrap_or_default(),
+    };
+    let resources = Rc::new(resources);
+    let operators = match staged.editor {
+        Some(editor) => editor.staged_page_operators(page_index)?,
+        None => source.page_operators(page_index)?,
+    };
+    let page = match staged.page {
         Some(mods) => {
-            let mut content = Vec::new();
-            DocumentEditor::write_image_mods_content(source, page_index, mods, &mut content)?;
-            let operators = Operators::new(content.as_slice(), Mode::Full);
-            walk_content(source, operators, IDENTITY, &resources, staged, &mut path, &mut open, &mut out)?;
+            draws(source, Moved::new(operators, Stage::new(mods, IDENTITY)), &resources, None)?
         },
-        None => {
-            let operators = source.page_operators(page_index)?;
-            walk_content(source, operators, IDENTITY, &resources, staged, &mut path, &mut open, &mut out)?;
-        },
-    }
-    Ok(out)
+        None => draws(source, operators, &resources, None)?,
+    };
+    let mut walker = Walker {
+        source,
+        staged,
+        read: HashMap::new(),
+        imaged: HashMap::new(),
+        looked: 0,
+        inner: 0,
+        out: Walk::default(),
+    };
+    walker.enter(&page, IDENTITY, &mut Vec::new(), &mut Vec::new())?;
+    Ok(walker.out)
 }
 
 /// The content of the form `form`, whose space sits at `ctm` in page space,
-/// with `mods` applied: what the copy of the form holds.
+/// with `mods` applied: what the copy of the form holds. The copy is held to be
+/// staged, so writing it stops at the limit, not after it.
 fn moved_form_content(
     source: &PdfDocument,
     form: ObjectRef,
@@ -100,30 +120,44 @@ fn moved_form_content(
     mods: &HashMap<String, ImageModification>,
     path: &[String],
 ) -> Result<Vec<u8>> {
-    let mut content = Vec::new();
+    let mut content = Limited { bytes: Vec::new(), path };
     {
         let mut stage = ImageModStage::within(mods, &mut content, ctm);
         let mut ops = source.form_operators(form)?.with_inline_images(InlineImages::Collect);
         let mut stride = crate::cancel::Stride::job();
         for item in ops.by_ref() {
             stride.tick()?;
-            stage.push(&item?)?;
+            stage.push(&item?).map_err(crate::encryption::stream::from_io)?;
         }
         if !ops.damage().is_clean() {
-            return Err(Error::Unsupported(
-                "the form's content is damaged; refusing to move an image in a stream whose \
-                 operators cannot be read in full"
-                    .to_string(),
-            ));
+            return Err(damaged());
         }
-        stage.finish()?;
+        stage.finish().map_err(crate::encryption::stream::from_io)?;
     }
-    if content.len() > MAX_FORM_BYTES {
-        return Err(Error::Unsupported(format!(
-            "the form {path:?} is larger than {MAX_FORM_BYTES} bytes once its image is moved"
-        )));
+    Ok(content.bytes)
+}
+
+/// A form's copy, refused as soon as it passes [`MAX_FORM_BYTES`].
+struct Limited<'a> {
+    bytes: Vec<u8>,
+    path: &'a [String],
+}
+
+impl std::io::Write for Limited<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.bytes.len() + buf.len() > MAX_FORM_BYTES {
+            return Err(std::io::Error::other(Error::Unsupported(format!(
+                "the form {:?} is larger than {MAX_FORM_BYTES} bytes once its image is moved",
+                self.path
+            ))));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
     }
-    Ok(content)
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 fn number(object: &Object) -> Option<f32> {
@@ -149,19 +183,38 @@ fn form_matrix(source: &PdfDocument, dict: &HashMap<String, Object>) -> M {
     }
 }
 
-fn walk_content(
+/// A form and whose `/Resources` its content is read with: its own, or an
+/// ancestor's (`None` for the page's).
+type FormKey = (ObjectRef, Option<ObjectRef>);
+
+/// One `Do` of a content that draws an image or a form, with the transform in
+/// force at it in the content's own space.
+enum Draw {
+    Image {
+        name: String,
+        matrix: M,
+    },
+    Form {
+        name: String,
+        key: FormKey,
+        /// The form's `/Matrix` composed with the transform at its `Do`.
+        matrix: M,
+        resources: Rc<HashMap<String, Object>>,
+    },
+}
+
+/// The `Do`s of a content that draw an image or a form.
+fn draws(
     source: &PdfDocument,
     operators: impl Iterator<Item = Result<Operator>>,
-    outer: M,
-    resources: &HashMap<String, Object>,
-    staged: Staged<'_>,
-    path: &mut Vec<String>,
-    open: &mut Vec<ObjectRef>,
-    out: &mut Walk,
-) -> Result<()> {
+    resources: &Rc<HashMap<String, Object>>,
+    owner: Option<ObjectRef>,
+) -> Result<Vec<Draw>> {
+    let xobjects = resources.get("XObject").and_then(|x| xobject_dict(source, x)).unwrap_or_default();
     let mut stride = crate::cancel::Stride::job();
-    let mut ctm = outer;
+    let mut ctm = IDENTITY;
     let mut saved: Vec<M> = Vec::new();
+    let mut out = Vec::new();
     for op in operators {
         stride.tick()?;
         match op? {
@@ -173,10 +226,7 @@ fn walk_content(
             },
             Operator::Cm { a, b, c, d, e, f } => ctm = mul([a, b, c, d, e, f], ctm),
             Operator::Do { name } => {
-                let Some(entry) = resources.get("XObject").and_then(|x| xobject_dict(source, x)) else {
-                    continue;
-                };
-                let Some(target) = entry.get(&name) else {
+                let Some(target) = xobjects.get(&name) else {
                     continue;
                 };
                 let Ok(object) = source.resolve_object(target) else {
@@ -186,51 +236,21 @@ fn walk_content(
                     continue;
                 };
                 match dict.get("Subtype").and_then(Object::as_name) {
-                    Some("Image") => {
-                        out.placements.push(Placement { path: path.clone(), name, matrix: ctm });
-                    },
+                    Some("Image") => out.push(Draw::Image { name, matrix: ctm }),
                     Some("Form") => {
                         let Some(form) = target.as_reference() else {
                             continue;
                         };
-                        if path.len() >= MAX_DEPTH || open.contains(&form) {
-                            continue;
-                        }
-                        let form_ctm = mul(form_matrix(source, dict), ctm);
                         let own = dict
                             .get("Resources")
                             .and_then(|r| source.resolve_object(r).ok())
-                            .and_then(|r| r.as_dict().cloned())
-                            .unwrap_or_else(|| resources.clone());
-                        let mut at = path.clone();
-                        at.push(name.clone());
-                        // A copy is written once, against the transform
-                        // of the first draw of its path.
-                        let first = out
-                            .forms
-                            .entry(at.clone())
-                            .or_insert_with(|| FormEntry {
-                                form,
-                                ctm: form_ctm,
-                                resources: own.clone(),
-                            })
-                            .ctm;
-                        path.push(name);
-                        open.push(form);
-                        let walked = match staged.forms.and_then(|forms| forms.get(&at)) {
-                            Some(mods) => {
-                                let content = moved_form_content(source, form, first, mods, &at)?;
-                                let inner = Operators::new(content.as_slice(), Mode::Full);
-                                walk_content(source, inner, form_ctm, &own, staged, path, open, out)
-                            },
-                            None => {
-                                let inner = source.form_operators(form)?;
-                                walk_content(source, inner, form_ctm, &own, staged, path, open, out)
-                            },
+                            .and_then(|r| r.as_dict().cloned());
+                        let (owner, resources) = match own {
+                            Some(own) => (Some(form), Rc::new(own)),
+                            None => (owner, Rc::clone(resources)),
                         };
-                        open.pop();
-                        path.pop();
-                        walked?;
+                        let matrix = mul(form_matrix(source, dict), ctm);
+                        out.push(Draw::Form { name, key: (form, owner), matrix, resources });
                     },
                     _ => {},
                 }
@@ -238,7 +258,136 @@ fn walk_content(
             _ => {},
         }
     }
-    Ok(())
+    Ok(out)
+}
+
+/// The walk of one page's forms: each form's content is read once, however
+/// often it is drawn, and only forms that lead to an image are entered.
+struct Walker<'a, 's> {
+    source: &'a PdfDocument,
+    staged: Staged<'s>,
+    read: HashMap<FormKey, Rc<Vec<Draw>>>,
+    /// Whether a form, entered at a depth, leads to an image.
+    imaged: HashMap<(FormKey, usize), bool>,
+    looked: usize,
+    /// The draws made inside forms so far.
+    inner: usize,
+    out: Walk,
+}
+
+impl Walker<'_, '_> {
+    fn read(&mut self, key: FormKey, resources: &Rc<HashMap<String, Object>>) -> Result<Rc<Vec<Draw>>> {
+        if let Some(draws) = self.read.get(&key) {
+            return Ok(Rc::clone(draws));
+        }
+        #[cfg(test)]
+        FORM_READS.with(|reads| reads.set(reads.get() + 1));
+        let operators = self.source.form_operators(key.0)?;
+        let draws = Rc::new(draws(self.source, operators, resources, key.1)?);
+        self.read.insert(key, Rc::clone(&draws));
+        Ok(draws)
+    }
+
+    /// Whether the form `key`, entered below the forms in `open`, leads to an
+    /// image; the second value says that a cycle cut the look short.
+    fn leads_to_image(
+        &mut self,
+        key: FormKey,
+        resources: &Rc<HashMap<String, Object>>,
+        open: &mut Vec<ObjectRef>,
+    ) -> Result<(bool, bool)> {
+        if let Some(&known) = self.imaged.get(&(key, open.len())) {
+            return Ok((known, false));
+        }
+        self.looked += 1;
+        if self.looked > MAX_DRAWS_IN_FORMS {
+            return Err(too_many_draws());
+        }
+        let mut cut = false;
+        let mut found = false;
+        let draws = self.read(key, resources)?;
+        open.push(key.0);
+        for draw in draws.iter() {
+            match draw {
+                Draw::Image { .. } => found = true,
+                Draw::Form { key, resources, .. } => {
+                    if open.contains(&key.0) {
+                        cut = true;
+                    } else if open.len() < MAX_DEPTH {
+                        let (below, short) = self.leads_to_image(*key, resources, open)?;
+                        found |= below;
+                        cut |= short;
+                    }
+                },
+            }
+            if found {
+                break;
+            }
+        }
+        open.pop();
+        if found || !cut {
+            self.imaged.insert((key, open.len()), found);
+        }
+        Ok((found, cut))
+    }
+
+    fn enter(&mut self, list: &[Draw], ctm: M, path: &mut Vec<String>, open: &mut Vec<ObjectRef>) -> Result<()> {
+        let mut stride = crate::cancel::Stride::job();
+        for draw in list {
+            stride.tick()?;
+            if !path.is_empty() {
+                self.inner += 1;
+                if self.inner > MAX_DRAWS_IN_FORMS {
+                    return Err(too_many_draws());
+                }
+            }
+            match draw {
+                Draw::Image { name, matrix } => {
+                    let matrix = mul(*matrix, ctm);
+                    self.out.placements.push(Placement { path: path.clone(), name: name.clone(), matrix });
+                },
+                Draw::Form { name, key, matrix, resources } => {
+                    let form = key.0;
+                    if path.len() >= MAX_DEPTH || open.contains(&form) {
+                        continue;
+                    }
+                    let form_ctm = mul(*matrix, ctm);
+                    let mut at = path.clone();
+                    at.push(name.clone());
+                    let moved = self.staged.forms.and_then(|forms| forms.get(&at));
+                    if moved.is_none() && !self.leads_to_image(*key, resources, open)?.0 {
+                        continue;
+                    }
+                    // A copy is written once, against the transform of the
+                    // first draw of its path.
+                    let first = self
+                        .out
+                        .forms
+                        .entry(at.clone())
+                        .or_insert_with(|| FormEntry {
+                            form,
+                            ctm: form_ctm,
+                            resources: (**resources).clone(),
+                        })
+                        .ctm;
+                    let inner = match moved {
+                        Some(mods) => {
+                            let moved = Moved::new(self.source.form_operators(form)?, Stage::new(mods, first));
+                            Rc::new(draws(self.source, moved, resources, key.1)?)
+                        },
+                        None => self.read(*key, resources)?,
+                    };
+                    path.push(name.clone());
+                    open.push(form);
+                    let entered = self.enter(&inner, form_ctm, path, open);
+                    open.pop();
+                    path.pop();
+                    entered?;
+                },
+            }
+        }
+        Ok(())
+    }
 }
 
 /// An image a page draws, with the forms it is drawn through.
@@ -275,6 +424,7 @@ impl DocumentEditor {
         }
         let (source_page, _) = self.source_page(page, "reading images")?;
         let staged = Staged {
+            editor: Some(self),
             page: self.image_modifications.get(&source_page),
             forms: self.nested_image_edits.get(&source_page).map(|edits| &edits.mods),
         };
@@ -388,16 +538,20 @@ impl DocumentEditor {
     /// The `/Resources` the page `source_page` is written with when it draws
     /// copies of forms: its own, with each first form of an edited path
     /// replaced by its copy. None when no nested image of the page is edited.
-    pub(super) fn nested_page_resources(&self, source_page: usize) -> Result<Option<Object>> {
+    pub(super) fn nested_page_resources(
+        &self,
+        source_page: usize,
+        page: &HashMap<String, Object>,
+    ) -> Result<Option<Object>> {
         let Some(edits) = self.nested_image_edits.get(&source_page) else {
             return Ok(None);
         };
         let page_ref = self.source.get_page_ref(source_page)?;
-        let mut resources = inherited_resources(&self.source, page_ref)?.unwrap_or_default();
-        let mut xobjects = resources
-            .get("XObject")
-            .and_then(|x| xobject_dict(&self.source, x))
-            .unwrap_or_default();
+        let mut resources = self.page_resources_staged(page, page_ref)?;
+        let mut xobjects = match resources.get("XObject") {
+            Some(value) => self.staged_dict(value)?.unwrap_or_default(),
+            None => HashMap::new(),
+        };
         for (path, id) in &edits.copies {
             if let [first] = &path[..] {
                 xobjects.insert(first.clone(), Object::Reference(ObjectRef::new(*id, 0)));
@@ -406,4 +560,86 @@ impl DocumentEditor {
         resources.insert("XObject".to_string(), Object::Dictionary(xobjects));
         Ok(Some(Object::Dictionary(resources)))
     }
+
+    /// `resources`, a redacted page's as the redaction rebuilt them, with the
+    /// copies of the forms whose images were moved. A copy is made from the
+    /// source's form, so a form the redaction rewrote cannot be drawn from one
+    /// without bringing back what was removed: that is refused.
+    pub(super) fn redacted_nested_resources(&self, source_page: usize, resources: Object) -> Result<Object> {
+        let Some(edits) = self.nested_image_edits.get(&source_page) else {
+            return Ok(resources);
+        };
+        let Object::Dictionary(mut resources) = resources else {
+            return Err(Error::InvalidPdf("a redacted page's /Resources are not a dictionary".into()));
+        };
+        let page_ref = self.source.get_page_ref(source_page)?;
+        let source = inherited_resources(&self.source, page_ref)?.unwrap_or_default();
+        let source = source.get("XObject").and_then(|x| xobject_dict(&self.source, x)).unwrap_or_default();
+        let mut xobjects = match resources.get("XObject") {
+            Some(value) => self.staged_dict(value)?.unwrap_or_default(),
+            None => HashMap::new(),
+        };
+        let reference = |of: &HashMap<String, Object>, name: &str| of.get(name).and_then(Object::as_reference);
+        for (path, id) in &edits.copies {
+            let [first] = &path[..] else { continue };
+            if reference(&xobjects, first) != reference(&source, first) {
+                return Err(Error::Unsupported(format!(
+                    "the redaction of this page rewrote the form {first:?} whose image was moved; \
+                     save the redaction first, then move the image"
+                )));
+            }
+            xobjects.insert(first.clone(), Object::Reference(ObjectRef::new(*id, 0)));
+        }
+        resources.insert("XObject".to_string(), Object::Dictionary(xobjects));
+        Ok(Object::Dictionary(resources))
+    }
+
+    /// The object `r` as the editor has it: staged, else the source's.
+    fn staged_or_loaded(&self, r: ObjectRef) -> Result<Object> {
+        match self.modified_objects.get(&r.id) {
+            Some(staged) => Ok(staged.clone()),
+            None => self.source.load_object(r),
+        }
+    }
+
+    /// The dictionary `value` is or refers to, as the editor has it.
+    fn staged_dict(&self, value: &Object) -> Result<Option<HashMap<String, Object>>> {
+        let object = match value.as_reference() {
+            Some(r) => self.staged_or_loaded(r)?,
+            None => value.clone(),
+        };
+        Ok(object.as_dict().cloned())
+    }
+
+    /// The dictionary of source page `source_page` as the editor has it.
+    pub(super) fn staged_page(&self, source_page: usize) -> Result<HashMap<String, Object>> {
+        let page_ref = self.source.get_page_ref(source_page)?;
+        let page = self.staged_or_loaded(page_ref)?;
+        page.as_dict().cloned().ok_or_else(|| Error::InvalidPdf("page is not a dictionary".into()))
+    }
+
+    /// The `/Resources` of the page dictionary `page`, staged objects first,
+    /// else the ones it inherits.
+    pub(super) fn page_resources_staged(
+        &self,
+        page: &HashMap<String, Object>,
+        page_ref: ObjectRef,
+    ) -> Result<HashMap<String, Object>> {
+        let own = match page.get("Resources") {
+            Some(value) => self.staged_dict(value)?,
+            None => inherited_resources(&self.source, page_ref)?,
+        };
+        Ok(own.unwrap_or_default())
+    }
+
+    /// The operators of the content source page `source_page` is written with,
+    /// a stream another edit has staged read as staged.
+    pub(crate) fn staged_page_operators(&self, source_page: usize) -> Result<PageOperators> {
+        let page = self.staged_page(source_page)?;
+        self.source
+            .content_operators(source_page, page.get("Contents"), |r| self.staged_or_loaded(r))
+    }
 }
+
+/// The operators of a page's content.
+pub(crate) type PageOperators = crate::host::content::Operators<crate::host::content::PartsReader>;

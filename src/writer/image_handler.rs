@@ -78,6 +78,12 @@ pub struct ImageData {
     pub data: Vec<u8>,
     /// Optional soft mask (alpha channel) data
     pub soft_mask: Option<Vec<u8>>,
+    /// The file's EXIF orientation, 1 to 8: how its pixels are turned to be
+    /// shown. The placement matrix turns them; the pixels stay as stored.
+    pub orientation: u8,
+    /// A CMYK JPEG with an Adobe marker stores its inks inverted, which its
+    /// `/Decode` says.
+    pub inverted_cmyk: bool,
 }
 
 impl ImageData {
@@ -91,6 +97,8 @@ impl ImageData {
             format: ImageFormat::Raw,
             data,
             soft_mask: None,
+            orientation: 1,
+            inverted_cmyk: false,
         }
     }
 
@@ -98,17 +106,26 @@ impl ImageData {
     ///
     /// JPEG images can be embedded directly without transcoding.
     pub fn from_jpeg(data: Vec<u8>) -> Result<Self, ImageError> {
-        // Parse JPEG header to get dimensions and color info
-        let (width, height, color_space) = parse_jpeg_header(&data)?;
+        let header = jpeg_header(&mut std::io::Cursor::new(&data))
+            .map_err(|e| ImageError::InvalidData(e.to_string()))?
+            .ok_or_else(|| ImageError::InvalidData("Could not find JPEG dimensions".to_string()))?;
+        let color_space = header.color_space().ok_or_else(|| {
+            ImageError::InvalidData(format!(
+                "a {}-bit JPEG of {} components cannot be placed in a PDF",
+                header.precision, header.components
+            ))
+        })?;
 
         Ok(Self {
-            width,
-            height,
+            width: header.width,
+            height: header.height,
             bits_per_component: 8,
             color_space,
             format: ImageFormat::Jpeg,
             data,
             soft_mask: None,
+            orientation: header.orientation,
+            inverted_cmyk: header.adobe && header.components == 4,
         })
     }
 
@@ -176,6 +193,8 @@ impl ImageData {
             soft_mask: alpha
                 .map(|a| compress_image_data(&a, width, 1))
                 .transpose()?,
+            orientation: png_orientation(std::io::Cursor::new(data)),
+            inverted_cmyk: false,
         })
     }
 
@@ -243,6 +262,11 @@ impl ImageData {
             },
         }
 
+        if self.inverted_cmyk {
+            let pairs = [1, 0, 1, 0, 1, 0, 1, 0];
+            dict.insert("Decode".to_string(), Object::Array(pairs.map(Object::Integer).to_vec()));
+        }
+
         dict.insert("Length".to_string(), Object::Integer(self.data.len() as i64));
 
         dict
@@ -275,9 +299,10 @@ impl ImageData {
         })
     }
 
-    /// Get the aspect ratio (width / height).
+    /// The aspect ratio (width / height) of the image as it is shown.
     pub fn aspect_ratio(&self) -> f32 {
-        self.width as f32 / self.height as f32
+        let (width, height) = display_size(self.orientation, self.width, self.height);
+        width as f32 / height as f32
     }
 
     /// Calculate dimensions to fit within a bounding box while maintaining aspect ratio.
@@ -319,71 +344,181 @@ pub enum ImageError {
     InvalidData(String),
 }
 
-/// Parse JPEG header to extract dimensions and color space.
-fn parse_jpeg_header(data: &[u8]) -> Result<(u32, u32, ColorSpace), ImageError> {
-    if data.len() < 2 || data[0] != 0xFF || data[1] != 0xD8 {
-        return Err(ImageError::InvalidData("Not a valid JPEG".to_string()));
+/// What the header of a JPEG says of it, read up to its first scan.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct JpegHeader {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) precision: u8,
+    pub(crate) components: u8,
+    /// The EXIF orientation, 1 when the file names none.
+    pub(crate) orientation: u8,
+    /// Whether an Adobe APP14 marker is present.
+    pub(crate) adobe: bool,
+}
+
+impl JpegHeader {
+    /// The colour space a PDF holds this frame in; `None` for a depth or a
+    /// component count no `DCTDecode` image can have.
+    pub(crate) fn color_space(&self) -> Option<ColorSpace> {
+        match (self.precision, self.components) {
+            (8, 1) => Some(ColorSpace::DeviceGray),
+            (8, 3) => Some(ColorSpace::DeviceRGB),
+            (8, 4) => Some(ColorSpace::DeviceCMYK),
+            _ => None,
+        }
     }
+}
 
-    let mut pos = 2;
-    while pos < data.len() - 1 {
-        if data[pos] != 0xFF {
-            pos += 1;
-            continue;
-        }
-
-        let marker = data[pos + 1];
-        pos += 2;
-
-        // Skip padding
-        if marker == 0xFF || marker == 0x00 {
-            continue;
-        }
-
-        // SOF markers (Start of Frame)
-        if matches!(
-            marker,
-            0xC0 | 0xC1
-                | 0xC2
-                | 0xC3
-                | 0xC5
-                | 0xC6
-                | 0xC7
-                | 0xC9
-                | 0xCA
-                | 0xCB
-                | 0xCD
-                | 0xCE
-                | 0xCF
-        ) {
-            if pos + 7 > data.len() {
-                return Err(ImageError::InvalidData("Truncated JPEG header".to_string()));
+/// Walks the marker segments of the JPEG at the start of `reader` up to its
+/// first scan, never the entropy-coded data: the frame header, and the EXIF
+/// orientation and Adobe marker ahead of it. Only those segments are read; the
+/// rest are passed over. `None` when the stream has no usable frame.
+pub(crate) fn jpeg_header<R: std::io::Read + std::io::Seek>(reader: &mut R) -> crate::error::Result<Option<JpegHeader>> {
+    let mut head = std::io::BufReader::with_capacity(64 * 1024, reader);
+    let mut soi = [0u8; 2];
+    if !read_all(&mut head, &mut soi)? || soi != [0xFF, 0xD8] {
+        return Ok(None);
+    }
+    let mut frame: Option<JpegHeader> = None;
+    let (mut orientation, mut adobe) = (1u8, false);
+    let mut byte = [0u8; 1];
+    loop {
+        crate::cancel::poll()?;
+        // Skip to the next 0xFF, then past its fill bytes to the marker.
+        loop {
+            if !read_all(&mut head, &mut byte)? {
+                return Ok(frame);
             }
-
-            let _precision = data[pos + 2];
-            let height = u16::from_be_bytes([data[pos + 3], data[pos + 4]]) as u32;
-            let width = u16::from_be_bytes([data[pos + 5], data[pos + 6]]) as u32;
-            let components = data[pos + 7];
-
-            let color_space = match components {
-                1 => ColorSpace::DeviceGray,
-                3 => ColorSpace::DeviceRGB,
-                4 => ColorSpace::DeviceCMYK,
-                _ => ColorSpace::DeviceRGB,
-            };
-
-            return Ok((width, height, color_space));
+            if byte[0] == 0xFF {
+                break;
+            }
         }
-
-        // Skip other markers
-        if pos + 2 > data.len() {
-            break;
+        let marker = loop {
+            if !read_all(&mut head, &mut byte)? {
+                return Ok(frame);
+            }
+            if byte[0] != 0xFF {
+                break byte[0];
+            }
+        };
+        match marker {
+            // A stuffed zero, a standalone marker: no segment follows.
+            0x00 | 0x01 | 0xD0..=0xD8 => continue,
+            // End of image, start of scan: the headers are over.
+            0xD9 | 0xDA => return Ok(frame.map(|f| JpegHeader { orientation, adobe, ..f })),
+            _ => {},
         }
-        let length = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
-        pos += length;
+        let mut two = [0u8; 2];
+        if !read_all(&mut head, &mut two)? {
+            return Ok(frame);
+        }
+        let length = usize::from(u16::from_be_bytes(two));
+        if length < 2 {
+            return Ok(None);
+        }
+        let is_frame = matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC);
+        if is_frame || marker == 0xE1 || marker == 0xEE {
+            let mut payload = vec![0u8; length - 2];
+            if !read_all(&mut head, &mut payload)? {
+                return Ok(frame);
+            }
+            if is_frame && frame.is_none() {
+                let [precision, h0, h1, w0, w1, components, ..] = payload[..] else {
+                    return Ok(None);
+                };
+                let (width, height) = (u32::from(u16::from_be_bytes([w0, w1])), u32::from(u16::from_be_bytes([h0, h1])));
+                if width == 0 || height == 0 {
+                    return Ok(None);
+                }
+                frame = Some(JpegHeader { width, height, precision, components, orientation: 1, adobe: false });
+            } else if marker == 0xE1 {
+                if let Some(tiff) = payload.strip_prefix(b"Exif\0\0") {
+                    orientation = tiff_orientation(tiff);
+                }
+            } else if marker == 0xEE {
+                adobe |= payload.starts_with(b"Adobe");
+            }
+        } else {
+            head.seek_relative(length as i64 - 2)?;
+        }
     }
+}
 
-    Err(ImageError::InvalidData("Could not find JPEG dimensions".to_string()))
+/// Fills `buf` from `reader`; false when the stream ends first.
+fn read_all(reader: &mut impl std::io::Read, buf: &mut [u8]) -> std::io::Result<bool> {
+    match reader.read_exact(buf) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// The orientation tag (0x0112) of the first image directory of a TIFF block,
+/// as EXIF holds it; 1 when there is none or it is not 1 to 8.
+pub(crate) fn tiff_orientation(tiff: &[u8]) -> u8 {
+    let read = || -> Option<u8> {
+        let big = match tiff.get(..2)? {
+            b"MM" => true,
+            b"II" => false,
+            _ => return None,
+        };
+        let short = |at: usize| -> Option<u16> {
+            let b = tiff.get(at..at.checked_add(2)?)?.try_into().ok()?;
+            Some(if big { u16::from_be_bytes(b) } else { u16::from_le_bytes(b) })
+        };
+        let long = |at: usize| -> Option<u32> {
+            let b = tiff.get(at..at.checked_add(4)?)?.try_into().ok()?;
+            Some(if big { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) })
+        };
+        let directory = long(4)? as usize;
+        let count = usize::from(short(directory)?);
+        (0..count)
+            .map(|i| directory.checked_add(2 + 12 * i))
+            .find(|at| at.and_then(short) == Some(0x0112))
+            .flatten()
+            .and_then(|at| short(at + 8))
+            .and_then(|v| u8::try_from(v).ok())
+            .filter(|v| (1..=8).contains(v))
+    };
+    read().unwrap_or(1)
+}
+
+/// The orientation of a PNG's `eXIf` chunk, read from the chunks ahead of its
+/// data; 1 when it has none.
+pub(crate) fn png_orientation<R: std::io::Read + std::io::Seek>(reader: R) -> u8 {
+    png::Decoder::new(std::io::BufReader::new(reader))
+        .read_info()
+        .ok()
+        .and_then(|rows| rows.info().exif_metadata.as_deref().map(tiff_orientation))
+        .unwrap_or(1)
+}
+
+/// The size an image of `width` x `height` stored pixels is shown at.
+pub(crate) fn display_size(orientation: u8, width: u32, height: u32) -> (u32, u32) {
+    if (5..=8).contains(&orientation) {
+        (height, width)
+    } else {
+        (width, height)
+    }
+}
+
+/// The matrix that draws the unit square of an image shown with `orientation`
+/// into the rectangle at (`x`, `y`) of `width` x `height`.
+pub(crate) fn oriented_matrix(orientation: u8, x: f32, y: f32, width: f32, height: f32) -> [f32; 6] {
+    // Where the stored (across, up) lands in the shown (across, up), each in
+    // the unit square: the columns are a, b, c, d, e, f of a PDF matrix.
+    let [a, b, c, d, e, f] = match orientation {
+        2 => [-1.0, 0.0, 0.0, 1.0, 1.0, 0.0],
+        3 => [-1.0, 0.0, 0.0, -1.0, 1.0, 1.0],
+        4 => [1.0, 0.0, 0.0, -1.0, 0.0, 1.0],
+        5 => [0.0, -1.0, -1.0, 0.0, 1.0, 1.0],
+        6 => [0.0, -1.0, 1.0, 0.0, 0.0, 1.0],
+        7 => [0.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+        8 => [0.0, 1.0, -1.0, 0.0, 1.0, 0.0],
+        _ => return [width, 0.0, 0.0, height, x, y],
+    };
+    [a * width, b * height, c * width, d * height, e * width + x, f * height + y]
 }
 
 /// Compress raw pixel data using Flate with a PNG None-filter byte (0x00)
@@ -638,7 +773,7 @@ mod tests {
 
     #[test]
     fn test_invalid_jpeg_header() {
-        let result = parse_jpeg_header(&[0x00, 0x00]);
+        let result = ImageData::from_jpeg(vec![0x00, 0x00]);
         assert!(matches!(result, Err(ImageError::InvalidData(_))));
     }
 

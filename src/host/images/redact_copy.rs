@@ -665,7 +665,8 @@ pub(crate) fn write_copy(
     }
     let jpeg = (encoding == Encoding::Jpeg)
         .then(|| dct::Jpeg::read(&body))
-        .transpose()?;
+        .transpose()?
+        .map(|jpeg| jpeg.with_color_transform(crate::extractors::images::dct_color_transform(Some(doc), Some(dict))));
     let image_mask = matches!(dict.get("ImageMask"), Some(Object::Boolean(true)));
     let width = dict
         .get("Width")

@@ -97,6 +97,8 @@ pub use document_editor::{
 };
 // ── pdf_manipulator patch: the page order's entries, read by the prune plan ──
 pub(crate) use document_editor::{ImagePlacement, PageKey, PageSlot};
+#[cfg(test)]
+pub(crate) use document_editor::FORM_READS;
 #[cfg(feature = "rendering")]
 pub(crate) use document_editor::XrefEntries;
 // ── end pdf_manipulator patch ──

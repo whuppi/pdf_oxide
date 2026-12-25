@@ -218,3 +218,247 @@ fn an_image_a_form_does_not_draw_is_refused() {
     }
     assert!(!editor.is_modified());
 }
+
+/// One page that draws the image `Im0` itself and the form `Fm1`, which draws
+/// `Im1`.
+fn page_and_form_images() -> Vec<u8> {
+    pdf_from_objects(&[
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec(),
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_vec(),
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] \
+          /Resources << /XObject << /Im0 5 0 R /Fm1 6 0 R >> >> /Contents 4 0 R >>\nendobj\n"
+            .to_vec(),
+        stream_object(4, "", b"q 100 0 0 50 10 20 cm /Im0 Do Q /Fm1 Do"),
+        stream_object(5, "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", &[128]),
+        stream_object(
+            6,
+            "/Type /XObject /Subtype /Form /BBox [0 0 600 800] /Resources << /XObject << /Im1 5 0 R >> >>",
+            b"q 20 0 0 20 300 400 cm /Im1 Do Q",
+        ),
+    ])
+}
+
+fn under_watermark(editor: &mut DocumentEditor) {
+    crate::host::dispatch::edit_watermark(
+        editor,
+        Some(&[0]),
+        "UNDER",
+        24.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        "background",
+        crate::host::dispatch::WatermarkPosition::Centre,
+    )
+    .unwrap();
+}
+
+/// The content of page 0 and the names of its fonts and XObjects, in the saved
+/// file.
+fn saved_page(editor: &mut DocumentEditor) -> (String, Vec<String>, Vec<String>) {
+    let doc = PdfDocument::from_bytes(editor.save_to_bytes().unwrap()).unwrap();
+    let page = doc.get_page(0).unwrap();
+    let resources = doc.resolve_object(page.as_dict().unwrap().get("Resources").unwrap()).unwrap();
+    let names = |key: &str| -> Vec<String> {
+        resources
+            .as_dict()
+            .unwrap()
+            .get(key)
+            .map(|v| {
+                let mut names: Vec<String> =
+                    doc.resolve_object(v).unwrap().as_dict().unwrap().keys().cloned().collect();
+                names.sort();
+                names
+            })
+            .unwrap_or_default()
+    };
+    let content = String::from_utf8_lossy(&doc.get_page_content_data(0).unwrap()).into_owned();
+    (content, names("Font"), names("XObject"))
+}
+
+/// The under watermark draws with a font the page's staged `/Resources` name.
+/// A move inside a form rebuilds those resources, so it has to start from the
+/// staged ones, in either order of the two edits.
+#[test]
+fn a_move_inside_a_form_keeps_the_font_of_an_under_watermark() {
+    for watermark_first in [true, false] {
+        let mut editor = open_editor_from_bytes(&page_and_form_images(), "form_images");
+        let moved = |editor: &mut DocumentEditor| {
+            editor.set_nested_image_bounds(0, &path(&["Fm1"]), "Im1", [200.0, 300.0, 40.0, 20.0]).unwrap();
+        };
+        if watermark_first {
+            under_watermark(&mut editor);
+            moved(&mut editor);
+        } else {
+            moved(&mut editor);
+            under_watermark(&mut editor);
+        }
+        let (content, fonts, xobjects) = saved_page(&mut editor);
+        assert!(content.contains("UNDER"), "{watermark_first}: {content}");
+        assert_eq!(fonts, ["WMF0"], "{watermark_first}");
+        assert!(xobjects.contains(&"Fm1".to_string()), "{watermark_first}");
+        let mut saved = reopened(&mut editor);
+        assert!(
+            seen(&mut saved, 0).contains(&(path(&["Fm1"]), "Im1".to_string(), [200.0, 300.0, 40.0, 20.0])),
+            "{watermark_first}"
+        );
+    }
+}
+
+/// A move of an image the page draws itself rewrites the page's content, which
+/// has to be the content the page is saved with, watermark and all.
+#[test]
+fn a_move_on_the_page_keeps_an_under_watermark() {
+    for watermark_first in [true, false] {
+        let mut editor = open_editor_from_bytes(&page_and_form_images(), "form_images");
+        let moved = |editor: &mut DocumentEditor| {
+            editor.set_image_bounds(0, "Im0", 200.0, 300.0, 40.0, 20.0).unwrap();
+        };
+        if watermark_first {
+            under_watermark(&mut editor);
+            moved(&mut editor);
+        } else {
+            moved(&mut editor);
+            under_watermark(&mut editor);
+        }
+        let (content, fonts, _) = saved_page(&mut editor);
+        assert!(content.contains("UNDER"), "{watermark_first}: {content}");
+        assert_eq!(fonts, ["WMF0"], "{watermark_first}");
+        let mut saved = reopened(&mut editor);
+        let listed = seen(&mut saved, 0);
+        assert!(
+            listed.contains(&(path(&[]), "Im0".to_string(), [200.0, 300.0, 40.0, 20.0])),
+            "{watermark_first}: {listed:?}"
+        );
+    }
+}
+
+/// A page that draws `levels` forms nested, each drawing the next `draws`
+/// times, the last one drawing an image.
+fn fanned_forms(levels: usize, draws: usize) -> Vec<u8> {
+    let mut objects = vec![
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec(),
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_vec(),
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] \
+          /Resources << /XObject << /F 6 0 R >> >> /Contents 4 0 R >>\nendobj\n"
+            .to_vec(),
+        stream_object(4, "", b"/F Do"),
+        stream_object(5, "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", &[128]),
+    ];
+    for level in 0..levels {
+        let id = 6 + level as u32;
+        let (child, content) = if level + 1 == levels {
+            (5, "/C Do".to_string())
+        } else {
+            (id + 1, "/C Do ".repeat(draws))
+        };
+        objects.push(stream_object(
+            id,
+            &format!("/Type /XObject /Subtype /Form /BBox [0 0 600 800] /Resources << /XObject << /C {child} 0 R >> >>"),
+            content.as_bytes(),
+        ));
+    }
+    pdf_from_objects(&objects)
+}
+
+/// Each form is read once however often it is drawn, and a page whose forms
+/// multiply into more images than any page holds is a limit, not a walk
+/// without end.
+#[test]
+fn a_form_drawn_many_times_is_read_once_and_the_walk_is_bounded() {
+    let mut editor = open_editor_from_bytes(&fanned_forms(6, 6), "form_images");
+    crate::editor::FORM_READS.with(|reads| reads.set(0));
+    assert_eq!(editor.get_page_image_placements(0).unwrap().len(), 6 * 6 * 6 * 6 * 6);
+    assert_eq!(crate::editor::FORM_READS.with(|reads| reads.get()), 6);
+
+    let mut editor = open_editor_from_bytes(&fanned_forms(8, 10), "form_images");
+    let refused = editor.get_page_image_placements(0);
+    assert!(matches!(refused, Err(crate::error::Error::ResourceLimit(_))), "{:?}", refused.map(|p| p.len()));
+    let reduced = crate::host::images::inventory::document_images(
+        editor.source(),
+        &[0],
+        &crate::cancel::CancelCheck::none(),
+    );
+    assert!(matches!(reduced, Err(crate::error::Error::ResourceLimit(_))), "{:?}", reduced.map(|e| e.len()));
+}
+
+/// Listing the images of a page whose image was moved reads its content as it
+/// goes: a page of megabytes is never written out whole. No Dart battery can
+/// see the memory a listing takes.
+#[test]
+fn listing_a_moved_page_holds_no_copy_of_its_content() {
+    let mut content = "0 0 m 1 1 l S\n".repeat(600_000);
+    content.push_str("q 100 0 0 50 10 20 cm /C Do Q\n");
+    let pdf = pdf_from_objects(&[
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec(),
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_vec(),
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] \
+          /Resources << /XObject << /C 5 0 R >> >> /Contents 4 0 R >>\nendobj\n"
+            .to_vec(),
+        stream_object(4, "", content.as_bytes()),
+        stream_object(5, "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", &[128]),
+    ]);
+    let mut editor = open_editor_from_bytes(&pdf, "form_images");
+    editor.set_image_bounds(0, "C", 200.0, 300.0, 40.0, 20.0).unwrap();
+    let (listed, grown) = super::filter_readers::thread_growth(|| editor.get_page_image_placements(0).unwrap());
+    assert_eq!(listed[0].bounds, [200.0, 300.0, 40.0, 20.0]);
+    assert!(grown < 4 * 1024 * 1024, "{grown} bytes for a page of {}", content.len());
+}
+
+/// Only draws made inside forms count: a page whose own content draws an image
+/// more times than the limit still lists them all.
+#[test]
+fn draws_written_on_the_page_are_not_counted() {
+    let many = crate::host::images::inventory::MAX_DRAWS_IN_FORMS + 1;
+    let pdf = pdf_from_objects(&[
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec(),
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_vec(),
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] \
+          /Resources << /XObject << /C 5 0 R >> >> /Contents 4 0 R >>\nendobj\n"
+            .to_vec(),
+        stream_object(4, "", "/C Do ".repeat(many).as_bytes()),
+        stream_object(5, "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", &[128]),
+    ]);
+    let mut editor = open_editor_from_bytes(&pdf, "form_images");
+    assert_eq!(editor.get_page_image_placements(0).unwrap().len(), many);
+    let entries = crate::host::images::inventory::document_images(
+        editor.source(),
+        &[0],
+        &crate::cancel::CancelCheck::none(),
+    )
+    .unwrap();
+    assert_eq!(entries[0].placements.len(), many);
+}
+
+/// A redaction that rewrote the form leaves nothing to copy it from: the save
+/// refuses, and never draws the source's form again.
+#[test]
+fn a_move_inside_a_form_the_redaction_rewrote_is_refused() {
+    let mut editor = open_editor_from_bytes(&page_and_form_images(), "form_images");
+    editor.add_redaction(0, [300.0, 400.0, 310.0, 410.0], None).unwrap();
+    editor
+        .apply_redactions_destructive(crate::redaction::RedactionOptions::default())
+        .unwrap();
+    editor.set_nested_image_bounds(0, &path(&["Fm1"]), "Im1", [200.0, 300.0, 40.0, 20.0]).unwrap();
+    let refused = editor.save_to_bytes();
+    assert!(matches!(refused, Err(crate::error::Error::Unsupported(_))), "{:?}", refused.map(|b| b.len()));
+}
+
+/// A redacted page keeps a move inside a form too.
+#[test]
+fn a_move_inside_a_form_of_a_redacted_page_is_written() {
+    let mut editor = open_editor_from_bytes(&page_and_form_images(), "form_images");
+    editor.add_redaction(0, [500.0, 700.0, 520.0, 720.0], None).unwrap();
+    editor
+        .apply_redactions_destructive(crate::redaction::RedactionOptions::default())
+        .unwrap();
+    editor.set_nested_image_bounds(0, &path(&["Fm1"]), "Im1", [200.0, 300.0, 40.0, 20.0]).unwrap();
+    let mut saved = reopened(&mut editor);
+    let listed = seen(&mut saved, 0);
+    assert!(
+        listed.iter().any(|s| s.1 == "Im1" && s.2 == [200.0, 300.0, 40.0, 20.0]),
+        "{listed:?}"
+    );
+}

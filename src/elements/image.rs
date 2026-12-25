@@ -37,6 +37,10 @@ pub struct ImageContent {
     /// Vertical DPI (dots per inch) calculated from pixel height and bbox
     pub vertical_dpi: Option<f32>,
 
+    /// The EXIF orientation of the file the pixels come from, 1 to 8: the
+    /// placement turns them into the bounding box.
+    pub orientation: u8,
+
     /// Optional alpha / transparency channel for PNG-style soft masks.
     /// Already compressed (FlateDecode) by the image decoder. Carried
     /// through to the PDF as an `/SMask` XObject so transparent PNGs
@@ -76,6 +80,7 @@ impl ImageContent {
             alt_text: None,
             horizontal_dpi: None,
             vertical_dpi: None,
+            orientation: 1,
             soft_mask: None,
             matrix: None,
             is_artifact: false,
@@ -235,6 +240,7 @@ impl ImageContent {
             horizontal_dpi: None,
             vertical_dpi: None,
             soft_mask,
+            orientation: parsed.orientation,
             matrix: None,
             is_artifact: false,
             // ── pdf_manipulator patch: the image streams from its source ──
@@ -260,6 +266,7 @@ impl Default for ImageContent {
             alt_text: None,
             horizontal_dpi: None,
             vertical_dpi: None,
+            orientation: 1,
             soft_mask: None,
             matrix: None,
             is_artifact: false,

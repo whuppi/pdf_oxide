@@ -2506,6 +2506,8 @@ pub(crate) fn image_content_to_xobject_stream(
         format,
         data: image.data.clone(),
         soft_mask: soft_mask.clone(),
+        orientation: image.orientation,
+        inverted_cmyk: false,
     };
     (data, soft_mask)
 }

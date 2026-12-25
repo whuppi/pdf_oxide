@@ -81,6 +81,27 @@ fn an_image_moves_to_its_new_bounds_and_the_rest_of_the_page_stays() {
     }
 }
 
+/// Marks drawn after a moved image inside its `q` stay where they were: only
+/// the draw of the image is moved, whether or not a `cm` stands right before
+/// it.
+#[test]
+fn what_is_drawn_after_a_moved_image_does_not_move() {
+    for between in ["", "/GS0 gs "] {
+        let content = format!("q 50 0 0 50 100 100 cm {between}/Im1 Do 0.1 w 0 0 m 1 1 l S Q\n");
+        let source = fixture(content.as_bytes());
+        let before = render(&source);
+        let black = |p: [u8; 4]| p[3] > 200 && p[0] < 80 && p[1] < 80 && p[2] < 80;
+        assert!(black(at(&before, 125.0, 125.0)), "{between:?}: the fixture draws the stroke");
+        let mut editor = open_editor_from_bytes(&source, "image_mods_belt");
+        editor.set_image_bounds(0, "Im1", 200.0, 200.0, 80.0, 80.0).unwrap();
+        let saved = save(&mut editor, true);
+        let after = render(&saved);
+        assert!(black(at(&after, 125.0, 125.0)), "{between:?}: the stroke moved");
+        assert!(!black(at(&after, 240.0, 240.0)), "{between:?}: the stroke went with the image");
+        assert!(is_red(at(&after, 260.0, 220.0)), "{between:?}: the image moved");
+    }
+}
+
 /// A content stream the belt cannot read in full (an inline image that never
 /// ends) fails the save; the original content is not written in its place.
 #[test]

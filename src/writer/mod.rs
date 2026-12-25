@@ -126,6 +126,7 @@ pub use form_fields::{
 pub use freetext::FreeTextAnnotation;
 pub use graphics_state::{ExtGStateBuilder, SoftMask, SoftMaskSubtype};
 pub use image_handler::{ColorSpace, ImageData, ImageFormat, ImageManager, ImagePlacement};
+pub(crate) use image_handler::{display_size, jpeg_header, oriented_matrix, png_orientation, tiff_orientation};
 pub use ink::InkAnnotation;
 pub use layers::{
     Layer, LayerBuilder, LayerIntent, LayerMembership, LayerVisibility, VisibilityPolicy,
