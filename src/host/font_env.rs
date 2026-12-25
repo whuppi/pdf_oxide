@@ -427,13 +427,18 @@ mod database {
                 _ => pdf_font_name,
             };
             let lower = name.to_lowercase();
-            let family = key(name.split(['-', ',']).next().unwrap_or(name));
-            let named = self.named.get(&family).or_else(|| self.named.get(&key(name)));
+            let (family, style) = name.split_once(['-', ',']).unwrap_or((name, ""));
+            let family = key(family);
+            // The family answers for the whole name only when what follows it
+            // is a style: `Helvetica-Narrow` is another face with other widths.
+            let plain = is_plain_style(style);
+            let named = self.named.get(&key(name)).or_else(|| self.named.get(&family).filter(|_| plain));
             if named.is_none() && crate::fonts::font_dict::is_zapf_dingbats(name) {
                 return self.dingbats;
             }
             let entries = match named {
                 Some(entries) => entries,
+                None if !plain => return None,
                 None => match family.as_str() {
                     "arial" | "helvetica" | "arialmt" => &self.sans,
                     "timesnewroman" | "times" | "timesnewromanps" | "timesnewromanpsmt" => &self.serif,
@@ -463,6 +468,23 @@ mod database {
                     .unwrap_or(false)
             })
         }
+    }
+
+    /// Whether what follows a family name is only a style the stand-ins have:
+    /// bold, italic, oblique and the words that name the upright face.
+    fn is_plain_style(style: &str) -> bool {
+        let mut rest: String =
+            style.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
+        while !rest.is_empty() {
+            let Some(word) = ["bold", "italic", "oblique", "regular", "roman", "psmt", "mt", "ps"]
+                .into_iter()
+                .find(|w| rest.starts_with(w))
+            else {
+                return false;
+            };
+            rest.drain(..word.len());
+        }
+        true
     }
 
     /// The data of a bundled face for the face database: the face is decoded

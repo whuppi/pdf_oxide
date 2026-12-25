@@ -209,3 +209,5 @@ mod widget_text;
 mod zapf_dingbats;
 #[cfg(feature = "rendering")]
 mod editor_redact_overlay;
+#[cfg(all(feature = "rendering", feature = "pdfa"))]
+mod pdfa_widths_kept;

@@ -1241,6 +1241,20 @@ impl PdfAConverter {
                     ));
                     return Ok(());
                 }
+                // The stand-in's advances replace the file's: it stands in only
+                // where they are the same, or every line would move.
+                if let Some((code, in_file, in_face)) =
+                    advance_difference(&face, &codes, set, info.widths.as_deref(), info.first_char)
+                {
+                    result.add_error(ConversionError::new(
+                        ErrorCode::FontNotEmbedded,
+                        format!(
+                            "Font '{name}' cannot be embedded: code {code} is {in_file} units wide in the file and {in_face} in the substitute face"
+                        ),
+                    )
+                    .with_font(&name, FontFault::Missing));
+                    return Ok(());
+                }
             }
             let index = match made.iter().position(|(known, _)| *known == codes) {
                 Some(index) => index,
@@ -2291,6 +2305,29 @@ fn load_env_font_bytes(font_name: &str) -> Option<Vec<u8>> {
         }
     });
     result
+}
+// ── end pdf_manipulator patch ──
+
+// ── pdf_manipulator patch: a substitute face never changes a font's advances ──
+/// The first code `shown` draws whose width in the file's `/Widths` differs
+/// from the advance of `face` for its character by more than one unit of 1000.
+#[cfg(feature = "rendering")]
+fn advance_difference(
+    face: &[u8],
+    codes: &crate::host::font_embed::Codes,
+    shown: &[u64; 4],
+    widths: Option<&[f32]>,
+    first_char: Option<u32>,
+) -> Option<(u8, f32, u16)> {
+    let (widths, first) = (widths?, first_char.unwrap_or(0));
+    let font = crate::fonts::TrueTypeFont::parse(face).ok()?;
+    (0..=255u8)
+        .filter(|&code| shown[usize::from(code >> 6)] >> (code & 63) & 1 == 1)
+        .find_map(|code| {
+            let in_file = *widths.get(usize::from(code).checked_sub(first as usize)?)?;
+            let in_face = font.glyph_width(font.glyph_id(codes[usize::from(code)]? as u32)?);
+            ((in_file - f32::from(in_face)).abs() > 1.0).then_some((code, in_file, in_face))
+        })
 }
 // ── end pdf_manipulator patch ──
 
