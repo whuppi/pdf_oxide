@@ -29,23 +29,39 @@ pub(crate) fn limit(message: impl Into<String>) -> crate::error::Error {
 /// into memory. The Indexed image decode and the JBIG2 page bitmap both take it.
 pub(crate) const DECODED_IMAGE_LIMIT: usize = 256 * 1024 * 1024;
 
+/// Bytes of rasters a page holds open beside the one it is drawing, and the
+/// most a reduced decode's raster takes to cover its target on both sides.
+pub(crate) const TABLE_BYTES: usize = 4 * 1024 * 1024;
+
 /// The size of the inverse DCT, 1, 2, 4 or 8 samples a block side, for a
-/// target of `want` samples each way: the first that reaches it both ways, so
-/// a reduced image never holds fewer samples than are painted on a side.
-pub(crate) fn idct_size(width: u32, height: u32, want: Option<(u32, u32)>) -> usize {
+/// target of `want` samples each way, of a picture of `channels` bytes a pixel.
+///
+/// The size covers the target both ways while that raster fits [`TABLE_BYTES`].
+/// Beyond it, it is the first size that reaches one of the target's sides, as
+/// `jpeg-decoder` chooses, so a huge picture painted small keeps its memory and
+/// is stretched a little on the other side, and one painted at its own size is
+/// decoded whole. A decode that returns rows ends this trade; it is a later
+/// task.
+pub(crate) fn idct_size(width: u32, height: u32, want: Option<(u32, u32)>, channels: usize) -> usize {
     let Some((want_w, want_h)) = want else { return 8 };
     let scaled = |len: u32, size: u32| (len * size - 1) / 8 + 1;
-    [1u32, 2, 4]
-        .into_iter()
-        .find(|&size| scaled(width, size) >= want_w && scaled(height, size) >= want_h)
-        .unwrap_or(8) as usize
+    let first = |reaches: &dyn Fn(u32, u32) -> bool| {
+        [1u32, 2, 4].into_iter().find(|&n| reaches(scaled(width, n), scaled(height, n))).unwrap_or(8)
+    };
+    let both = first(&|w, h| w >= want_w && h >= want_h);
+    let raster = u64::from(scaled(width, both)) * u64::from(scaled(height, both)) * channels as u64;
+    if raster <= TABLE_BYTES as u64 {
+        both as usize
+    } else {
+        first(&|w, h| w >= want_w || h >= want_h) as usize
+    }
 }
 
 /// The size a JPEG of `width` x `height` decodes to for a target of `want`: what
 /// [`idct_size`] gives, for `jpeg-decoder`, whose own rule stops once one side
 /// reaches the target and so picks that size when asked for it.
-pub(crate) fn covering_size(width: u32, height: u32, want: (u32, u32)) -> (u32, u32) {
-    let n = idct_size(width, height, Some(want)) as u32;
+pub(crate) fn covering_size(width: u32, height: u32, want: (u32, u32), channels: usize) -> (u32, u32) {
+    let n = idct_size(width, height, Some(want), channels) as u32;
     ((width * n - 1) / 8 + 1, (height * n - 1) / 8 + 1)
 }
 

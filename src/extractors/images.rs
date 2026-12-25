@@ -505,7 +505,9 @@ impl PdfImage {
             return self.to_dynamic_image();
         };
         let (full_w, full_h) = (info.width, info.height);
-        let (cover_w, cover_h) = crate::host::images::covering_size(u32::from(full_w), u32::from(full_h), (want_w, want_h));
+        let channels = if info.pixel_format == jpeg_decoder::PixelFormat::L8 { 1 } else { 3 };
+        let (cover_w, cover_h) =
+            crate::host::images::covering_size(u32::from(full_w), u32::from(full_h), (want_w, want_h), channels);
         let (w, h) = decoder.scale(clamp(cover_w), clamp(cover_h)).map_err(|e| {
             Error::Decode(format!("Failed to scale JPEG: {e}"))
         })?;
@@ -2815,7 +2817,7 @@ fn decode_dct_stream(
             let (w, h) = match painted {
                 Some(want) if format != PixelFormat::CMYK => {
                     let size = (u32::from(info.width), u32::from(info.height));
-                    let (cover_w, cover_h) = crate::host::images::covering_size(size.0, size.1, want);
+                    let (cover_w, cover_h) = crate::host::images::covering_size(size.0, size.1, want, channels);
                     decoder
                         .scale(clamp(cover_w), clamp(cover_h))
                         .map_err(|e| Error::Decode(format!("Failed to scale JPEG: {e}")))?

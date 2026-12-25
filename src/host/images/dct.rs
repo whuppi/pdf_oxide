@@ -1366,13 +1366,15 @@ impl Jpeg {
         matches!(self.frame.components.len(), 1 | 3)
     }
 
-    /// The frame as gray or RGB samples, at the size of the first inverse DCT
-    /// that reaches `want` each way (the full size without a target). One MCU
+    /// The frame as gray or RGB samples, at the size [`idct_size`] gives for
+    /// `want` (the full size without a target). One MCU
     /// row of coefficients is held at a time, whatever the number of scans, and
     /// the samples are the only raster. A chroma plane is widened to the pixels
     /// it covers the way `jpeg-decoder` does, and converted to RGB by its
     /// fixed-point formula. What the components are is decided by
     /// [`JpegColorFacts::color`].
+    ///
+    /// [`idct_size`]: crate::host::images::idct_size
     pub(crate) fn samples<'a>(
         &'a self,
         open: &dyn Fn() -> Result<Box<dyn Read + 'a>>,
@@ -1380,7 +1382,7 @@ impl Jpeg {
     ) -> Result<Samples> {
         let f = &self.frame;
         let quant = self.quantisers()?;
-        let n = crate::host::images::idct_size(f.width, f.height, want);
+        let n = crate::host::images::idct_size(f.width, f.height, want, f.components.len());
         let scale = n as f32 / 8.0;
         let out_w = ((f.width as usize * n - 1) / 8 + 1) as u32;
         let out_h = ((f.height as usize * n - 1) / 8 + 1) as u32;

@@ -313,6 +313,42 @@ fn a_four_component_jpeg_with_transform_one_is_read_as_ycck() {
     assert_eq!(decoded(&jpeg), two);
 }
 
+/// A reduced decode covers the target on both sides while that raster fits the
+/// held-raster budget, and otherwise takes the size that reaches one side, never
+/// a smaller one: a JPEG painted at its own size is untouched, a huge one on a
+/// page keeps its memory, and one painted wide and low gets its width.
+#[test]
+fn a_reduced_decode_covers_both_sides_while_the_raster_fits() {
+    use crate::host::images::{idct_size, TABLE_BYTES};
+    assert_eq!(idct_size(4096, 3072, Some((4096, 3072)), 3), 8, "painted at its own size");
+    assert_eq!(idct_size(4096, 3072, Some((1275, 1650)), 3), 4, "a huge one on a page: half, as before");
+    assert_eq!(idct_size(4000, 4000, Some((1000, 50)), 3), 2, "1000 samples over 1000 pixels");
+    // A gray raster of 2048 x 2048 is the budget to the byte.
+    assert_eq!(TABLE_BYTES, 2048 * 2048);
+    assert_eq!(idct_size(4096, 4096, Some((10, 2048)), 1), 4, "covering fits");
+    assert_eq!(idct_size(4097, 4097, Some((10, 2049)), 1), 1, "one byte over: the one-side size");
+}
+
+#[test]
+fn no_target_decodes_smaller_than_the_one_side_rule_gave() {
+    use crate::host::images::idct_size;
+    let one_side = |w: u32, h: u32, (ww, wh): (u32, u32)| {
+        let scaled = |len: u32, n: u32| (len * n - 1) / 8 + 1;
+        [1u32, 2, 4].into_iter().find(|&n| scaled(w, n) >= ww || scaled(h, n) >= wh).unwrap_or(8) as usize
+    };
+    let sizes = [(1, 1), (8, 8), (9, 17), (64, 48), (640, 480), (1000, 4000), (4000, 1000), (4096, 3072),
+        (4096, 4096), (8192, 7680), (65_535, 1), (65_535, 65_535)];
+    let targets = [(1, 1), (10, 2000), (50, 50), (320, 40), (1000, 50), (1275, 1650), (4096, 3072), (70_000, 70_000)];
+    for &(w, h) in &sizes {
+        for &want in &targets {
+            for channels in [1, 3] {
+                let got = idct_size(w, h, Some(want), channels);
+                assert!(got >= one_side(w, h, want), "{w}x{h} to {want:?}, {channels}: {got}");
+            }
+        }
+    }
+}
+
 /// A file of many scans opens one decoder each, so past the scans a real file
 /// has the image is refused before any of them is opened.
 #[test]
