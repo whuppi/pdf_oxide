@@ -68,7 +68,7 @@ const EOI: u8 = 0xD9;
 /// times its size; an encoder writes about ten. libjpeg-turbo sets no limit of
 /// its own (`TJPARAM_SCANLIMIT` defaults to none), and its decompression fuzzer
 /// sets 50 and 100.
-const MAX_PROGRESSIVE_SCANS: usize = 256;
+pub(crate) const MAX_PROGRESSIVE_SCANS: usize = 256;
 
 fn refuse(why: &str) -> Error {
     Error::Unsupported(format!(
@@ -1104,15 +1104,14 @@ impl Jpeg {
     /// Annex K tables, one scan over every component.
     fn write_header(&self, out: &mut dyn Write) -> Result<()> {
         out.write_all(&[0xFF, 0xD8])?;
-        // The markers that decide what the components are go into the copy.
-        if self.jfif {
+        // The markers that decide what the components are go into the copy, whose
+        // dictionary keeps no `/DecodeParms`.
+        if self.jfif && (self.color_transform.is_none() || self.color() == JpegColor::YCbCr) {
             segment(out, 0xE0, b"JFIF\0\x01\x02\0\0\x01\0\x01\0\0")?;
         }
         if let Some(app) = &self.app14 {
             segment(out, 0xEE, app)?;
-        } else if !self.jfif && self.color_transform.is_some() {
-            // The copy's dictionary keeps no `/DecodeParms`: what they said
-            // goes into an Adobe marker.
+        } else if self.color_transform.is_some() {
             let transform = match self.color() {
                 JpegColor::YCbCr => 1,
                 JpegColor::Ycck => 2,
@@ -1240,6 +1239,19 @@ fn segment(out: &mut dyn Write, marker: u8, payload: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Passes `bytes` of `reader`, polling the cancel as it goes.
+fn skip(reader: &mut impl Read, mut bytes: u64) -> Result<()> {
+    while bytes > 0 {
+        crate::cancel::poll()?;
+        let step = bytes.min(1 << 20);
+        if io::copy(&mut reader.by_ref().take(step), &mut io::sink()).map_err(from_io)? == 0 {
+            break;
+        }
+        bytes -= step;
+    }
+    Ok(())
+}
+
 /// The lockstep reader of a whole frame: one decoder per scan, all advanced one
 /// MCU row per call.
 struct Rows<'a> {
@@ -1255,9 +1267,8 @@ impl<'a> Rows<'a> {
     fn open_with(open: &dyn Fn() -> Result<Box<dyn Read + 'a>>, jpeg: &'a Jpeg) -> Result<Self> {
         let mut decoders = Vec::with_capacity(jpeg.scans.len());
         for scan in &jpeg.scans {
-            crate::cancel::poll()?;
             let mut raw = open()?;
-            io::copy(&mut raw.by_ref().take(scan.offset), &mut io::sink()).map_err(from_io)?;
+            skip(&mut raw, scan.offset)?;
             decoders.push(ScanDecoder {
                 scan,
                 frame: &jpeg.frame,
@@ -1355,13 +1366,15 @@ impl Jpeg {
         matches!(self.frame.components.len(), 1 | 3)
     }
 
-    /// The frame as gray or RGB samples, at the size of the first inverse DCT
-    /// that reaches `want` each way (the full size without a target). One MCU
+    /// The frame as gray or RGB samples, at the size [`idct_size`] gives for
+    /// `want` (the full size without a target). One MCU
     /// row of coefficients is held at a time, whatever the number of scans, and
     /// the samples are the only raster. A chroma plane is widened to the pixels
     /// it covers the way `jpeg-decoder` does, and converted to RGB by its
     /// fixed-point formula. What the components are is decided by
     /// [`JpegColorFacts::color`].
+    ///
+    /// [`idct_size`]: crate::host::images::idct_size
     pub(crate) fn samples<'a>(
         &'a self,
         open: &dyn Fn() -> Result<Box<dyn Read + 'a>>,
@@ -1369,7 +1382,7 @@ impl Jpeg {
     ) -> Result<Samples> {
         let f = &self.frame;
         let quant = self.quantisers()?;
-        let n = crate::host::images::idct_size(f.width, f.height, want);
+        let n = crate::host::images::idct_size(f.width, f.height, want, f.components.len());
         let scale = n as f32 / 8.0;
         let out_w = ((f.width as usize * n - 1) / 8 + 1) as u32;
         let out_h = ((f.height as usize * n - 1) / 8 + 1) as u32;

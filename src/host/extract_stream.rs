@@ -233,6 +233,7 @@ fn write_image<W: Write>(
         })
         .map_err(Error::Io)?;
     match rows {
+        None if matches!(found.encoding, Encoding::Jpeg) => pass_through_jpeg(doc, &object, framer)?,
         None => pass_through(&object, framer)?,
         Some(opened) => write_png(doc, &object, opened, found, framer)?,
     }
@@ -296,9 +297,61 @@ fn codestream_readable(object: &Object, encoding: Encoding) -> Result<bool> {
     }
 }
 
+/// A JPEG as its file. Its `/ColorTransform` stays behind with the PDF, so
+/// where it decided what the components are, the file is given an Adobe marker
+/// that says it and loses a JFIF marker that says otherwise.
+fn pass_through_jpeg<W: Write>(doc: &PdfDocument, object: &Object, framer: &mut Framer<'_, W>) -> Result<()> {
+    use crate::extractors::images::{dct_color_transform, jpeg_color_facts};
+    use crate::host::images::JpegColor;
+    let color_transform = dct_color_transform(Some(doc), object.as_dict());
+    let Some(color_transform) = color_transform else {
+        return pass_through(object, framer);
+    };
+    let mut facts = jpeg_color_facts(stored_reader(object)?);
+    let alone = facts.color();
+    facts.color_transform = Some(color_transform);
+    let color = facts.color();
+    if color == alone || facts.adobe.is_some() {
+        return pass_through(object, framer);
+    }
+    let transform = match color {
+        JpegColor::YCbCr => 1,
+        JpegColor::Ycck => 2,
+        JpegColor::Gray | JpegColor::Rgb | JpegColor::Cmyk => 0,
+    };
+    let mut reader = stored_reader(object)?;
+    let mut head = vec![0xFF, 0xD8, 0xFF, 0xEE, 0, 14];
+    head.extend_from_slice(b"Adobe\0\x64\0\0\0\0");
+    head.push(transform);
+    reader.read_exact(&mut [0; 2]).map_err(crate::encryption::stream::from_io)?;
+    loop {
+        let mut marker = [0u8; 2];
+        reader.read_exact(&mut marker).map_err(crate::encryption::stream::from_io)?;
+        if marker[0] != 0xFF || matches!(marker[1], 0xDA | 0xD9 | 0xFF) {
+            head.extend_from_slice(&marker);
+            break;
+        }
+        let mut length = [0u8; 2];
+        reader.read_exact(&mut length).map_err(crate::encryption::stream::from_io)?;
+        let mut payload = vec![0u8; usize::from(u16::from_be_bytes(length)).saturating_sub(2)];
+        reader.read_exact(&mut payload).map_err(crate::encryption::stream::from_io)?;
+        if !(marker[1] == 0xE0 && payload.starts_with(b"JFIF\0")) {
+            head.extend_from_slice(&marker);
+            head.extend_from_slice(&length);
+            head.extend_from_slice(&payload);
+        }
+    }
+    framer.push(&head).map_err(Error::Io)?;
+    pass_rest(reader, framer)
+}
+
 /// The stored codec stream, byte for byte.
 fn pass_through<W: Write>(object: &Object, framer: &mut Framer<'_, W>) -> Result<()> {
-    let mut reader = stored_reader(object)?;
+    pass_rest(stored_reader(object)?, framer)
+}
+
+/// What is left of `reader`, byte for byte.
+fn pass_rest<W: Write>(mut reader: impl Read, framer: &mut Framer<'_, W>) -> Result<()> {
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
         let n = match reader.read(&mut chunk) {

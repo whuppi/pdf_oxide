@@ -496,6 +496,7 @@ impl PdfImage {
         }
         let clamp = |v: u32| u16::try_from(v).unwrap_or(u16::MAX).max(1);
         let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(jpeg_data));
+        refuse_many_scans(jpeg_data.as_slice())?;
         set_color_transform(&mut decoder, &jpeg_color_facts(jpeg_data.as_slice()));
         if decoder.read_info().is_err() {
             return self.to_dynamic_image();
@@ -504,7 +505,9 @@ impl PdfImage {
             return self.to_dynamic_image();
         };
         let (full_w, full_h) = (info.width, info.height);
-        let (cover_w, cover_h) = crate::host::images::covering_size(u32::from(full_w), u32::from(full_h), (want_w, want_h));
+        let channels = if info.pixel_format == jpeg_decoder::PixelFormat::L8 { 1 } else { 3 };
+        let (cover_w, cover_h) =
+            crate::host::images::covering_size(u32::from(full_w), u32::from(full_h), (want_w, want_h), channels);
         let (w, h) = decoder.scale(clamp(cover_w), clamp(cover_h)).map_err(|e| {
             Error::Decode(format!("Failed to scale JPEG: {e}"))
         })?;
@@ -2350,6 +2353,7 @@ pub fn decode_cmyk_jpeg_to_rgb(jpeg_data: &[u8]) -> Result<Vec<u8>> {
 #[cfg(feature = "rendering")]
 pub(crate) fn decode_cmyk_jpeg_to_raw_cmyk(jpeg_data: &[u8]) -> Result<Vec<u8>> {
     let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(jpeg_data));
+    refuse_many_scans(jpeg_data)?;
     set_color_transform(&mut decoder, &jpeg_color_facts(jpeg_data));
     let cmyk = decoder
         .decode()
@@ -2370,38 +2374,11 @@ pub(crate) fn decode_cmyk_jpeg_to_raw_cmyk(jpeg_data: &[u8]) -> Result<Vec<u8>> 
 
     let mut raw = cmyk;
     raw.truncate(expected);
-    // jpeg-decoder has already applied a `255 - x` inversion; undo it to
-    // recover the raw DCT samples poppler uses as straight CMYK ink.
-    //
-    // The undo used to run only when an Adobe APP14 marker was present, which
-    // is wrong twice over. ISO 32000-1:2008 Table 13 (`docs/spec/pdf.md:2979`)
-    // says that when the marker is absent "the default value of ColorTransform
-    // shall be 1 if the image has three components and **0 otherwise**" — so
-    // for four components, no marker *is* transform 0, the very case the undo
-    // handles. And measurement settles it independently: `jpeg-decoder`
-    // returns byte-identical samples for the same image with and without the
-    // marker, pinned by `tests/test_cmyk_jpeg_without_app14_marker.rs`. A
-    // marker-less 4-component JPEG therefore kept the decoder's inversion and
-    // rendered as the complement of its ink.
-    //
-    // Only an explicit marker declaring some other transform opts out.
-    if cmyk_jpeg_samples_are_inverted(jpeg_data) {
-        for b in raw.iter_mut() {
-            *b = 255 - *b;
-        }
+    // jpeg-decoder hands back CMYK and YCCK alike as `255 - x` of the samples.
+    for b in raw.iter_mut() {
+        *b = 255 - *b;
     }
     Ok(raw)
-}
-
-/// Whether `jpeg-decoder`'s output for this 4-component JPEG carries its
-/// `255 - x` inversion, so the extractor must undo it.
-///
-/// True when there is no Adobe APP14 marker (Table 13 makes that
-/// `ColorTransform 0` for four components) or when the marker declares
-/// transform 0 (plain CMYK) or 2 (YCCK). An explicit marker declaring anything
-/// else is taken at its word.
-fn cmyk_jpeg_samples_are_inverted(jpeg_data: &[u8]) -> bool {
-    matches!(jpeg_color_facts(jpeg_data).adobe, None | Some(0) | Some(2))
 }
 
 /// Like [`decode_cmyk_jpeg_to_rgb`] but applies the given ICC transform
@@ -2410,15 +2387,14 @@ fn cmyk_jpeg_samples_are_inverted(jpeg_data: &[u8]) -> bool {
 /// colour space (or when the document's `OutputIntents` supplied a
 /// default CMYK profile).
 ///
-/// APP14 handling matches `decode_cmyk_jpeg_to_raw_cmyk`: when an Adobe
-/// marker is present (CMYK transform 0 or YCCK transform 2), jpeg-decoder's
-/// `255 - x` inversion is undone to recover the raw DCT samples poppler
-/// treats as straight CMYK; without a marker the samples pass through.
+/// The decoder's inversion is undone as `decode_cmyk_jpeg_to_raw_cmyk` undoes
+/// it.
 pub fn decode_cmyk_jpeg_to_rgb_with_profile(
     jpeg_data: &[u8],
     transform: Option<&crate::color::Transform>,
 ) -> Result<Vec<u8>> {
     let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(jpeg_data));
+    refuse_many_scans(jpeg_data)?;
     set_color_transform(&mut decoder, &jpeg_color_facts(jpeg_data));
     let cmyk = decoder
         .decode()
@@ -2437,15 +2413,9 @@ pub fn decode_cmyk_jpeg_to_rgb_with_profile(
         )));
     }
 
-    // Undo jpeg-decoder's Adobe `255 - x` inversion (applied for any APP14
-    // CMYK transform 0 or YCCK transform 2) to recover the raw DCT samples,
-    // which poppler / Ghostscript render as straight CMYK ink. No marker ->
-    // pass through unchanged.
-    let straight_cmyk: Vec<u8> = if cmyk_jpeg_samples_are_inverted(jpeg_data) {
-        cmyk[..expected].iter().map(|b| 255 - *b).collect()
-    } else {
-        cmyk[..expected].to_vec()
-    };
+    // jpeg-decoder hands back CMYK and YCCK alike as `255 - x` of the samples,
+    // which poppler and Ghostscript draw as the ink.
+    let straight_cmyk: Vec<u8> = cmyk[..expected].iter().map(|b| 255 - *b).collect();
 
     if let Some(t) = transform {
         return Ok(t.convert_cmyk_buffer(&straight_cmyk));
@@ -2824,7 +2794,8 @@ fn decode_dct_stream(
         jpeg_decoder::PixelFormat::CMYK32 => PixelFormat::CMYK,
         other => return Err(Error::Image(format!("JPEG pixel format {other:?} is not gray, RGB or CMYK"))),
     };
-    let inverted = format == PixelFormat::CMYK && matches!(facts.adobe, None | Some(0) | Some(2));
+    // jpeg-decoder hands back CMYK and YCCK alike as `255 - x` of the samples.
+    let inverted = format == PixelFormat::CMYK;
     let channels = match format {
         PixelFormat::Grayscale => 1,
         PixelFormat::RGB => 3,
@@ -2842,10 +2813,11 @@ fn decode_dct_stream(
     let (mut pixels, w, h) = match by_rows {
         Some((pixels, w, h)) => (pixels, w, h),
         None => {
+            refuse_many_scans(header()?)?;
             let (w, h) = match painted {
                 Some(want) if format != PixelFormat::CMYK => {
                     let size = (u32::from(info.width), u32::from(info.height));
-                    let (cover_w, cover_h) = crate::host::images::covering_size(size.0, size.1, want);
+                    let (cover_w, cover_h) = crate::host::images::covering_size(size.0, size.1, want, channels);
                     decoder
                         .scale(clamp(cover_w), clamp(cover_h))
                         .map_err(|e| Error::Decode(format!("Failed to scale JPEG: {e}")))?
@@ -2915,10 +2887,48 @@ fn decode_dct_rows(
     Ok(None)
 }
 
+/// Refuses a JPEG of more scans than [`MAX_PROGRESSIVE_SCANS`]: the other
+/// decoder walks the whole frame for each and counts none, so they are counted
+/// here before it starts.
+///
+/// [`MAX_PROGRESSIVE_SCANS`]: crate::host::images::dct::MAX_PROGRESSIVE_SCANS
+#[cfg(feature = "rendering")]
+fn refuse_many_scans(reader: impl std::io::Read) -> Result<()> {
+    use crate::host::images::dct::MAX_PROGRESSIVE_SCANS as MOST;
+    use std::io::BufRead;
+    let mut reader = std::io::BufReader::new(reader);
+    let mut scans = 0;
+    let mut marker_seen = false;
+    loop {
+        crate::cancel::poll()?;
+        let piece = reader.fill_buf().map_err(crate::encryption::stream::from_io)?;
+        if piece.is_empty() {
+            return Ok(());
+        }
+        for &byte in piece {
+            if marker_seen && byte == 0xDA {
+                scans += 1;
+                if scans > MOST {
+                    return Err(crate::host::images::limit(format!("a JPEG holds more than {MOST} scans")));
+                }
+            }
+            // A fill byte keeps the marker open.
+            marker_seen = byte == 0xFF;
+        }
+        let used = piece.len();
+        reader.consume(used);
+    }
+}
+
+#[cfg(not(feature = "rendering"))]
+fn refuse_many_scans(_reader: impl std::io::Read) -> Result<()> {
+    Ok(())
+}
+
 /// What a JPEG's headers up to its first scan say about its colour: the frame's
 /// component ids and the JFIF and Adobe markers. Only those two segments are
 /// held (a segment is 64 KiB at most); a stream cut short gives what it had.
-fn jpeg_color_facts(mut reader: impl std::io::Read) -> crate::host::images::JpegColorFacts {
+pub(crate) fn jpeg_color_facts(mut reader: impl std::io::Read) -> crate::host::images::JpegColorFacts {
     use std::io::Read;
     fn byte(reader: &mut impl std::io::Read) -> Option<u8> {
         let mut one = [0u8; 1];

@@ -15,18 +15,6 @@ use crate::document::PdfDocument;
 use crate::error::Result;
 use crate::object::{Object, ObjectRef};
 
-/// The most draws a walk of one page makes inside forms. Draws written on the
-/// page itself, inline images too, are bounded by the size of its content; a
-/// form drawn many times multiplies the draws inside it, so a file of a few
-/// kilobytes can ask for more images than memory holds. Tests take a smaller
-/// one.
-pub(crate) const MAX_DRAWS_IN_FORMS: usize = if cfg!(test) { 20_000 } else { 1_000_000 };
-
-/// The refusal of a page past [`MAX_DRAWS_IN_FORMS`].
-pub(crate) fn too_many_draws() -> crate::error::Error {
-    crate::host::images::limit(format!("a page draws more than {MAX_DRAWS_IN_FORMS} times inside its forms"))
-}
-
 /// One painted image XObject and every place it is drawn.
 pub struct Entry {
     /// The image XObject.

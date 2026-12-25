@@ -201,6 +201,39 @@ fn read_wire(wire: &[u8]) -> Vec<Item> {
     }
 }
 
+/// An image handed out as its JPEG file carries no `/DecodeParms`: the file
+/// says what they said, so it reads as the PDF read it.
+#[test]
+fn an_extracted_jpeg_reads_as_the_pdf_read_it() {
+    use crate::host::engine_proofs::jpeg_hostile::{planes_and_stored, retagged};
+    let (planes, stored) = planes_and_stored();
+    for (name, jfif) in [("no marker", false), ("JFIF", true)] {
+        let jpeg = retagged(&stored, [1, 2, 3], jfif, None);
+        let doc = PdfDocument::from_bytes(pdf_from_objects(&[
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec(),
+            b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_vec(),
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] \
+              /Resources << /XObject << /I 4 0 R >> >> /Contents 5 0 R >>\nendobj\n"
+                .to_vec(),
+            stream_object(
+                4,
+                "/Type /XObject /Subtype /Image /Width 64 /Height 48 /ColorSpace /DeviceRGB \
+                 /BitsPerComponent 8 /Filter /DCTDecode /DecodeParms << /ColorTransform 0 >>",
+                &jpeg,
+            ),
+            stream_object(5, "", b"q 64 0 0 48 0 0 cm /I Do Q"),
+        ]))
+        .unwrap();
+        let items = extracted(&doc);
+        assert_eq!(items.len(), 1, "{name}");
+        // Read as libjpeg reads it, with no dictionary to say anything.
+        let open = || Ok(Box::new(std::io::Cursor::new(items[0].bytes.clone())) as Box<dyn std::io::Read>);
+        let got = crate::host::images::dct::Jpeg::read_with(&open).unwrap().samples(&open, None).unwrap().bytes;
+        let worst = got.iter().zip(&planes).map(|(a, b)| u32::from(a.abs_diff(*b))).max().unwrap();
+        assert!(worst <= 8, "{name}: {worst}");
+    }
+}
+
 fn extracted(doc: &PdfDocument) -> Vec<Item> {
     let mut out = Vec::new();
     extract_images_streamed(doc, &[0], &mut out, &CancelCheck::none()).expect("extracts");

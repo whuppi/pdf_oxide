@@ -174,6 +174,62 @@ fn an_image_stamp_is_turned_as_its_file_says() {
     assert_eq!(got, "BRWG");
 }
 
+/// A page of 200 x 200 that draws a 2 x 2 image of four colours turned as
+/// `orientation` says, at (50, 60).
+fn turned_image_page(orientation: u8) -> Vec<u8> {
+    let (w, h) = if orientation >= 5 { (32.0, 64.0) } else { (64.0, 32.0) };
+    let [a, b, c, d, e, f] = crate::writer::oriented_matrix(orientation, 50.0, 60.0, w, h);
+    let content = format!("q {a} {b} {c} {d} {e} {f} cm /Im0 Do Q");
+    let samples: Vec<u8> = [RED, GREEN, BLUE, WHITE].concat();
+    crate::host::engine_proofs::support::pdf_from_objects(&[
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec(),
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_vec(),
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] \
+          /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>\nendobj\n"
+            .to_vec(),
+        crate::host::engine_proofs::support::stream_object(4, "", content.as_bytes()),
+        crate::host::engine_proofs::support::stream_object(
+            5,
+            "/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8",
+            &samples,
+        ),
+    ])
+}
+
+fn raster(pdf: Vec<u8>) -> image::RgbImage {
+    let doc = PdfDocument::from_bytes(pdf).unwrap();
+    let rendered = render_page(&doc, 0, &RenderOptions::with_dpi(72)).unwrap();
+    image::load_from_memory(&rendered.data).unwrap().to_rgb8()
+}
+
+/// A listed image's bounds are the box of what is drawn: set as they are, the
+/// page renders pixel for pixel as it did, and moved by ten points the picture
+/// moves by ten points, however it is turned.
+#[test]
+fn the_bounds_of_a_turned_image_are_the_box_that_is_drawn() {
+    for orientation in 1..=8u8 {
+        let (w, h) = if orientation >= 5 { (32.0, 64.0) } else { (64.0, 32.0) };
+        let source = turned_image_page(orientation);
+        let before = raster(source.clone());
+        let mut editor = crate::editor::DocumentEditor::from_bytes(source.clone()).unwrap();
+        let listed = editor.get_page_image_placements(0).unwrap();
+        assert_eq!(listed[0].bounds, [50.0, 60.0, w, h], "orientation {orientation}");
+        let [x, y, bw, bh] = listed[0].bounds;
+        editor.set_image_bounds(0, "Im0", x, y, bw, bh).unwrap();
+        assert!(raster(editor.save_to_bytes().unwrap()) == before, "{orientation}: set as listed");
+
+        let mut editor = crate::editor::DocumentEditor::from_bytes(source).unwrap();
+        editor.set_image_bounds(0, "Im0", x + 10.0, y + 10.0, bw, bh).unwrap();
+        let after = raster(editor.save_to_bytes().unwrap());
+        // Ten points right and ten up, at one pixel a point.
+        for (px, py, was) in before.enumerate_pixels() {
+            if px + 10 < 200 && py >= 10 {
+                assert_eq!(after.get_pixel(px + 10, py - 10), was, "{orientation}: ({px}, {py})");
+            }
+        }
+    }
+}
+
 /// A CMYK JPEG with an Adobe marker stores its inks inverted: the page says so
 /// with `/Decode`, and pure cyan renders cyan.
 #[test]

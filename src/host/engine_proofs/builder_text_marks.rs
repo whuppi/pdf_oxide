@@ -47,6 +47,20 @@ fn decomposed_text_is_drawn_composed() {
     assert_eq!(shown("cafe\u{301}"), ["caf\u{e9}"]);
 }
 
+/// Composing puts a letter and its mark together and changes no character:
+/// compatibility ideographs, which NFC would replace, stay as they are written.
+#[test]
+fn composing_keeps_compatibility_ideographs() {
+    for text in ["\u{fa0e}", "\u{fa10}", "\u{fa19}", "\u{212b}"] {
+        let missing = match check_text(text, "Helvetica", "text") {
+            Err(Error::FontMissing { sample_text, .. }) => sample_text,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(missing, text);
+    }
+    assert_eq!(shown("cafe\u{301}"), ["caf\u{e9}"]);
+}
+
 /// A joiner between emoji makes one picture of them, which needs shaping.
 #[test]
 fn an_emoji_sequence_needs_shaping() {

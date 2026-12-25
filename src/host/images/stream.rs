@@ -1905,10 +1905,6 @@ impl CursorKey {
     }
 }
 
-/// Bytes of open images a page keeps beside the one it is drawing. An image
-/// kept past this is read again from its first row when it is next drawn.
-const TABLE_BYTES: usize = 4 * 1024 * 1024;
-
 /// A page's open images. One that is not drawn in the next band is of no use
 /// to a page that paints thousands of inline images, so the table holds a
 /// byte budget of them and puts the least recently drawn out.
@@ -1960,7 +1956,7 @@ impl<T: CursorBytes> CursorTable<T> {
         let bytes = cursor.held_bytes();
         self.bytes += bytes;
         self.open.insert(key.clone(), (self.clock, bytes, cursor));
-        while self.bytes > TABLE_BYTES {
+        while self.bytes > crate::host::images::TABLE_BYTES {
             let oldest = self
                 .open
                 .iter()
