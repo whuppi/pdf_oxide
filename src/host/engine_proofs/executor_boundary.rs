@@ -38,6 +38,10 @@ unsafe extern "C" fn dart_shutting_down(port: i64, message: *mut DartCObject) ->
     false
 }
 
+/// Once a VM has torn its ports down, `Dart_PostCObject` runs the finalizer of
+/// the message it drops and still answers false, so a buffer handed to Dart
+/// would be freed twice. No Dart battery can observe this: it needs a VM
+/// between the end of its ports and its own end, which no test can hold.
 #[test]
 fn a_response_posted_while_dart_shuts_down_is_freed_once() {
     unsafe { allo_isolate::store_dart_post_cobject(dart_shutting_down) };
