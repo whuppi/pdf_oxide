@@ -365,7 +365,9 @@ fn fanned_forms(levels: usize, draws: usize) -> Vec<u8> {
 
 /// Each form is read once however often it is drawn, by the listing and by the
 /// reducer's inventory alike, and a page whose forms multiply into more images
-/// than a page can hold is a limit, not a walk without end.
+/// than a page can hold is a limit, not a walk without end. The count of reads
+/// has no red run on the code before the shared walk: the inventory there
+/// counted none, so there was no number to see fail.
 #[test]
 fn a_form_drawn_many_times_is_read_once_and_the_walk_is_bounded() {
     use crate::host::images::inventory::document_images;
@@ -482,4 +484,30 @@ fn a_move_inside_a_form_of_a_redacted_page_is_written() {
         listed.iter().any(|s| s.1 == "Im1" && s.2 == [200.0, 300.0, 40.0, 20.0]),
         "{listed:?}"
     );
+}
+
+/// A form's `/Matrix` is applied to what the form draws before the transform
+/// around its `Do`: the reducer measures the image at the size it is drawn.
+#[test]
+fn the_inventory_composes_a_forms_matrix_before_the_transform_around_it() {
+    let pdf = pdf_from_objects(&[
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec(),
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_vec(),
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] \
+          /Resources << /XObject << /F 6 0 R >> >> /Contents 4 0 R >>\nendobj\n"
+            .to_vec(),
+        stream_object(4, "", b"q 0 1 -1 0 300 0 cm /F Do Q"),
+        stream_object(5, "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", &[128]),
+        stream_object(
+            6,
+            "/Type /XObject /Subtype /Form /BBox [0 0 600 800] /Matrix [2 0 0 1 0 0] \
+             /Resources << /XObject << /I 5 0 R >> >>",
+            b"q 100 0 0 50 0 0 cm /I Do Q",
+        ),
+    ]);
+    let doc = PdfDocument::from_bytes(pdf).unwrap();
+    let entries = crate::host::images::inventory::document_images(&doc, &[0], &crate::cancel::CancelCheck::none()).unwrap();
+    let m = entries[0].placements[0];
+    let size = [(m.a * m.a + m.b * m.b).sqrt(), (m.c * m.c + m.d * m.d).sqrt()];
+    assert_eq!(size, [200.0, 50.0]);
 }
