@@ -97,6 +97,18 @@ fn a_latin_character_the_run_face_lacks_is_drawn_by_an_embedded_face() {
     assert!(PdfDocument::from_bytes(pdf).unwrap().extract_text(0).unwrap().contains('A'));
 }
 
+/// A joiner, a zero-width space, a byte-order mark, a direction mark and a
+/// variation selector draw nothing, so no face has to hold them.
+#[test]
+fn a_character_that_draws_nothing_needs_no_face() {
+    let _lane = EngineState::new();
+    install(Vec::new());
+    for hidden in ['\u{200B}', '\u{200D}', '\u{200E}', '\u{2060}', '\u{FE0F}', '\u{FEFF}'] {
+        let text = convert(&format!("✓{hidden}✓"));
+        assert!(text.as_ref().is_ok_and(|t| t.contains('✓')), "U+{:04X}: {text:?}", hidden as u32);
+    }
+}
+
 /// A curly quote the face lacks is drawn as itself, not as a straight one.
 #[test]
 fn a_character_the_carried_face_lacks_is_never_replaced_by_another() {

@@ -44,6 +44,18 @@ pub(crate) fn needs_fallback(text: &str) -> bool {
     !text.chars().all(encodable)
 }
 
+// Merge: next/fix-images has this function with the same name and body in
+// this file, private; keep that one and make it `pub(crate)`.
+/// Whether `c` draws nothing of itself, so no font has to hold it: the code
+/// points Unicode marks default-ignorable that text carries, such as joiners,
+/// the zero-width space, the byte-order mark, direction marks and variation
+/// selectors.
+pub(crate) fn ignorable(c: char) -> bool {
+    matches!(c as u32,
+        0x034F | 0x180B..=0x180E | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064
+        | 0x2066..=0x206F | 0xFE00..=0xFE0F | 0xFEFF | 0xE0000..=0xE0FFF)
+}
+
 /// The script of `c` when its text needs shaping to be right: joining and
 /// reordering (Arabic, Hebrew and their kin), vowel signs and conjuncts
 /// (the Indic scripts), stacked marks (Thai, Lao, Tibetan, Myanmar, Khmer).

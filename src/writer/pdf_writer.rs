@@ -229,7 +229,8 @@ impl<'a> PageBuilder<'a> {
         let standard =
             super::content_stream::map_base14_font_name(&t.font.name, t.style.weight.is_bold());
         let router = crate::host::builder_fonts::Router::new();
-        let chars: Vec<char> = t.text.chars().collect();
+        // A character that draws nothing needs no face and is not shown.
+        let chars: Vec<char> = t.text.chars().filter(|&c| !crate::host::builder_fonts::ignorable(c)).collect();
         let candidates = router.covering(&chars);
 
         let mut runs: Vec<(Shows, String)> = Vec::new();
