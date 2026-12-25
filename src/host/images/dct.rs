@@ -420,10 +420,6 @@ impl Jpeg {
         if scans.is_empty() {
             return Err(corrupt("the stream has no scan"));
         }
-        let nc = frame.components.len();
-        if !matches!(nc, 1 | 3 | 4) {
-            return Err(refuse("the frame has a component count other than one, three or four"));
-        }
         for c in &frame.components {
             if dc_quant[c.tq] == 0 {
                 return Err(refuse("a component names no quantisation table before the first scan"));
@@ -499,6 +495,10 @@ fn parse_frame(payload: &[u8]) -> Result<Frame> {
     if payload.len() != 6 + 3 * nc {
         return Err(corrupt("the frame header's length does not match its components"));
     }
+    // Every later step holds the components in arrays of four.
+    if !matches!(nc, 1 | 3 | 4) {
+        return Err(refuse("the frame has a component count other than one, three or four"));
+    }
     let mut components = Vec::with_capacity(nc);
     for i in 0..nc {
         let at = 6 + 3 * i;
@@ -506,6 +506,9 @@ fn parse_frame(payload: &[u8]) -> Result<Frame> {
         let tq = usize::from(payload[at + 2]);
         if !(1..=4).contains(&h) || !(1..=4).contains(&v) || tq > 3 {
             return Err(corrupt("a component's sampling or quantisation table is out of range"));
+        }
+        if components.iter().any(|c: &Component| c.id == payload[at]) {
+            return Err(corrupt("two components of the frame have one id"));
         }
         components.push(Component { id: payload[at], h, v, tq });
     }
@@ -535,7 +538,8 @@ fn parse_scan(
     offset: u64,
 ) -> Result<Scan> {
     let ns = usize::from(*payload.first().ok_or_else(|| corrupt("a scan header is empty"))?);
-    if ns == 0 || payload.len() != 4 + 2 * ns {
+    // ITU-T T.81 B.2.3: one to four components.
+    if !(1..=4).contains(&ns) || payload.len() != 4 + 2 * ns {
         return Err(corrupt("a scan header's length does not match its components"));
     }
     let (ss, se) = (u32::from(payload[1 + 2 * ns]), u32::from(payload[2 + 2 * ns]));
@@ -552,6 +556,9 @@ fn parse_scan(
             .position(|c| c.id == id)
             .ok_or_else(|| corrupt("a scan names a component the frame does not have"))?;
         let (td, ta) = (usize::from(payload[2 + 2 * i] >> 4), usize::from(payload[2 + 2 * i] & 15));
+        if comps.iter().any(|c: &ScanComponent| c.index == index) {
+            return Err(corrupt("a scan names a component twice"));
+        }
         if td > 3 || ta > 3 {
             return Err(corrupt("a scan names a Huffman table out of range"));
         }
@@ -569,8 +576,14 @@ fn parse_scan(
         };
         comps.push(ScanComponent { index, dc, ac });
     }
-    if ns > 1 && ss > 0 {
-        return Err(corrupt("an interleaved scan carries AC coefficients"));
+    if ns > 1 {
+        if ss > 0 {
+            return Err(corrupt("an interleaved scan carries AC coefficients"));
+        }
+        let blocks: u32 = comps.iter().map(|c| frame.components[c.index].h * frame.components[c.index].v).sum();
+        if blocks > 10 {
+            return Err(corrupt("a scan's minimum coded unit holds more than ten blocks"));
+        }
     }
     Ok(Scan {
         comps,
@@ -716,19 +729,19 @@ impl ScanDecoder<'_> {
                 for bx in 0..bw {
                     self.restart_check()?;
                     let at = ((by - first) as usize * stride + bx as usize) * 64;
-                    self.block(0, only, &mut planes[only.index][at..at + 64])?;
+                    self.block(only, &mut planes[only.index][at..at + 64])?;
                 }
             }
         } else {
             for mx in 0..frame.mcus_x {
                 self.restart_check()?;
-                for (slot, sc) in scan.comps.iter().enumerate() {
+                for sc in &scan.comps {
                     let comp = frame.components[sc.index];
                     let stride = frame.stride(comp) as usize;
                     for vv in 0..comp.v as usize {
                         for hh in 0..comp.h as usize {
                             let at = (vv * stride + mx as usize * comp.h as usize + hh) * 64;
-                            self.block(slot, sc, &mut planes[sc.index][at..at + 64])?;
+                            self.block(sc, &mut planes[sc.index][at..at + 64])?;
                         }
                     }
                 }
@@ -737,7 +750,7 @@ impl ScanDecoder<'_> {
         Ok(())
     }
 
-    fn block(&mut self, slot: usize, sc: &ScanComponent, blk: &mut [i16]) -> Result<()> {
+    fn block(&mut self, sc: &ScanComponent, blk: &mut [i16]) -> Result<()> {
         let scan = self.scan;
         if scan.ss == 0 {
             if scan.ah == 0 {
@@ -748,8 +761,10 @@ impl ScanDecoder<'_> {
                 }
                 // ITU-T T.81 F.2.2.1: a category of 0 is a difference of 0, with no bits.
                 let diff = if size == 0 { 0 } else { extend(self.bits(size)?, size) };
-                self.preds[slot] += diff;
-                blk[0] = (self.preds[slot] << scan.al) as i16;
+                // Only a crafted stream passes `i32`; it wraps, never panics.
+                let pred = &mut self.preds[sc.index];
+                *pred = pred.wrapping_add(diff);
+                blk[0] = (*pred << scan.al) as i16;
             } else if self.bit()? == 1 {
                 blk[0] |= (1i32 << scan.al) as i16;
             }
@@ -846,7 +861,7 @@ impl ScanDecoder<'_> {
 
     fn refine(&mut self, coef: &mut i16, p1: i16, m1: i16) -> Result<()> {
         if self.bit()? == 1 && (*coef & p1) == 0 {
-            *coef += if *coef >= 0 { p1 } else { m1 };
+            *coef = coef.wrapping_add(if *coef >= 0 { p1 } else { m1 });
         }
         Ok(())
     }
