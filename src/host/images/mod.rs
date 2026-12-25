@@ -22,6 +22,16 @@ pub(crate) fn limit(message: impl Into<String>) -> crate::error::Error {
     crate::error::Error::ResourceLimit(message.into())
 }
 
+/// Refuses, before any of it is allocated, a raster of `width` x `height` pixels
+/// of `bytes` each that would pass the expansion limit.
+pub(crate) fn within_limit(width: u64, height: u64, bytes: u64) -> crate::error::Result<()> {
+    let limit = crate::host::heap::EXPANSION_LIMIT_BYTES as u64;
+    match width.checked_mul(height).and_then(|pixels| pixels.checked_mul(bytes)) {
+        Some(total) if total <= limit => Ok(()),
+        _ => Err(crate::host::heap::past_limit()),
+    }
+}
+
 /// The most bytes one decoded image may take, 256 MiB: a raster of 268
 /// megapixels at one byte a pixel, which no photograph or scan of a page
 /// reaches. A file that asks for more is refused with [`limit`], never decoded

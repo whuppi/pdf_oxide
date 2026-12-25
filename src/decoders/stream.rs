@@ -664,6 +664,14 @@ fn predictor_reader<'a>(up: Box<dyn Read + 'a>, params: &DecodeParams) -> Result
         10..=15 => true,
         other => return Err(Error::Decode(format!("Unsupported predictor: {other}"))),
     };
+    // ── pdf_manipulator patch: a declared image size is checked before it is allocated ──
+    // A row is held whole, and its size is three numbers of the file.
+    let bits = (params.columns as u64)
+        .checked_mul(params.colors as u64)
+        .and_then(|samples| samples.checked_mul(params.bits_per_component as u64));
+    let row = bits.map_or(u64::MAX, |bits| bits.div_ceil(8));
+    crate::host::images::within_limit(row, 1, 1)?;
+    // ── end pdf_manipulator patch ──
     Ok(Box::new(Pulled::new(Predictor {
         up: std::io::BufReader::with_capacity(CHUNK, up),
         png,
