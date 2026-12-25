@@ -1306,19 +1306,6 @@ pub(crate) struct Samples {
     pub(crate) channels: usize,
 }
 
-/// The size of the inverse DCT, 1, 2, 4 or 8 samples a block side, for a
-/// target of `want` samples each way: the first that reaches one of the target's
-/// sides, as `jpeg-decoder` chooses, so a reduced image has the same size
-/// either decoder gives it.
-fn idct_size(width: u32, height: u32, want: Option<(u32, u32)>) -> usize {
-    let Some((want_w, want_h)) = want else { return 8 };
-    let scaled = |len: u32, size: u32| (len * size - 1) / 8 + 1;
-    [1u32, 2, 4]
-        .into_iter()
-        .find(|&size| scaled(width, size) >= want_w || scaled(height, size) >= want_h)
-        .unwrap_or(8) as usize
-}
-
 /// The N-point inverse DCT as a matrix: `m[x * n + u]` is the weight of
 /// frequency `u` in sample `x`.
 fn idct_matrix(n: usize) -> Vec<f32> {
@@ -1367,7 +1354,7 @@ impl Jpeg {
     }
 
     /// The frame as gray or RGB samples, at the size of the first inverse DCT
-    /// that reaches a side of `want` (the full size without a target). One MCU
+    /// that reaches `want` each way (the full size without a target). One MCU
     /// row of coefficients is held at a time, whatever the number of scans, and
     /// the samples are the only raster. A chroma plane is widened to the pixels
     /// it covers the way `jpeg-decoder` does, and converted to RGB by its
@@ -1380,7 +1367,7 @@ impl Jpeg {
     ) -> Result<Samples> {
         let f = &self.frame;
         let quant = self.quantisers()?;
-        let n = idct_size(f.width, f.height, want);
+        let n = crate::host::images::idct_size(f.width, f.height, want);
         let scale = n as f32 / 8.0;
         let out_w = ((f.width as usize * n - 1) / 8 + 1) as u32;
         let out_h = ((f.height as usize * n - 1) / 8 + 1) as u32;

@@ -244,6 +244,16 @@ fn the_rows_past_the_end_of_a_truncated_jpeg_are_flat() {
     }
 }
 
+/// A reduced decode holds at least the target's samples each way, not on the
+/// shorter side only: an image painted wide and low keeps its width.
+#[test]
+fn a_reduced_decode_covers_the_target_both_ways() {
+    let doc = image_document(&encode(3, false), "/DeviceRGB", "");
+    let object = doc.load_object(ObjectRef::new(4, 0)).unwrap();
+    let image = extract_image_from_xobject_at(Some(&doc), &object, None, None, Some((40, 6))).unwrap();
+    assert!(image.width() >= 40 && image.height() >= 6, "{}x{}", image.width(), image.height());
+}
+
 /// A file of many scans opens one decoder each, so past the scans a real file
 /// has the image is refused before any of them is opened.
 #[test]

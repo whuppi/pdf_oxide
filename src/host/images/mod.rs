@@ -28,6 +28,26 @@ pub(crate) fn limit(message: impl Into<String>) -> crate::error::Error {
 /// into memory. The Indexed image decode and the JBIG2 page bitmap both take it.
 pub(crate) const DECODED_IMAGE_LIMIT: usize = 256 * 1024 * 1024;
 
+/// The size of the inverse DCT, 1, 2, 4 or 8 samples a block side, for a
+/// target of `want` samples each way: the first that reaches it both ways, so
+/// a reduced image never holds fewer samples than are painted on a side.
+pub(crate) fn idct_size(width: u32, height: u32, want: Option<(u32, u32)>) -> usize {
+    let Some((want_w, want_h)) = want else { return 8 };
+    let scaled = |len: u32, size: u32| (len * size - 1) / 8 + 1;
+    [1u32, 2, 4]
+        .into_iter()
+        .find(|&size| scaled(width, size) >= want_w && scaled(height, size) >= want_h)
+        .unwrap_or(8) as usize
+}
+
+/// The size a JPEG of `width` x `height` decodes to for a target of `want`: what
+/// [`idct_size`] gives, for `jpeg-decoder`, whose own rule stops once one side
+/// reaches the target and so picks that size when asked for it.
+pub(crate) fn covering_size(width: u32, height: u32, want: (u32, u32)) -> (u32, u32) {
+    let n = idct_size(width, height, Some(want)) as u32;
+    ((width * n - 1) / 8 + 1, (height * n - 1) / 8 + 1)
+}
+
 /// The colour space a JPEG's components are stored in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum JpegColor {
