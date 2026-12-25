@@ -185,6 +185,8 @@ mod text_search_agree;
 mod text_tj_chunks;
 #[cfg(feature = "rendering")]
 mod watermark_positions;
+#[cfg(feature = "rendering")]
+mod watermark_layers;
 mod sort_cancel;
 mod attachment_stream;
 mod editor_streamed_inputs;

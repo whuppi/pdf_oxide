@@ -285,70 +285,82 @@ impl WatermarkAnnotation {
     }
     // ── end pdf_manipulator patch ──
 
-    /// Build the appearance stream content for the watermark.
+    /// The content of the appearance: the routed one when the text needed
+    /// embedded faces, else the operations written for the standard font,
+    /// whose text is encoded as WinAnsi.
     fn build_appearance_stream(&self) -> Vec<u8> {
-        // ── pdf_manipulator patch: the routed appearance, when the text needed one ──
+        // ── pdf_manipulator patch: one appearance, encoded as the font reads it ──
         if let Some(content) = self.routed.as_ref().and_then(|r| r.content.as_ref()) {
             return content.clone();
         }
+        let mut plain = RoutedStream::new(self.appearance_operations());
+        // Writing to memory cannot fail.
+        let _ = plain.finalize(&HashMap::new(), &HashMap::new());
+        plain.content.unwrap_or_default()
         // ── end pdf_manipulator patch ──
-        let mut stream = String::new();
+    }
 
-        // Save graphics state
-        stream.push_str("q\n");
+    /// The appearance as a form XObject: its box, the content and the
+    /// resources the content names.
+    pub(crate) fn appearance_form(&self) -> Object {
+        // Appearance stream
+        let ap_stream = self.build_appearance_stream();
+        let ap_stream_len = ap_stream.len();
 
-        // Set opacity via graphics state (if not fully opaque)
+        let mut ap_stream_dict = HashMap::new();
+        ap_stream_dict.insert("Type".to_string(), Object::Name("XObject".to_string()));
+        ap_stream_dict.insert("Subtype".to_string(), Object::Name("Form".to_string()));
+        ap_stream_dict.insert(
+            "BBox".to_string(),
+            Object::Array(vec![
+                Object::Real(0.0),
+                Object::Real(0.0),
+                Object::Real(self.rect.width as f64),
+                Object::Real(self.rect.height as f64),
+            ]),
+        );
+        ap_stream_dict.insert("Length".to_string(), Object::Integer(ap_stream_len as i64));
+
+        // Resources for appearance stream
+        let mut resources = HashMap::new();
+
+        // Font resource
+        let mut font_dict = HashMap::new();
+        let mut f1 = HashMap::new();
+        f1.insert("Type".to_string(), Object::Name("Font".to_string()));
+        f1.insert("Subtype".to_string(), Object::Name("Type1".to_string()));
+        f1.insert("BaseFont".to_string(), Object::Name(self.font_name.clone()));
+        // ── pdf_manipulator patch: the text above is WinAnsi; the two symbol fonts keep their own ──
+        if !matches!(self.font_name.as_str(), "Symbol" | "ZapfDingbats") {
+            f1.insert("Encoding".to_string(), Object::Name("WinAnsiEncoding".to_string()));
+        }
+        // ── end pdf_manipulator patch ──
+        font_dict.insert("F1".to_string(), Object::Dictionary(f1));
+        // ── pdf_manipulator patch: the embedded fonts a routed appearance shows ──
+        if let Some(routed) = self.routed.as_ref() {
+            for (name, font) in &routed.fonts {
+                font_dict.insert(name.clone(), font.clone());
+            }
+        }
+        // ── end pdf_manipulator patch ──
+        resources.insert("Font".to_string(), Object::Dictionary(font_dict));
+
+        // ExtGState for opacity
         if self.opacity < 1.0 {
-            stream.push_str("/GS0 gs\n");
+            let mut gs_dict = HashMap::new();
+            let mut gs0 = HashMap::new();
+            gs0.insert("Type".to_string(), Object::Name("ExtGState".to_string()));
+            gs0.insert("CA".to_string(), Object::Real(self.opacity as f64));
+            gs0.insert("ca".to_string(), Object::Real(self.opacity as f64));
+            gs_dict.insert("GS0".to_string(), Object::Dictionary(gs0));
+            resources.insert("ExtGState".to_string(), Object::Dictionary(gs_dict));
         }
 
-        // Calculate center of rect for rotation
-        let cx = self.rect.width / 2.0;
-        let cy = self.rect.height / 2.0;
+        ap_stream_dict.insert("Resources".to_string(), Object::Dictionary(resources));
 
-        // Apply rotation if needed
-        if self.rotation != 0.0 {
-            let rad = self.rotation.to_radians();
-            let cos_r = rad.cos();
-            let sin_r = rad.sin();
-
-            // Translate to center, rotate, translate back
-            stream.push_str(&format!("1 0 0 1 {} {} cm\n", cx, cy));
-            stream.push_str(&format!(
-                "{:.6} {:.6} {:.6} {:.6} 0 0 cm\n",
-                cos_r, sin_r, -sin_r, cos_r
-            ));
-            stream.push_str(&format!("1 0 0 1 {} {} cm\n", -cx, -cy));
-        }
-
-        // Begin text
-        stream.push_str("BT\n");
-
-        // Set font
-        stream.push_str(&format!("/F1 {} Tf\n", self.font_size));
-
-        // Set text color
-        stream
-            .push_str(&format!("{:.3} {:.3} {:.3} rg\n", self.color.0, self.color.1, self.color.2));
-
-        // Calculate text position (centered in rect)
-        // Approximate text width based on font size and character count
-        let approx_width = self.text.len() as f32 * self.font_size * 0.5;
-        let text_x = (self.rect.width - approx_width) / 2.0;
-        let text_y = (self.rect.height - self.font_size) / 2.0;
-
-        stream.push_str(&format!("{:.2} {:.2} Td\n", text_x.max(0.0), text_y.max(0.0)));
-
-        // Show text
-        stream.push_str(&format!("({}) Tj\n", escape_pdf_string(&self.text)));
-
-        // End text
-        stream.push_str("ET\n");
-
-        // Restore graphics state
-        stream.push_str("Q\n");
-
-        stream.into_bytes()
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        Object::stream(ap_stream_dict, bytes::Bytes::from(ap_stream))
+        // ── end pdf_manipulator patch ──
     }
 
     /// Build the annotation dictionary for PDF output.
@@ -393,83 +405,14 @@ impl WatermarkAnnotation {
             dict.insert("FixedPrint".to_string(), Object::Dictionary(fp_dict));
         }
 
-        // Appearance stream
-        let ap_stream = self.build_appearance_stream();
-        let ap_stream_len = ap_stream.len();
-
-        let mut ap_stream_dict = HashMap::new();
-        ap_stream_dict.insert("Type".to_string(), Object::Name("XObject".to_string()));
-        ap_stream_dict.insert("Subtype".to_string(), Object::Name("Form".to_string()));
-        ap_stream_dict.insert(
-            "BBox".to_string(),
-            Object::Array(vec![
-                Object::Real(0.0),
-                Object::Real(0.0),
-                Object::Real(self.rect.width as f64),
-                Object::Real(self.rect.height as f64),
-            ]),
-        );
-        ap_stream_dict.insert("Length".to_string(), Object::Integer(ap_stream_len as i64));
-
-        // Resources for appearance stream
-        let mut resources = HashMap::new();
-
-        // Font resource
-        let mut font_dict = HashMap::new();
-        let mut f1 = HashMap::new();
-        f1.insert("Type".to_string(), Object::Name("Font".to_string()));
-        f1.insert("Subtype".to_string(), Object::Name("Type1".to_string()));
-        f1.insert("BaseFont".to_string(), Object::Name(self.font_name.clone()));
-        font_dict.insert("F1".to_string(), Object::Dictionary(f1));
-        // ── pdf_manipulator patch: the embedded fonts a routed appearance shows ──
-        if let Some(routed) = self.routed.as_ref() {
-            for (name, font) in &routed.fonts {
-                font_dict.insert(name.clone(), font.clone());
-            }
-        }
-        // ── end pdf_manipulator patch ──
-        resources.insert("Font".to_string(), Object::Dictionary(font_dict));
-
-        // ExtGState for opacity
-        if self.opacity < 1.0 {
-            let mut gs_dict = HashMap::new();
-            let mut gs0 = HashMap::new();
-            gs0.insert("Type".to_string(), Object::Name("ExtGState".to_string()));
-            gs0.insert("CA".to_string(), Object::Real(self.opacity as f64));
-            gs0.insert("ca".to_string(), Object::Real(self.opacity as f64));
-            gs_dict.insert("GS0".to_string(), Object::Dictionary(gs0));
-            resources.insert("ExtGState".to_string(), Object::Dictionary(gs_dict));
-        }
-
-        ap_stream_dict.insert("Resources".to_string(), Object::Dictionary(resources));
-
         // Create appearance dictionary with Normal state
         let mut ap_dict = HashMap::new();
-        ap_dict.insert(
-            "N".to_string(),
-            // ── pdf_manipulator patch: stream bodies are StreamBody ──
-            Object::stream(ap_stream_dict, bytes::Bytes::from(ap_stream)),
-            // ── end pdf_manipulator patch ──
-        );
+        ap_dict.insert("N".to_string(), self.appearance_form());
 
         dict.insert("AP".to_string(), Object::Dictionary(ap_dict));
 
         dict
     }
-}
-
-/// Escape special characters in PDF string.
-fn escape_pdf_string(s: &str) -> String {
-    let mut result = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '(' => result.push_str("\\("),
-            ')' => result.push_str("\\)"),
-            '\\' => result.push_str("\\\\"),
-            _ => result.push(c),
-        }
-    }
-    result
 }
 
 #[cfg(test)]
@@ -549,13 +492,6 @@ mod tests {
             assert!(fp.contains_key("H"));
             assert!(fp.contains_key("V"));
         }
-    }
-
-    #[test]
-    fn test_escape_pdf_string() {
-        assert_eq!(escape_pdf_string("hello"), "hello");
-        assert_eq!(escape_pdf_string("test(1)"), "test\\(1\\)");
-        assert_eq!(escape_pdf_string("back\\slash"), "back\\\\slash");
     }
 
     #[test]
