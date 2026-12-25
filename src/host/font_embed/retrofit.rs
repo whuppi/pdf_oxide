@@ -149,7 +149,6 @@ pub(crate) fn retrofit(
                 .collect();
             scaled(face, &glyphs_of)
                 .ok_or_else(|| RetrofitError::Face("its glyphs cannot be scaled".to_string()))?
-                .program
         },
         None => unscaled(face, &original)?,
     };

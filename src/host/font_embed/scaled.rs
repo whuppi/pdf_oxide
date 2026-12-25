@@ -122,12 +122,6 @@ fn encode(contours: &[Vec<Point>], factor: f32, advance: u16) -> Glyph {
     Glyph { data, advance, x_min, points: points.len(), contours: contours.len() }
 }
 
-/// What a scaled program holds: its bytes and the glyph of each code.
-pub(crate) struct Scaled {
-    pub program: Vec<u8>,
-    pub glyphs: [u8; 256],
-}
-
 fn put16(table: &mut [u8], at: usize, value: u16) -> Option<()> {
     table.get_mut(at..at + 2)?.copy_from_slice(&value.to_be_bytes());
     Some(())
@@ -137,7 +131,7 @@ fn put16(table: &mut [u8], at: usize, value: u16) -> Option<()> {
 /// glyph `gid`, `width` thousandths of an em wide. `None` when the face is not
 /// a `glyf` face, when more than 255 codes are asked for, or when a glyph of it
 /// cannot be read.
-pub(crate) fn scaled(face_bytes: &[u8], glyphs_of: &[(u8, u16, f32)]) -> Option<Scaled> {
+pub(crate) fn scaled(face_bytes: &[u8], glyphs_of: &[(u8, u16, f32)]) -> Option<Vec<u8>> {
     let face = ttf_parser::Face::parse(face_bytes, 0).ok()?;
     face.tables().glyf?;
     if glyphs_of.len() > 255 {
@@ -227,5 +221,5 @@ pub(crate) fn scaled(face_bytes: &[u8], glyphs_of: &[(u8, u16, f32)]) -> Option<
         font.extend_from_slice(bytes);
     }
     let program = with_cmap(&font, &mac_cmap(&by_code))?;
-    Some(Scaled { program, glyphs: by_code })
+    Some(program)
 }
