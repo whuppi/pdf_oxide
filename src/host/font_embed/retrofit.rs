@@ -10,6 +10,7 @@ use std::fmt;
 
 use sha2::{Digest, Sha256};
 
+use super::scaled::scaled;
 use super::sfnt::{mac_cmap, with_cmap};
 use crate::fonts::font_dict::standard_encoding_lookup;
 use crate::fonts::{Encoding, FontMetrics, TrueTypeFont};
@@ -108,11 +109,16 @@ pub(crate) struct Retrofit {
 
 /// A simple TrueType font that draws `codes` with glyphs of `face`.
 ///
+/// With `widths` (thousandths of an em, by code) each glyph is scaled sideways
+/// to the width of its code and the font's `/Widths` are those; without it they
+/// are the face's own advances.
+///
 /// `alloc` hands out the object ids, in the order font file, descriptor,
 /// ToUnicode.
 pub(crate) fn retrofit(
     face: &[u8],
     codes: &Codes,
+    widths: Option<&[f32; 256]>,
     alloc: &mut dyn FnMut() -> u32,
 ) -> Result<Retrofit, RetrofitError> {
     let font = TrueTypeFont::parse(face).map_err(|e| RetrofitError::Face(e.to_string()))?;
@@ -134,20 +140,19 @@ pub(crate) fn retrofit(
         return Err(RetrofitError::Encoding("no code".to_string()));
     };
 
-    let used: BTreeSet<u16> = original.iter().flatten().copied().collect();
-    let (subset, remapper) = crate::fonts::subset_font_bytes(face, 0, &used)
-        .map_err(|e| RetrofitError::Subset(e.to_string()))?;
-    let mut glyphs = [0u8; 256];
-    for (code, gid) in original.iter().enumerate() {
-        if let Some(gid) = gid {
-            let new = remapper
-                .get(*gid)
-                .ok_or_else(|| RetrofitError::Subset("a glyph is missing from the subset".into()))?;
-            glyphs[code] = u8::try_from(new).map_err(|_| RetrofitError::TooManyGlyphs)?;
-        }
-    }
-    let program = with_cmap(&subset, &mac_cmap(&glyphs))
-        .ok_or_else(|| RetrofitError::Face("subset is not a glyf sfnt".to_string()))?;
+    let program = match widths {
+        Some(widths) => {
+            let glyphs_of: Vec<(u8, u16, f32)> = original
+                .iter()
+                .enumerate()
+                .filter_map(|(code, gid)| gid.map(|gid| (code as u8, gid, widths[code])))
+                .collect();
+            scaled(face, &glyphs_of)
+                .ok_or_else(|| RetrofitError::Face("its glyphs cannot be scaled".to_string()))?
+                .program
+        },
+        None => unscaled(face, &original)?,
+    };
 
     let hash = Sha256::digest(&program);
     let tag: String = hash[..6].iter().map(|b| char::from(b'A' + b % 26)).collect();
@@ -196,9 +201,13 @@ pub(crate) fn retrofit(
     );
 
     let widths: Vec<Object> = (first..=last)
-        .map(|code| {
-            let width = original[code].map_or(0, |gid| font.glyph_width(gid));
-            ObjectSerializer::integer(i64::from(width))
+        .map(|code| match (original[code], widths) {
+            (None, _) => ObjectSerializer::integer(0),
+            (Some(gid), None) => ObjectSerializer::integer(i64::from(font.glyph_width(gid))),
+            (Some(_), Some(widths)) if widths[code].fract() == 0.0 => {
+                ObjectSerializer::integer(widths[code] as i64)
+            },
+            (Some(_), Some(widths)) => Object::Real(f64::from(widths[code])),
         })
         .collect();
     let font_dict = HashMap::from([
@@ -216,6 +225,25 @@ pub(crate) fn retrofit(
         font: font_dict,
         objects: vec![(file_id, file), (descriptor_id, descriptor), (to_unicode_id, to_unicode)],
     })
+}
+
+/// The face cut down to the glyphs `original` names by code, with a cmap that
+/// maps each code to its glyph.
+fn unscaled(face: &[u8], original: &[Option<u16>; 256]) -> Result<Vec<u8>, RetrofitError> {
+    let used: BTreeSet<u16> = original.iter().flatten().copied().collect();
+    let (subset, remapper) = crate::fonts::subset_font_bytes(face, 0, &used)
+        .map_err(|e| RetrofitError::Subset(e.to_string()))?;
+    let mut glyphs = [0u8; 256];
+    for (code, gid) in original.iter().enumerate() {
+        if let Some(gid) = gid {
+            let new = remapper
+                .get(*gid)
+                .ok_or_else(|| RetrofitError::Subset("a glyph is missing from the subset".into()))?;
+            glyphs[code] = u8::try_from(new).map_err(|_| RetrofitError::TooManyGlyphs)?;
+        }
+    }
+    with_cmap(&subset, &mac_cmap(&glyphs))
+        .ok_or_else(|| RetrofitError::Face("subset is not a glyf sfnt".to_string()))
 }
 
 /// A ToUnicode CMap with one `bfchar` line per mapped code.
@@ -273,7 +301,7 @@ mod tests {
 
     fn run(face: &[u8], codes: &Codes) -> Retrofit {
         let mut next = 10;
-        retrofit(face, codes, &mut || {
+        retrofit(face, codes, None, &mut || {
             next += 1;
             next
         })
