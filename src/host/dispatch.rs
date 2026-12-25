@@ -2348,8 +2348,9 @@ fn place_under(
         Object::Reference(ObjectRef::new(id, 0))
     };
     resources.insert("XObject".into(), xobjects);
-    let resources = crate::host::shared_marks::shared_from_second(editor, Object::Dictionary(resources));
-    page_dict.insert("Resources".into(), resources);
+    // On the page itself: the save writes a /Resources reference from the
+    // source, so a new object named there would be lost.
+    page_dict.insert("Resources".into(), Object::Dictionary(resources));
     editor.insert_modified(page_ref.id, Object::Dictionary(page_dict));
     // Pages of one size draw the same operators, so they share one stream.
     let dict = std::collections::HashMap::from([("Length".to_string(), Object::Integer(content.len() as i64))]);

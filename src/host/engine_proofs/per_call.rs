@@ -67,14 +67,32 @@ fn kept(count: usize) -> usize {
     heap::live().saturating_sub(before)
 }
 
-/// A page costs its staged dictionary, not a copy of the resources, the
-/// content and the mark with it. Measured, a page costs 1.6 KiB; with a copy
-/// of each it cost 3.2.
+/// A page costs its staged dictionary with the resources on it, not a copy of
+/// the content stream or the mark: measured, 2.4 KiB a page, and 3.2 with a
+/// stream of its own.
 #[test]
-fn a_page_keeps_its_dictionary_and_shares_what_is_equal() {
+fn a_page_keeps_its_dictionary_and_shares_its_content_stream() {
     let _lane = EngineState::new();
     let per_page = (kept(800) - kept(400)) / 400;
-    assert!(per_page < 1900, "{per_page} bytes a page");
+    assert!(per_page < 2900, "{per_page} bytes a page");
+}
+
+/// Every page of a saved file keeps its own text, the mark under it and the
+/// resources both are drawn with.
+#[test]
+fn every_marked_page_keeps_its_text_and_resources() {
+    let _lane = EngineState::new();
+    let mut editor = open_editor_from_bytes(&pages(4), "per_call_text");
+    edit_watermark(&mut editor, None, "MARK", 30.0, 0.0, 0.5, 0.0, 0.0, 0.0, "background", WatermarkPosition::Centre)
+        .unwrap();
+    let doc = PdfDocument::from_bytes(editor.save_to_bytes().unwrap()).unwrap();
+    for page in 0..4 {
+        let text = doc.extract_text(page).unwrap();
+        assert!(text.contains("MARK") && text.contains("PAGE"), "page {page}: {text:?}");
+        let dict = doc.load_object(doc.get_page_ref(page).unwrap()).unwrap();
+        let resources = doc.resolve_object(dict.as_dict().unwrap().get("Resources").unwrap()).unwrap();
+        assert!(resources.as_dict().is_some(), "page {page}: {resources:?}");
+    }
 }
 
 /// How many objects of the file hold the name `value` in `key`.
