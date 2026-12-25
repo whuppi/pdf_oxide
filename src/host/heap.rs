@@ -11,16 +11,11 @@
 //! thread and freed on Dart's — would skew it, so the boundary moves those
 //! bytes with [`adopt`] and [`release`].
 //!
-//! The machine's font caches (the renderer's `FONT_BYTES_CACHE` and
-//! `FACE_CACHE`) belong to the process, not to the lane that happened to fill
-//! them, so their inserts and evictions run inside [`process_owned`], which
-//! keeps those bytes in the process-wide pair and out of the thread's. The one
-//! place the thread's figure can still drift: an evicted `Arc` that another
-//! lane still held a clone of is freed by that lane, which never counted it,
-//! and its live figure dips by the size of the value. The drift is bounded by
-//! the caches' budgets (`MACHINE_FONT_BYTES` and `MACHINE_FACE_BYTES`, which
-//! share their allocations) and is accepted: it can only lower that lane's
-//! figure, so it never retires an executor that should be kept.
+//! The bundled faces, the parsed form of each and their database belong to the
+//! process, not to the lane that happened to read them first, so they are made
+//! inside [`process_owned`], which keeps those bytes in the process-wide pair
+//! and out of the thread's. A caller's face belongs to its lane's env and is
+//! counted there.
 //!
 //! The per-thread pair is a `thread_local!` `Cell` with a const initialiser
 //! and no destructor. An allocator may touch only that kind: a lazily

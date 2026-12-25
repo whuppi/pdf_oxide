@@ -101,6 +101,34 @@ pub fn extract_pages(
         .and_then(|saved| saved)
 }
 
+/// The bundled face of `base_font` with a table of `bytes` zeros that no
+/// reader looks for: a caller's face as large as a CJK one, made of a face we
+/// ship, so no test or probe needs a downloaded one. None for a name no face
+/// has.
+#[cfg(feature = "pdfa")]
+pub fn padded_face(base_font: &str, bytes: usize) -> Option<Vec<u8>> {
+    let face = crate::host::font_embed::standard_text_face(base_font)?;
+    let tables = u16::from_be_bytes([face[4], face[5]]) as usize;
+    let directory = 12 + 16 * tables;
+    let mut out = face[..4].to_vec();
+    out.extend_from_slice(&(tables as u16 + 1).to_be_bytes());
+    out.extend_from_slice(&face[6..12]);
+    for record in face[12..directory].chunks_exact(16) {
+        out.extend_from_slice(&record[..8]);
+        let offset = u32::from_be_bytes([record[8], record[9], record[10], record[11]]);
+        out.extend_from_slice(&(offset + 16).to_be_bytes());
+        out.extend_from_slice(&record[12..]);
+    }
+    let pad_at = (face.len() + 16).next_multiple_of(4);
+    out.extend_from_slice(b"zzPd");
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&(pad_at as u32).to_be_bytes());
+    out.extend_from_slice(&(bytes as u32).to_be_bytes());
+    out.extend_from_slice(&face[directory..]);
+    out.resize(pad_at + bytes, 0);
+    Some(out)
+}
+
 /// `open` / `editorOpen`'s source: the PDF in `bytes`, read through the
 /// external-reader path the executors use, not the in-memory one.
 pub fn open_source(bytes: Vec<u8>, cancel: &CancelCheck) -> Result<PdfDocument> {

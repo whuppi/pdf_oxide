@@ -48,7 +48,46 @@ type DrawnCodes = Option<Option<std::collections::HashMap<u32, crate::host::font
 // ── pdf_manipulator patch: one walk over the document serves the conversion ──
 /// The font objects of a document by their `/BaseFont`, each name's in the
 /// order the pages list them.
-type FontObjects = std::collections::HashMap<String, Vec<(u32, std::collections::HashMap<String, Object>)>>;
+#[cfg(feature = "rendering")]
+type FontObjects = std::collections::HashMap<String, Vec<(FontAt, std::collections::HashMap<String, Object>)>>;
+
+/// Where a font dictionary the conversion gives a program is.
+#[cfg(feature = "rendering")]
+#[derive(Clone)]
+enum FontAt {
+    /// An object of its own.
+    Object(u32),
+    /// Written inline in its resources, at `at`; `codes` are the codes the
+    /// contents show with it.
+    Inline { at: crate::host::pdfa_graphics::Loc, codes: crate::host::font_subset::CodeSet },
+}
+
+/// Puts `font` where `at` says: in place of its object, or as an object of its
+/// own that the resources it was written in now name.
+#[cfg(feature = "rendering")]
+fn place_font(editor: &mut DocumentEditor, at: &FontAt, font: Object) -> Result<()> {
+    use crate::host::pdfa_graphics::{apply, Edit, Key, Loc, Patch};
+    let at = match at {
+        FontAt::Object(id) => {
+            editor.insert_modified(*id, font);
+            return Ok(());
+        },
+        FontAt::Inline { at, .. } => at,
+    };
+    let Some((Key::Name(name), path)) = at.path.split_last() else {
+        return Err(crate::error::Error::InvalidPdf("an inline font sits under no name".to_string()));
+    };
+    let id = editor.alloc_id();
+    editor.insert_modified(id, font);
+    let patch = Patch {
+        at: Loc { root: at.root, path: path.to_vec() },
+        edits: vec![Edit::Put(name.clone(), Object::Reference(ObjectRef::new(id, 0)))],
+    };
+    if !apply(editor, &patch) {
+        return Err(crate::error::Error::InvalidPdf(format!("the resources naming the font {name} cannot be changed")));
+    }
+    Ok(())
+}
 
 /// What a conversion reads off the document, once: the walk over everything
 /// its pages draw, and the font objects by name. A fix that replaces the
@@ -422,11 +461,23 @@ impl PdfAConverter {
         // The codes the contents draw with each font object, read when the
         // first font that gets a substitute asks for them.
         let mut drawn: DrawnCodes = None;
+        // A font fix gives every font object of a name its program, so the
+        // errors the objects of one name raise are fixed once.
+        let mut fonts_fixed: HashSet<Option<String>> = HashSet::new();
+        // The fonts are embedded after the other fixes: one of them gives a page
+        // that inherits its resources its own, which an inline font is then in.
+        let fixes = || initial_validation.errors.iter().filter(|error| !claims(error.code));
+        let fixes = fixes()
+            .filter(|error| error.code != ErrorCode::FontNotEmbedded)
+            .chain(fixes().filter(|error| error.code == ErrorCode::FontNotEmbedded));
         // cancel between fixes
         self.cancel.each(
-            initial_validation.errors.iter().filter(|error| !claims(error.code)),
+            fixes,
             |error| {
                 if error.code == ErrorCode::FontNotEmbedded && self.config.embed_fonts {
+                    if !fonts_fixed.insert(error.location.clone()) {
+                        return Ok(());
+                    }
                     self.embed_missing_font(editor, error, &mut result, &mut drawn, &mut read)
                 } else {
                     self.try_fix_error(editor, error, &mut result, &mut applied, &mut read)
@@ -507,7 +558,7 @@ impl PdfAConverter {
         editor: &mut DocumentEditor,
         read: &mut Read,
         name: &str,
-    ) -> Result<Vec<(u32, std::collections::HashMap<String, Object>)>> {
+    ) -> Result<Vec<(FontAt, std::collections::HashMap<String, Object>)>> {
         if read.fonts.is_none() {
             self.walked(editor, read)?;
             let shown = read.walk.as_ref().map_or(&[][..], |walk| walk.shown.as_slice());
@@ -1046,7 +1097,7 @@ impl PdfAConverter {
         );
 
         // Update every matching font object to reference a FontDescriptor with FontFile2.
-        for (font_id, mut font_dict) in font_objects {
+        for (at, mut font_dict) in font_objects {
             // ── pdf_manipulator patch: a cancel stops the rewrite before the next font ──
             self.cancel.check()?;
             // ── end pdf_manipulator patch ──
@@ -1078,7 +1129,7 @@ impl PdfAConverter {
                 "FontDescriptor".to_string(),
                 Object::Reference(ObjectRef::new(desc_id, 0)),
             );
-            editor.insert_modified(font_id, Object::Dictionary(font_dict));
+            place_font(editor, &at, Object::Dictionary(font_dict))?;
         }
 
         result.add_action(
@@ -1190,8 +1241,8 @@ impl PdfAConverter {
         }
 
         let mut made: Vec<(Codes, Retrofit)> = Vec::new();
-        let mut fonts: Vec<(u32, HashMap<String, Object>)> = Vec::new();
-        for (id, dict) in &objects {
+        let mut fonts: Vec<(FontAt, HashMap<String, Object>)> = Vec::new();
+        for (at, dict) in &objects {
             self.cancel.check()?;
             let subtype = subtype_of(dict);
             if !matches!(subtype.as_str(), "Type1" | "MMType1" | "TrueType") {
@@ -1228,7 +1279,11 @@ impl PdfAConverter {
                 ));
                 return Ok(());
             };
-            if let Some(set) = shown.get(id) {
+            let used = match at {
+                FontAt::Object(id) => shown.get(id),
+                FontAt::Inline { codes, .. } => Some(codes),
+            };
+            if let Some(set) = used {
                 let unnamed = (0..=255u8).find(|&code| {
                     set[usize::from(code >> 6)] >> (code & 63) & 1 == 1 && codes[usize::from(code)].is_none()
                 });
@@ -1262,7 +1317,7 @@ impl PdfAConverter {
             if let Some(own) = dict.get("ToUnicode") {
                 font.insert("ToUnicode".to_string(), own.clone());
             }
-            fonts.push((*id, font));
+            fonts.push((at.clone(), font));
         }
 
         for (_, built) in made {
@@ -1270,10 +1325,7 @@ impl PdfAConverter {
                 editor.insert_modified(object_id, object);
             }
         }
-        self.cancel.each(fonts, |(id, font)| {
-            editor.insert_modified(id, Object::Dictionary(font));
-            Ok(())
-        })?;
+        self.cancel.each(fonts, |(at, font)| place_font(editor, &at, Object::Dictionary(font)))?;
         result.add_action(
             ConversionAction::new(
                 ActionType::EmbeddedFont,
@@ -2181,7 +2233,10 @@ fn collect_font_objects(
     // ── pdf_manipulator patch: one tree walk, not one per page ──
     let page_refs = doc.all_page_refs().unwrap_or_default();
     // ── end pdf_manipulator patch ──
+    use crate::host::pdfa_graphics::{Key, Loc};
     let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    // Each inline font's place, with its name and its index in that name's list.
+    let mut inline: std::collections::HashMap<(u32, Vec<Key>), (String, usize)> = std::collections::HashMap::new();
     let mut found = FontObjects::new();
 
     for idx in 0..page_count {
@@ -2196,56 +2251,112 @@ fn collect_font_objects(
             Ok(o) => o,
             Err(_) => continue,
         };
-        let resources = match page_obj.as_dict().and_then(|d| d.get("Resources")).cloned() {
-            Some(r) => match doc.resolve_references(&r, 2) {
-                Ok(o) => o,
-                Err(_) => continue,
-            },
-            None => continue,
-        };
-        let font_map = match resources.as_dict().and_then(|d| d.get("Font")).cloned() {
-            Some(f) => match doc.resolve_references(&f, 1) {
-                Ok(o) => o,
-                Err(_) => continue,
-            },
-            None => continue,
-        };
-        let fonts = match font_map.as_dict() {
-            Some(d) => d.clone(),
-            None => continue,
-        };
-        for font_obj in fonts.values() {
-            let font_ref = match font_obj.as_reference() {
-                Some(r) => r,
-                None => continue,
-            };
-            if !seen.insert(font_ref.id) {
-                continue;
-            }
-            let resolved = match doc.load_object(font_ref) {
-                Ok(o) => o,
-                Err(_) => continue,
-            };
-            let fd = match resolved.as_dict() {
-                Some(d) => d.clone(),
-                None => continue,
-            };
-            let base_font = fd.get("BaseFont").and_then(|o| o.as_name()).unwrap_or("").to_string();
-            found.entry(base_font).or_default().push((font_ref.id, fd));
-        }
-    }
-    // The fonts shown from anywhere a page draws, its annotations included.
-    for font in shown {
-        let (Some(id), Some(dict)) = (font.id, font.object.as_dict()) else {
+        // Where the resources, then their fonts, are written: in the object
+        // that holds them, or in one of their own.
+        let page = Loc { root: Some(page_ref), path: Vec::new() };
+        let Some((resources, at)) = entry_of(doc, &page_obj, &page, "Resources") else {
             continue;
         };
-        if let Some(name) = dict.get("BaseFont").and_then(|o| o.as_name()) {
-            if seen.insert(id.id) {
-                found.entry(name.to_string()).or_default().push((id.id, dict.clone()));
+        let Some((font_map, at)) = entry_of(doc, &resources, &at, "Font") else {
+            continue;
+        };
+        let Some(fonts) = font_map.as_dict() else {
+            continue;
+        };
+        // In name order, so that the ids a conversion takes are the same every time.
+        let mut names: Vec<&String> = fonts.keys().collect();
+        names.sort_unstable();
+        for name in names {
+            let entry = &fonts[name];
+            let found_font = match entry.as_reference() {
+                Some(r) => {
+                    if !seen.insert(r.id) {
+                        continue;
+                    }
+                    doc.load_object(r).ok().map(|object| (FontAt::Object(r.id), object))
+                },
+                None => {
+                    let mut path = at.path.clone();
+                    path.push(Key::Name(name.clone()));
+                    let Some(root) = at.root else {
+                        continue;
+                    };
+                    if inline.contains_key(&(root.id, path.clone())) {
+                        continue;
+                    }
+                    Some((FontAt::Inline { at: Loc { root: at.root, path }, codes: [0; 4] }, entry.clone()))
+                },
+            };
+            let Some((font_at, object)) = found_font else {
+                continue;
+            };
+            let Some(fd) = object.as_dict() else {
+                continue;
+            };
+            let base_font = fd.get("BaseFont").and_then(|o| o.as_name()).unwrap_or("").to_string();
+            let listed = found.entry(base_font.clone()).or_default();
+            if let FontAt::Inline { at, .. } = &font_at {
+                if let Some(root) = at.root {
+                    inline.insert((root.id, at.path.clone()), (base_font, listed.len()));
+                }
             }
+            listed.push((font_at, fd.clone()));
+        }
+    }
+    // The fonts shown from anywhere a page draws, its annotations and what it
+    // inherits included.
+    for font in shown {
+        let Some(dict) = font.object.as_dict() else {
+            continue;
+        };
+        let Some(name) = dict.get("BaseFont").and_then(|o| o.as_name()) else {
+            continue;
+        };
+        if let Some(id) = font.id {
+            if seen.insert(id.id) {
+                found.entry(name.to_string()).or_default().push((FontAt::Object(id.id), dict.clone()));
+            }
+            continue;
+        }
+        let Some(root) = font.at.root else {
+            continue;
+        };
+        let key = (root.id, font.at.path.clone());
+        match inline.get(&key) {
+            Some((name, index)) => {
+                if let Some((FontAt::Inline { codes, .. }, _)) = found.get_mut(name).and_then(|l| l.get_mut(*index)) {
+                    *codes = font.codes;
+                }
+            },
+            None => {
+                let listed = found.entry(name.to_string()).or_default();
+                inline.insert(key, (name.to_string(), listed.len()));
+                listed.push((FontAt::Inline { at: font.at.clone(), codes: font.codes }, dict.clone()));
+            },
         }
     }
     Ok(found)
+}
+
+/// The entry `key` of the dictionary `of`, which is written at `at`, with where
+/// the entry is written.
+#[cfg(feature = "rendering")]
+fn entry_of(
+    doc: &mut PdfDocument,
+    of: &Object,
+    at: &crate::host::pdfa_graphics::Loc,
+    key: &str,
+) -> Option<(Object, crate::host::pdfa_graphics::Loc)> {
+    use crate::host::pdfa_graphics::{Key, Loc};
+    let value = of.as_dict()?.get(key)?;
+    Some(match value.as_reference() {
+        Some(r) => (doc.load_object(r).ok()?, Loc { root: Some(r), path: Vec::new() }),
+        None => {
+            let mut path = at.path.clone();
+            path.push(Key::Name(key.to_string()));
+            (value.clone(), Loc { root: at.root, path })
+        },
+    })
 }
 
 

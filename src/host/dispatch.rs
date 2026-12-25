@@ -1055,11 +1055,12 @@ pub fn edit_flatten_forms(editor: &mut DocumentEditor, pages: Option<&[usize]>) 
         match pages {
             None => editor.flatten_forms()?,
             Some(pages) => {
-                check_editable_pages(editor, pages)?;
+                // A merged page is refused by the mark, which says what to do.
+                check_pages(editor, pages)?;
                 pages.iter().try_for_each(|&p| editor.flatten_forms_on_page(p))?;
             },
         }
-        editor.check_flatten_fonts(true, "flattenForms")
+        editor.check_flatten_fonts(true, pages, "flattenForms")
     })
 }
 
@@ -1071,11 +1072,11 @@ pub fn edit_flatten_annotations(editor: &mut DocumentEditor, pages: Option<&[usi
         match pages {
             None => editor.flatten_all_annotations()?,
             Some(pages) => {
-                check_editable_pages(editor, pages)?;
+                check_pages(editor, pages)?;
                 pages.iter().try_for_each(|&p| editor.flatten_page_annotations(p))?;
             },
         }
-        editor.check_flatten_fonts(false, "flattenAnnotations")
+        editor.check_flatten_fonts(false, pages, "flattenAnnotations")
     })
 }
 

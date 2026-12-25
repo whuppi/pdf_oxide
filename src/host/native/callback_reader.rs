@@ -123,8 +123,12 @@ fn trip(
     .inspect_err(|_| crate::host::bridge_api::note_cancelled_read())?;
 
     if flags & sb::FLAG_READY != 0 {
-        let got = unsafe { sb::read_i64(buf, rc::OFFSET_RESPONSE_LENGTH) as usize };
-        let n = got.min(into.len());
+        let got = unsafe { sb::read_i64(buf, rc::OFFSET_RESPONSE_LENGTH) };
+        // A length below nothing or past the buffer answers no read of ours,
+        // and the bytes it stands for are not there.
+        let Some(n) = usize::try_from(got).ok().filter(|&n| n <= into.len()) else {
+            return Err(crate::host::bridge_api::fail_source("the host answered a read with a length outside the buffer"));
+        };
         unsafe {
             let src = sb::data_ptr(buf, rc::OFFSET_DATA);
             std::ptr::copy_nonoverlapping(src, into.as_mut_ptr(), n);

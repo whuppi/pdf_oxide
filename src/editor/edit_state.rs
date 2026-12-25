@@ -1,6 +1,8 @@
-//! Whether the editor holds an unsaved edit, and what a flatten read off the
-//! annotations it will draw. The fields are private, so an edit can only be
-//! recorded through here and no edit can leave an old reading behind.
+//! Whether the editor holds an unsaved edit, the flattens asked for, and what
+//! they read off the annotations they will draw. The fields are private, so an
+//! edit can only be recorded through here and a change of marks cannot leave an
+//! old reading behind: every edit drops the reading, taking a mark back drops
+//! it, and adding a mark is the one change that keeps it.
 //!
 //! A flatten reads every annotation once, when it is asked for, to refuse what
 //! cannot be drawn. The save that draws them takes that reading instead of
@@ -8,6 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::host::journal::{Journal, JournalMap, JournalSet, Step};
 use crate::object::ObjectRef;
 
 /// What a save needs of one annotation that is not a widget, so that it does
@@ -20,6 +23,17 @@ pub(crate) enum Seen {
     Kept,
     /// It leaves when the annotation it belongs to is drawn.
     Popup { parent: Option<u32> },
+}
+
+/// What flattening annotations covers on one source page: the annotations
+/// the page had at the call. What is added later stays an annotation.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FlattenedAnnotations {
+    /// The object ids of the page's `/Annots` entries
+    pub(crate) ids: HashSet<u32>,
+    /// How many annotations the session had added that are not objects yet,
+    /// the first ones of the page's new annotations
+    pub(crate) pending: usize,
 }
 
 /// What the flattens asked for have read. An annotation that is not listed is
@@ -38,10 +52,25 @@ pub(crate) struct FlattenReading {
 }
 
 /// The editor's unsaved state that an edit changes as one.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct EditState {
     modified: bool,
     reading: FlattenReading,
+    /// The source pages a form flatten is asked for.
+    flatten_forms: JournalSet<usize>,
+    /// What an annotation flatten is asked for, by source page.
+    flatten_annotations: JournalMap<usize, FlattenedAnnotations>,
+}
+
+impl Default for EditState {
+    fn default() -> Self {
+        Self {
+            modified: false,
+            reading: FlattenReading::default(),
+            flatten_forms: JournalSet::new(),
+            flatten_annotations: JournalMap::new(),
+        }
+    }
 }
 
 impl EditState {
@@ -50,6 +79,43 @@ impl EditState {
     pub(crate) fn record_edit(&mut self) {
         self.modified = true;
         self.forget_reading();
+    }
+
+    /// Adds source pages to the form flatten. Nothing already read changes, so
+    /// the reading stays.
+    pub(crate) fn mark_forms(&mut self, pages: impl IntoIterator<Item = usize>) {
+        self.modified = true;
+        for page in pages {
+            self.flatten_forms.insert(page);
+        }
+    }
+
+    /// Adds the annotation flatten of source page `page`. Nothing already read
+    /// changes, so the reading stays.
+    pub(crate) fn mark_annotations(&mut self, page: usize, scope: FlattenedAnnotations) {
+        self.modified = true;
+        self.flatten_annotations.insert(page, scope);
+    }
+
+    /// Takes back the annotation flatten of source page `page`.
+    pub(crate) fn unmark_annotations(&mut self, page: usize) {
+        self.flatten_annotations.remove(&page);
+        self.record_edit();
+    }
+
+    pub(crate) fn form_marks(&self) -> &HashSet<usize> {
+        &self.flatten_forms
+    }
+
+    pub(crate) fn annotation_marks(&self) -> &HashMap<usize, FlattenedAnnotations> {
+        &self.flatten_annotations
+    }
+
+    /// One step of an undoable operation, for the marks. A rollback also goes
+    /// through [`Self::restore`], which drops the reading.
+    pub(crate) fn step_marks(&mut self, step: Step) {
+        self.flatten_forms.step(step);
+        self.flatten_annotations.step(step);
     }
 
     /// Nothing is left to save.
@@ -74,10 +140,14 @@ impl EditState {
         self.modified
     }
 
-    /// Keeps what a flatten read. Only the flatten that was just recorded may
-    /// call it: a later edit drops it.
+    /// Adds what a flatten read to what earlier flattens read. Only the
+    /// flatten that was just marked may call it: an edit drops it all.
     pub(crate) fn keep_reading(&mut self, reading: FlattenReading) {
-        self.reading = reading;
+        let FlattenReading { annotations, widgets, form_pages, annotation_pages } = reading;
+        self.reading.annotations.extend(annotations);
+        self.reading.widgets.extend(widgets);
+        self.reading.form_pages.extend(form_pages);
+        self.reading.annotation_pages.extend(annotation_pages);
     }
 
     /// The reading, for the save that draws from it: what the save itself

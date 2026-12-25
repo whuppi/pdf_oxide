@@ -51,6 +51,12 @@ mod incremental_wall;
 mod ext_gstate_lines;
 #[cfg(feature = "rendering")]
 mod unembedded_faces;
+#[cfg(feature = "rendering")]
+mod caller_faces;
+mod merged_flatten;
+mod removed_fields;
+#[cfg(feature = "pdfa")]
+mod pdfa_shown_fonts;
 mod filter_readers;
 #[cfg(all(feature = "rendering", feature = "pdfa"))]
 mod builder_fonts;
@@ -119,6 +125,9 @@ mod pattern_paint;
 mod pdfa_appearances;
 #[cfg(all(feature = "pdfa", feature = "rendering"))]
 mod pdfa_one_walk;
+#[cfg(all(feature = "pdfa", feature = "rendering"))]
+mod pdfa_fonts_by_name;
+mod page_tree_reads;
 #[cfg(feature = "pdfa")]
 mod pdfa_appearance_fonts;
 #[cfg(feature = "pdfa")]

@@ -20,6 +20,7 @@ use crate::content::operators::TextElement;
 use crate::content::GraphicsState;
 use crate::document::PdfDocument;
 use crate::error::{Error, Result};
+use crate::host::font_env::FaceBytes;
 // ── pdf_manipulator patch: the class of a font name ──
 // ── end pdf_manipulator patch ──
 use crate::fonts::unicode_decode::{
@@ -118,59 +119,13 @@ fn env_fontdb() -> std::sync::Arc<crate::host::font_env::FontDb> {
 }
 // ── end pdf_manipulator patch ──
 
-/// Process-wide cache mapping fontdb::ID → (font bytes, face index).
-///
-/// Without this cache, `load_font_data` calls `with_face_data(...to_vec())`
-/// which clones the entire font binary (often 300–500 KB for Liberation Serif
-/// or Times New Roman) on every `render_text` call. A two-page text PDF can
-/// trigger hundreds of such clones per render pass. This cache reduces each
-/// subsequent access to a cheap `Arc::clone`.
-// ── pdf_manipulator patch: the cache holds a byte budget of the env's fonts, evicting the least recently used ──
-static FONT_BYTES_CACHE: std::sync::OnceLock<
-    std::sync::Mutex<crate::host::font_budget::ByteCache<(u64, fontdb::ID), (Arc<Vec<u8>>, u32)>>,
-> = std::sync::OnceLock::new();
-
-/// The bytes of face `id` of `db`. The cache is keyed by the database's serial
-/// too: the ids of two envs' databases name different faces.
-fn cached_font_bytes(
-    id: fontdb::ID,
-    db: &crate::host::font_env::FontDb,
-) -> Option<(Arc<Vec<u8>>, u32)> {
-    use crate::host::font_budget::{ByteCache, MACHINE_FONT_BYTES};
-    let cache = FONT_BYTES_CACHE
-        .get_or_init(|| std::sync::Mutex::new(ByteCache::lru(MACHINE_FONT_BYTES)));
-    {
-        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get(&(db.serial, id)) {
-            return Some(entry.clone());
-        }
-    }
-    // ── end pdf_manipulator patch ──
-    // ── pdf_manipulator patch: a face's bytes are the process's, not the lane's ──
-    crate::host::heap::process_owned(|| {
-        let mut result: Option<(Arc<Vec<u8>>, u32)> = None;
-        db.with_face_data(id, |data, index| {
-            // No data is a face that could not be loaded: nothing to cache.
-            if !data.is_empty() {
-                result = Some((Arc::new(data.to_vec()), index));
-            }
-        });
-        if let Some(ref entry) = result {
-            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-            guard.insert_charged((db.serial, id), entry.clone(), entry.0.len());
-        }
-        result
-    })
-    // ── end pdf_manipulator patch ──
-}
-
-/// Parsed font faces cached by fontdb ID.
+/// A parsed face beside the bytes it borrows.
 ///
 // ── pdf_manipulator patch: the text names its glyphs, so no shaper is built or kept ──
 /// `ttf_parser::Face` borrows the backing bytes.
 /// We use a self-referential pattern (backed Arc keeps bytes alive) with
-/// unsafe 'static transmute so we can store it in a process-wide cache
-/// and reuse it across hundreds of render_text calls for the same font.
+/// unsafe 'static transmute so we can keep it beside those bytes and reuse it
+/// across hundreds of render_text calls for the same font.
 // ── end pdf_manipulator patch ──
 ///
 /// # Safety
@@ -181,8 +136,8 @@ fn cached_font_bytes(
 /// accessed while `_data` is alive — i.e., while this struct exists.
 /// Because the struct is behind `Arc`, it lives at least as long as any
 /// caller that holds a clone of that Arc.
-struct CachedFace {
-    _data: Arc<Vec<u8>>,
+pub(crate) struct CachedFace {
+    _data: FaceBytes,
     // ── pdf_manipulator patch: the text names its glyphs, so no shaper is built or kept ──
     ttf_face: ttf_parser::Face<'static>,
     // ── end pdf_manipulator patch ──
@@ -196,7 +151,12 @@ unsafe impl Send for CachedFace {}
 unsafe impl Sync for CachedFace {}
 
 impl CachedFace {
-    fn new(data: Arc<Vec<u8>>, index: u32) -> Option<Self> {
+    /// Whether the face maps `c` to a glyph.
+    pub(crate) fn has_glyph(&self, c: char) -> bool {
+        self.ttf_face.glyph_index(c).is_some()
+    }
+
+    pub(crate) fn new(data: FaceBytes, index: u32) -> Option<Self> {
         // ── pdf_manipulator patch: the text names its glyphs, so no shaper is built or kept ──
         count_parse();
         let ttf_face: ttf_parser::Face<'_> = ttf_parser::Face::parse(&data, index).ok()?;
@@ -240,7 +200,7 @@ enum FaceKey {
 static BUNDLED_FACES: [std::sync::OnceLock<Arc<CachedFace>>; crate::host::font_embed::CATALOGUE.len()] =
     [const { std::sync::OnceLock::new() }; crate::host::font_embed::CATALOGUE.len()];
 
-fn bundled_face(index: usize, data: Arc<Vec<u8>>) -> Option<Arc<CachedFace>> {
+fn bundled_face(index: usize, data: FaceBytes) -> Option<Arc<CachedFace>> {
     if let Some(face) = BUNDLED_FACES[index].get() {
         return Some(face.clone());
     }
@@ -250,44 +210,15 @@ fn bundled_face(index: usize, data: Arc<Vec<u8>>) -> Option<Arc<CachedFace>> {
 }
 // ── end pdf_manipulator patch ──
 
-// ── pdf_manipulator patch: the cache holds a byte budget of faces, evicting the least recently used ──
-static FACE_CACHE: std::sync::OnceLock<
-    std::sync::Mutex<crate::host::font_budget::ByteCache<(u64, fontdb::ID, u32), Arc<CachedFace>>>,
-> = std::sync::OnceLock::new();
-
-fn cached_face(serial: u64, id: fontdb::ID, data: Arc<Vec<u8>>, index: u32) -> Option<Arc<CachedFace>> {
-    use crate::host::font_budget::{ByteCache, MACHINE_FACE_BYTES};
-    let cache = FACE_CACHE.get_or_init(|| std::sync::Mutex::new(ByteCache::lru(MACHINE_FACE_BYTES)));
-    {
-        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get(&(serial, id, index)) {
-            return Some(entry.clone());
-        }
-    }
-    let charge = data.len() + std::mem::size_of::<CachedFace>();
-    // ── end pdf_manipulator patch ──
-    // ── pdf_manipulator patch: the machine's faces are the process's bytes, not the lane's ──
-    crate::host::heap::process_owned(|| {
-        let face = CachedFace::new(data, index)?;
-        let arc = Arc::new(face);
-        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        // a face above the budget is returned but not kept
-        guard.insert_charged((serial, id, index), arc.clone(), charge);
-        Some(arc)
-    })
-    // ── end pdf_manipulator patch ──
-}
-
 // ── pdf_manipulator patch: a glyph the face lacks comes from the first fallback of the env that has it ──
-/// The first fallback face of `db` whose cmap has a glyph for `c`, with its
-/// bytes; the fallbacks are the caller's, in the order it listed them.
+/// The first fallback face of `db` whose cmap has a glyph for `c`, parsed; the
+/// fallbacks are the caller's, in the order it listed them.
 fn fallback_with_glyph(
     db: &crate::host::font_env::FontDb,
     c: char,
-) -> Option<(fontdb::ID, Arc<Vec<u8>>, u32)> {
+) -> Option<(fontdb::ID, Arc<CachedFace>)> {
     let id = db.fallback_with_glyph(c)?;
-    let (bytes, index) = cached_font_bytes(id, db)?;
-    Some((id, bytes, index))
+    Some((id, db.own(id)?.parsed()?))
 }
 // ── end pdf_manipulator patch ──
 
@@ -313,7 +244,7 @@ fn render_cjk_fallback_face() -> Option<Arc<CachedFace>> {
             // copying it into a `Vec<u8>` once at first use is acceptable
             // because it happens at most once per process. After that the
             // `Arc<CachedFace>` is shared via the `OnceLock`.
-            CachedFace::new(Arc::new(bytes.to_vec()), 0).map(Arc::new)
+            CachedFace::new(FaceBytes::Shared(Arc::new(bytes.to_vec())), 0).map(Arc::new)
         })
         .clone()
 }
@@ -602,7 +533,7 @@ impl TextRasterizer {
 
         // Find and load font - prioritize embedded font data
         let pdf_font_name = gs.font_name.as_deref().unwrap_or("Helvetica");
-        let font_data_and_index: Option<(Option<FaceKey>, Arc<Vec<u8>>, u32, bool)> =
+        let font_data_and_index: Option<(Option<FaceKey>, FaceBytes, u32, bool)> =
             if let Some(ref info) = font_info {
                 if let Some(ref embedded) = info.embedded_font_data {
                     // Simple (non-Type0) TrueType subsets whose sole cmap subtable
@@ -682,7 +613,7 @@ impl TextRasterizer {
                     if has_unicode_cmap && !cid_keyed_cff && !cid_truetype {
                     // ── end pdf_manipulator patch ──
                         log::debug!("Using embedded font data for '{}'", info.base_font);
-                        Some((None, Arc::clone(embedded), 0, false))
+                        Some((None, FaceBytes::Shared(Arc::clone(embedded)), 0, false))
                     // ── pdf_manipulator patch: every embedded CIDFontType2 takes the direct path, whatever cmap its font carries ──
                     } else if cid_truetype {
                     // ── end pdf_manipulator patch ──
@@ -691,7 +622,7 @@ impl TextRasterizer {
                             "Using embedded font '{}' with CIDToGIDMap (CIDFontType2)",
                             info.base_font
                         );
-                        Some((None, Arc::clone(embedded), 0, true))
+                        Some((None, FaceBytes::Shared(Arc::clone(embedded)), 0, true))
                     } else if info.cff_gid_map.is_some()
                         || (info.subtype == "Type0"
                             && info.cid_font_type.as_deref() == Some("CIDFontType0"))
@@ -722,7 +653,7 @@ impl TextRasterizer {
                             "Using embedded CFF font '{}' with direct GID mapping",
                             info.base_font
                         );
-                        Some((None, Arc::clone(embedded), 0, true))
+                        Some((None, FaceBytes::Shared(Arc::clone(embedded)), 0, true))
                     } else {
                         log::debug!(
                             "Embedded font '{}' lacks usable cmap, falling back to the env's face",
@@ -990,19 +921,21 @@ impl TextRasterizer {
     /// name's class (sans, serif or mono). `None` when the env holds neither,
     /// which drops the glyphs and warns. The key says where the parsed face is
     /// cached.
-    fn load_font_data(&self, name: &str) -> Option<(FaceKey, Arc<Vec<u8>>, u32)> {
+    fn load_font_data(&self, name: &str) -> Option<(FaceKey, FaceBytes, u32)> {
         let Some(id) = self.fontdb.resolve(name) else {
             log::debug!("No face of the font env draws '{}'", name);
             crate::host::caches::with(|e| e.note_font(name, None));
             return None;
         };
         // A bundled face is held once, by the process, bytes and parsed form
-        // alike; a caller's face is cached by the env and its id.
+        // alike; a caller's face is the env's copy, parsed once by the env.
         let held = match self.fontdb.bundled_index(id) {
             Some(bundled) => crate::host::font_embed::shared(bundled)
-                .map(|data| (FaceKey::Bundled(bundled), data, 0)),
-            None => cached_font_bytes(id, &self.fontdb)
-                .map(|(data, index)| (FaceKey::Env(id), data, index)),
+                .map(|data| (FaceKey::Bundled(bundled), FaceBytes::Shared(data), 0)),
+            None => self
+                .fontdb
+                .own(id)
+                .map(|face| (FaceKey::Env(id), FaceBytes::Own(face.bytes.clone()), face.index)),
         };
         let Some((key, data, index)) = held else {
             // The face is in the env but its bytes could not be had.
@@ -1018,7 +951,7 @@ impl TextRasterizer {
 
     // ── pdf_manipulator patch: expose the face an unembedded font is drawn with, so the text-mode oracle uses the rasteriser's own resolution ──
     #[cfg(test)]
-    pub(crate) fn unembedded_face(pdf_font_name: &str) -> Option<(Arc<Vec<u8>>, u32)> {
+    pub(crate) fn unembedded_face(pdf_font_name: &str) -> Option<(FaceBytes, u32)> {
         Self::new().face_for(pdf_font_name)
     }
 
@@ -1037,6 +970,12 @@ impl TextRasterizer {
     /// and says whether any of them left ink.
     #[cfg(test)]
     pub(crate) fn draw_runs(&self, name: &str, runs: usize) -> Result<bool> {
+        self.draw_text_runs(name, "AB", runs)
+    }
+
+    /// [`Self::draw_runs`] of `text`, which the face may lack glyphs of.
+    #[cfg(test)]
+    pub(crate) fn draw_text_runs(&self, name: &str, text: &str, runs: usize) -> Result<bool> {
         let mut pixmap = Pixmap::new(64, 64).ok_or(Error::InvalidPdf("pixmap".to_string()))?;
         let mut gs = GraphicsState::new();
         gs.font_size = 12.0;
@@ -1046,11 +985,11 @@ impl TextRasterizer {
         for _ in 0..runs {
             self.render_unicode_text(
                 &mut pixmap,
-                "AB",
-                b"AB",
+                text,
+                text.as_bytes(),
                 None,
                 Some(id),
-                Arc::clone(&data),
+                data.clone(),
                 index,
                 &Paint::default(),
                 Transform::identity(),
@@ -1072,7 +1011,7 @@ impl TextRasterizer {
 
     /// The face this rasterizer draws the unembedded font `name` with.
     #[cfg(test)]
-    pub(crate) fn face_for(&self, name: &str) -> Option<(Arc<Vec<u8>>, u32)> {
+    pub(crate) fn face_for(&self, name: &str) -> Option<(FaceBytes, u32)> {
         let (_, data, index) = self.load_font_data(name)?;
         Some((data, index))
     }
@@ -1087,7 +1026,7 @@ impl TextRasterizer {
         bytes: &[u8],
         font_info: Option<&crate::fonts::FontInfo>,
         font_id: Option<FaceKey>,
-        font_data: Arc<Vec<u8>>,
+        font_data: FaceBytes,
         index: u32,
         paint: &Paint,
         base_transform: Transform,
@@ -1104,8 +1043,8 @@ impl TextRasterizer {
         //    because they are unique per-PDF and typically only rendered once.
         // ── pdf_manipulator patch: a bundled face is kept parsed beside its bytes ──
         let cached_arc: Option<Arc<CachedFace>> = match font_id {
-            Some(FaceKey::Env(id)) => cached_face(self.fontdb.serial, id, Arc::clone(&font_data), index),
-            Some(FaceKey::Bundled(bundled)) => bundled_face(bundled, Arc::clone(&font_data)),
+            Some(FaceKey::Env(id)) => self.fontdb.own(id).and_then(|face| face.parsed()),
+            Some(FaceKey::Bundled(bundled)) => bundled_face(bundled, font_data.clone()),
             None => None,
         };
         // ── end pdf_manipulator patch ──
@@ -1461,18 +1400,13 @@ impl TextRasterizer {
 
                 // Try to find character in fallback CJK fonts.
                 // ── pdf_manipulator patch: the glyph comes from the first fallback of the env that has it ──
-                if let Some((cjk_id, cjk_arc, cjk_index)) =
-                    fallback_with_glyph(&self.fontdb, char_at_pos)
-                {
+                if let Some((cjk_id, cjk_cached)) = fallback_with_glyph(&self.fontdb, char_at_pos) {
                     let family = self
                         .fontdb
                         .face(cjk_id)
                         .and_then(|f| f.families.first().map(|(n, _)| n.as_str()));
                     let named = font_info.map(|i| i.base_font.as_str()).unwrap_or(pdf_font_name);
                     crate::host::caches::with(|e| e.note_font(named, family));
-                    if let Some(cjk_cached) =
-                        cached_face(self.fontdb.serial, cjk_id, cjk_arc, cjk_index)
-                    {
                     // ── end pdf_manipulator patch ──
                         if let Some(cjk_glyph_id) = cjk_cached.ttf_face.glyph_index(char_at_pos) {
                             let mut cjk_pb = PathBuilder::new();
@@ -1526,7 +1460,6 @@ impl TextRasterizer {
                                 }
                             }
                         }
-                    }
                 }
 
                 if !has_outline {

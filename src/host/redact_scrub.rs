@@ -913,8 +913,8 @@ impl DocumentEditor {
         let acro_form = self.source().acro_form();
         for src in pages {
             crate::cancel::poll()?;
-            let annots = self.flatten_annotations_pages.contains_key(&src);
-            let widgets = self.flatten_forms_pages.contains(&src);
+            let annots = self.edit.annotation_marks().contains_key(&src);
+            let widgets = self.edit.form_marks().contains(&src);
             let had = self.redacted_pages[&src].flat.is_some();
             if !annots && !widgets && !had {
                 continue;

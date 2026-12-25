@@ -4,8 +4,6 @@
 //! any face ends where the PDF's widths put it, so the proof names the face by
 //! its bytes.
 
-use std::sync::Arc;
-
 use sha2::{Digest, Sha256};
 
 use super::own_process::alone;
@@ -103,7 +101,7 @@ fn a_face_is_decoded_once_and_only_when_drawn_with() {
         let (first, _) = rasterizer.face_for("Helvetica").expect("a face");
         let (again, _) = TextRasterizer::new().face_for("Helvetica").expect("a face");
         assert_eq!(decodes_by_this_thread(), 1);
-        assert!(Arc::ptr_eq(&first, &again), "the face is held once");
-        assert!(Arc::ptr_eq(&first, &shared(0).expect("a face")), "a copy of the face is held");
+        assert_eq!(first.as_ptr(), again.as_ptr(), "the face is held once");
+        assert_eq!(first.as_ptr(), shared(0).expect("a face").as_ptr(), "a copy of the face is held");
     });
 }

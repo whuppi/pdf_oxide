@@ -3,7 +3,7 @@
 //! Provides the DocumentEditor type for modifying PDF documents.
 
 use crate::document::PdfDocument;
-use crate::editor::edit_state::{EditState, FlattenReading, Seen};
+use crate::editor::edit_state::{EditState, FlattenReading, FlattenedAnnotations, Seen};
 use crate::editor::form_fields::FormFieldWrapper;
 use crate::editor::resource_manager::ResourceManager;
 use crate::elements::{ContentElement, StructureElement};
@@ -619,6 +619,13 @@ struct Flattened {
     added: std::collections::HashSet<usize>,
 }
 
+/// Why a flatten refuses the merged page at output index `page`, and what to do.
+fn merged_flatten_refusal(page: usize, op: &str) -> Error {
+    Error::Unsupported(format!(
+        "page {page} was merged in; {op} is not supported on merged pages: save the document, open the saved file and flatten there"
+    ))
+}
+
 /// What a flatten does with one annotation.
 enum FlattenFate {
     /// Drawn into the page content and removed. A widget leaves even when it
@@ -944,8 +951,6 @@ pub struct DocumentEditor {
     modified_page_props: JournalMap<usize, ModifiedPageProps>,
     /// Erase regions per page (whiteout overlays)
     erase_regions: JournalMap<usize, Vec<[f32; 4]>>,
-    /// Pages where annotations should be flattened
-    flatten_annotations_pages: JournalMap<usize, FlattenedAnnotations>,
     /// Pages where redactions should be applied
     apply_redactions_pages: JournalSet<usize>,
     /// Programmatic redaction regions queued per source page index
@@ -979,8 +984,6 @@ pub struct DocumentEditor {
     /// edited paths and the moves of the images in them.
     nested_image_edits: JournalMap<usize, nested_images::NestedEdits>,
     // ── end pdf_manipulator patch ──
-    /// Pages where form fields should be flattened
-    flatten_forms_pages: JournalSet<usize>,
     /// Flag to remove AcroForm from catalog after form flattening
     remove_acroform: bool,
     // ── pdf_manipulator patch: a save that keeps the source's bytes cannot carry the edits ──
@@ -999,6 +1002,9 @@ pub struct DocumentEditor {
     modified_form_fields: JournalMap<String, FormFieldWrapper>,
     /// Deleted form field names
     deleted_form_fields: JournalSet<String>,
+    /// The object ids of the removed fields and their descendants, noted when
+    /// each was removed.
+    deleted_field_ids: JournalSet<u32>,
     /// Flag indicating AcroForm dictionary needs rebuilding on save
     acroform_modified: bool,
     // ── pdf_manipulator patch: a merge keeps its source open and records ids only ──
@@ -1110,7 +1116,6 @@ impl DocumentEditor {
             modified_annotations: _,
             modified_page_props: _,
             erase_regions: _,
-            flatten_annotations_pages: _,
             apply_redactions_pages: _,
             redaction_regions: _,
             redacted_pages: _,
@@ -1118,7 +1123,6 @@ impl DocumentEditor {
             redacted_image_originals: _,
             image_modifications: _,
             nested_image_edits: _,
-            flatten_forms_pages: _,
             remove_acroform: _,
             rewrite_required: _,
             classic_layout: _,
@@ -1126,6 +1130,7 @@ impl DocumentEditor {
             embedded_files: _,
             modified_form_fields: _,
             deleted_form_fields: _,
+            deleted_field_ids: _,
             acroform_modified: _,
             merged_sources: _,
             merged_page_props: _,
@@ -1168,6 +1173,7 @@ impl DocumentEditor {
             ("embedded_files", IncrementalClass::Refused.name(), "'files were embedded'"),
             ("modified_form_fields", IncrementalClass::Carried.name(), "an existing field's edits flush into the append's replaced objects (flush_form_fields_to_modified_objects); a new field is refused ('form fields or objects were added')"),
             ("deleted_form_fields", IncrementalClass::Refused.name(), "'form fields were removed'"),
+            ("deleted_field_ids", IncrementalClass::Cache.name(), "the object ids of deleted_form_fields, which is refused"),
             ("acroform_modified", IncrementalClass::Carried.name(), "the flag that runs the form flush in incremental_objects"),
             ("merged_sources", IncrementalClass::Refused.name(), "'pages were merged in'"),
             ("merged_page_props", IncrementalClass::Refused.name(), "keyed by merged page, which exists only after a merge: 'pages were merged in'"),
@@ -1329,18 +1335,6 @@ pub struct ModifiedPageProps {
     // ── end pdf_manipulator patch ──
 }
 
-// ── pdf_manipulator patch: flattening covers the annotations of the moment it is asked for ──
-/// What flattening annotations covers on one source page: the annotations
-/// the page had at the call. What is added later stays an annotation.
-#[derive(Debug, Clone, Default)]
-struct FlattenedAnnotations {
-    /// The object ids of the page's `/Annots` entries
-    ids: std::collections::HashSet<u32>,
-    /// How many annotations the session had added that are not objects yet,
-    /// the first ones of the page's new annotations
-    pending: usize,
-}
-
 /// The dictionary of an added annotation. Types whose build emits no `/AP`
 /// (stamp) get one from the appearance generator, as an inline stream: without
 /// it the annotation is viewer-synthesized at best and flattening finds
@@ -1500,7 +1494,6 @@ impl DocumentEditor {
             modified_annotations: JournalMap::new(),
             modified_page_props: JournalMap::new(),
             erase_regions: JournalMap::new(),
-            flatten_annotations_pages: JournalMap::new(),
             apply_redactions_pages: JournalSet::new(),
             redaction_regions: JournalMap::new(),
             // ── pdf_manipulator patch: the redacted pages, recorded at apply ──
@@ -1512,7 +1505,6 @@ impl DocumentEditor {
             // ── end pdf_manipulator patch ──
             image_modifications: JournalMap::new(),
             nested_image_edits: JournalMap::new(),
-            flatten_forms_pages: JournalSet::new(),
             remove_acroform: false,
             // ── pdf_manipulator patch: a save that keeps the source's bytes cannot carry the edits ──
             rewrite_required: None,
@@ -1522,6 +1514,7 @@ impl DocumentEditor {
             embedded_files: Vec::new(),
             modified_form_fields: JournalMap::new(),
             deleted_form_fields: JournalSet::new(),
+            deleted_field_ids: JournalSet::new(),
             acroform_modified: false,
             // ── pdf_manipulator patch: a merge keeps its source open and records ids only ──
             merged_sources: Vec::new(),
@@ -1563,7 +1556,6 @@ impl DocumentEditor {
             modified_annotations: JournalMap::new(),
             modified_page_props: JournalMap::new(),
             erase_regions: JournalMap::new(),
-            flatten_annotations_pages: JournalMap::new(),
             apply_redactions_pages: JournalSet::new(),
             redaction_regions: JournalMap::new(),
             // ── pdf_manipulator patch: the redacted pages, recorded at apply ──
@@ -1575,7 +1567,6 @@ impl DocumentEditor {
             // ── end pdf_manipulator patch ──
             image_modifications: JournalMap::new(),
             nested_image_edits: JournalMap::new(),
-            flatten_forms_pages: JournalSet::new(),
             remove_acroform: false,
             // ── pdf_manipulator patch: a save that keeps the source's bytes cannot carry the edits ──
             rewrite_required: None,
@@ -1585,6 +1576,7 @@ impl DocumentEditor {
             embedded_files: Vec::new(),
             modified_form_fields: JournalMap::new(),
             deleted_form_fields: JournalSet::new(),
+            deleted_field_ids: JournalSet::new(),
             acroform_modified: false,
             // ── pdf_manipulator patch: a merge keeps its source open and records ids only ──
             merged_sources: Vec::new(),
@@ -1630,7 +1622,6 @@ impl DocumentEditor {
             modified_annotations: JournalMap::new(),
             modified_page_props: JournalMap::new(),
             erase_regions: JournalMap::new(),
-            flatten_annotations_pages: JournalMap::new(),
             apply_redactions_pages: JournalSet::new(),
             redaction_regions: JournalMap::new(),
             // ── pdf_manipulator patch: the redacted pages, recorded at apply ──
@@ -1642,7 +1633,6 @@ impl DocumentEditor {
             // ── end pdf_manipulator patch ──
             image_modifications: JournalMap::new(),
             nested_image_edits: JournalMap::new(),
-            flatten_forms_pages: JournalSet::new(),
             remove_acroform: false,
             // ── pdf_manipulator patch: a save that keeps the source's bytes cannot carry the edits ──
             rewrite_required: None,
@@ -1652,6 +1642,7 @@ impl DocumentEditor {
             embedded_files: Vec::new(),
             modified_form_fields: JournalMap::new(),
             deleted_form_fields: JournalSet::new(),
+            deleted_field_ids: JournalSet::new(),
             acroform_modified: false,
             // ── pdf_manipulator patch: a merge keeps its source open and records ids only ──
             merged_sources: Vec::new(),
@@ -1831,7 +1822,6 @@ impl DocumentEditor {
             modified_annotations,
             modified_page_props,
             erase_regions,
-            flatten_annotations_pages,
             apply_redactions_pages,
             redaction_regions,
             redacted_pages,
@@ -1839,7 +1829,6 @@ impl DocumentEditor {
             redacted_image_originals,
             image_modifications,
             nested_image_edits,
-            flatten_forms_pages,
             remove_acroform,
             rewrite_required,
             classic_layout,
@@ -1847,6 +1836,7 @@ impl DocumentEditor {
             embedded_files,
             modified_form_fields,
             deleted_form_fields,
+            deleted_field_ids,
             acroform_modified,
             merged_sources,
             merged_page_props,
@@ -1867,12 +1857,12 @@ impl DocumentEditor {
         nested_image_edits.step(step);
         modified_form_fields.step(step);
         merged_page_props.step(step);
-        flatten_annotations_pages.step(step);
+        edit.step_marks(step);
         apply_redactions_pages.step(step);
         redacted_orphan_ids.step(step);
         redacted_image_originals.step(step);
-        flatten_forms_pages.step(step);
         deleted_form_fields.step(step);
+        deleted_field_ids.step(step);
         (step == Step::Begin).then(|| Checkpoint {
             new_objects: new_objects.clone(),
             next_object_id: *next_object_id,
@@ -2276,6 +2266,38 @@ impl DocumentEditor {
             rest -= source.pages.len();
         }
         None
+    }
+
+    /// Refuses a flatten of every page when a merged page holds an annotation
+    /// `takes` picks that a flatten would draw: a merged page goes into the
+    /// file as its document wrote it, so it would be left out of the flatten.
+    fn refuse_merged_flatten(&self, op: &str, takes: impl Fn(&crate::annotations::Annotation) -> bool) -> Result<()> {
+        for output in 0..self.current_page_count() {
+            crate::cancel::poll()?;
+            let PageKey::Merged(index) = self.page_key(output) else {
+                continue;
+            };
+            let Some((source, import)) = self.merged_page(index) else {
+                continue;
+            };
+            let page = source.doc.load_object(import.page_ref)?;
+            let annots = match page.as_dict().and_then(|d| d.get("Annots")) {
+                Some(Object::Reference(r)) => source.doc.load_object(*r)?,
+                Some(other) => other.clone(),
+                None => continue,
+            };
+            let taken = annots.as_array().into_iter().flatten().filter_map(Object::as_reference).any(|r| {
+                source.doc.load_object(r).and_then(|object| source.doc.parse_annotation_object(&object)).is_ok_and(
+                    |annotation| {
+                        takes(&annotation) && matches!(flatten_fate(&source.doc, &annotation), FlattenFate::Drawn)
+                    },
+                )
+            });
+            if taken {
+                return Err(merged_flatten_refusal(output, op));
+            }
+        }
+        Ok(())
     }
 
     /// The editable page properties of the page at `output`, by source
@@ -3122,8 +3144,8 @@ impl DocumentEditor {
         {
             "page content was drawn, erased or rebuilt"
         } else if !self.modified_annotations.is_empty()
-            || !self.flatten_annotations_pages.is_empty()
-            || !self.flatten_forms_pages.is_empty()
+            || !self.edit.annotation_marks().is_empty()
+            || !self.edit.form_marks().is_empty()
         {
             "annotations were changed or flattened"
         } else if !self.embedded_files.is_empty() {
@@ -4025,8 +4047,8 @@ impl DocumentEditor {
         indices.extend(self.image_modifications.keys());
         indices.extend(self.nested_image_edits.keys());
         indices.extend(self.modified_annotations.keys());
-        indices.extend(self.flatten_annotations_pages.keys());
-        indices.extend(&self.flatten_forms_pages);
+        indices.extend(self.edit.annotation_marks().keys());
+        indices.extend(self.edit.form_marks());
         indices.extend(&self.apply_redactions_pages);
         indices.extend(self.redaction_regions.keys());
         indices.extend(self.redacted_pages.keys());
@@ -5495,8 +5517,13 @@ impl DocumentEditor {
         let reading = self.edit.take_reading();
         // ── end pdf_manipulator patch ──
 
+        // ── pdf_manipulator patch: a removed field's widgets leave before anything looks at a page ──
+        let removed_ids = self.removed_from_form()?;
+        self.stage_without_widgets(&removed_ids)?;
+        // ── end pdf_manipulator patch ──
+
         // ── pdf_manipulator patch: the AcroForm is read once for every widget this save draws ──
-        let acro_form = if self.flatten_forms_pages.is_empty() && self.flatten_annotations_pages.is_empty() {
+        let acro_form = if self.edit.form_marks().is_empty() && self.edit.annotation_marks().is_empty() {
             AcroForm::default()
         } else {
             self.source.acro_form()
@@ -5528,8 +5555,9 @@ impl DocumentEditor {
         // ── pdf_manipulator patch: a redacted page that is also flattened is decided with its appearances ──
         self.prepare_flat_redactions()?;
         // ── end pdf_manipulator patch ──
-        // ── pdf_manipulator patch: what the save drops with dropped pages (#261) ──
-        let dropped_annots = self.redacted_annotation_ids();
+        // ── pdf_manipulator patch: what the save drops with dropped pages (#261), and removed fields ──
+        let mut dropped_annots = self.redacted_annotation_ids();
+        dropped_annots.extend(removed_ids.iter().copied());
         let mut prune = crate::host::page_prune::plan_cancellable(
             &self.source,
             &self.modified_objects,
@@ -5885,27 +5913,11 @@ impl DocumentEditor {
             // catalog's AcroForm in-place (and must not be clobbered), and the
             // new-fields branch below emits an AcroForm with NeedAppearances via
             // AcroFormBuilder.
-            if !self.remove_acroform && self.flatten_forms_pages.is_empty() {
+            if !self.remove_acroform && self.edit.form_marks().is_empty() {
                 if let Some(patched) = self.modified_objects.get(&catalog_ref.id) {
                     catalog_obj = patched.clone();
                 }
             }
-
-            // ── pdf_manipulator patch: drop removed fields from the saved
-            // AcroForm and their widgets from each page's /Annots (see
-            // `remove_deleted_form_fields_from_acroform`). Same guard as the
-            // #647 block above: the flatten branches rebuild the AcroForm
-            // their own way and must not be clobbered here.
-            if !self.remove_acroform && self.flatten_forms_pages.is_empty() {
-                if let Some(catalog_dict) = catalog_obj.as_dict() {
-                    if let Some(rebuilt) = self.remove_deleted_form_fields_from_acroform(catalog_dict)? {
-                        let mut new_catalog = catalog_dict.clone();
-                        new_catalog.insert("AcroForm".to_string(), rebuilt);
-                        catalog_obj = Object::Dictionary(new_catalog);
-                    }
-                }
-            }
-            // ── end pdf_manipulator patch ──
 
             // Only genuinely NEW fields need freshly-allocated objects plus
             // /Fields and /Annots entries. Existing fields keep their object
@@ -6192,9 +6204,9 @@ impl DocumentEditor {
         }
         // ── end pdf_manipulator patch ──
 
-        // ── pdf_manipulator patch: the AcroForm keeps the fields a flatten leaves ──
+        // ── pdf_manipulator patch: the AcroForm keeps the fields a removal and the flattens leave ──
         if let Some(catalog_dict) = catalog_obj.as_dict() {
-            if let Some(acroform) = self.acroform_after_flatten(catalog_dict, &reading)? {
+            if let Some(acroform) = self.acroform_left(catalog_dict, &reading, &removed_ids)? {
                 let mut new_catalog = catalog_dict.clone();
                 match acroform {
                     Some(acroform) => new_catalog.insert("AcroForm".to_string(), acroform),
@@ -6411,7 +6423,7 @@ impl DocumentEditor {
                                     self.get_annotation_appearances(source_page_index, &acro_form, &reading)?
                                 };
                                 let form_flat = if !flat_redacted
-                                    && self.flatten_forms_pages.contains(&source_page_index)
+                                    && self.edit.form_marks().contains(&source_page_index)
                                 {
                                     self.get_widget_appearances(source_page_index, &acro_form)?
                                 } else {
@@ -9587,9 +9599,11 @@ impl DocumentEditor {
             return Err(Error::InvalidPdf(format!("Page index {} out of range", page)));
         }
 
+        if let PageKey::Merged(_) = self.page_key(page) {
+            return Err(merged_flatten_refusal(page, "flattening annotations"));
+        }
         let (source_page, page_ref) = self.source_page(page, "flattening annotations")?;
         self.mark_annotations_for_flatten(source_page, page_ref)?;
-        self.edit.record_edit();
         Ok(())
     }
 
@@ -9598,9 +9612,10 @@ impl DocumentEditor {
     /// When the document is saved, all annotations will be rendered
     /// into the page content and removed.
     pub fn flatten_all_annotations(&mut self) -> Result<()> {
+        self.refuse_merged_flatten("flattening annotations", |_| true)?;
         let page_count = self.current_page_count();
         // ── pdf_manipulator patch: every page, named by the source page it shows ──
-        // A merged page has no source page and keeps its annotations.
+        // A merged page has no source page; one with something to draw was refused above.
         let page_refs = self.source.all_page_refs()?;
         for page in 0..page_count {
             crate::cancel::poll()?;
@@ -9614,7 +9629,6 @@ impl DocumentEditor {
             }
         }
         // ── end pdf_manipulator patch ──
-        self.edit.record_edit();
         Ok(())
     }
 
@@ -9631,8 +9645,7 @@ impl DocumentEditor {
             .modified_annotations
             .get(&source_page)
             .map_or(0, |added| added.iter().filter(|a| a.is_new()).count());
-        self.flatten_annotations_pages
-            .insert(source_page, FlattenedAnnotations { ids, pending });
+        self.edit.mark_annotations(source_page, FlattenedAnnotations { ids, pending });
         Ok(())
     }
 
@@ -9706,13 +9719,13 @@ impl DocumentEditor {
     /// Check if a page has annotations marked for flattening.
     pub fn is_page_marked_for_flatten(&self, page: usize) -> bool {
         matches!(self.page_key(page), PageKey::Source(source_page)
-            if self.flatten_annotations_pages.contains_key(&source_page))
+            if self.edit.annotation_marks().contains_key(&source_page))
     }
 
     /// Clear the flatten annotation flag for a page.
     pub fn unmark_page_for_flatten(&mut self, page: usize) {
         if let PageKey::Source(source_page) = self.page_key(page) {
-            self.flatten_annotations_pages.remove(&source_page);
+            self.edit.unmark_annotations(source_page);
         }
     }
 
@@ -9741,9 +9754,11 @@ impl DocumentEditor {
             return Err(Error::InvalidPdf(format!("Page index {} out of range", page)));
         }
 
+        if let PageKey::Merged(_) = self.page_key(page) {
+            return Err(merged_flatten_refusal(page, "flattening forms"));
+        }
         let source_page = self.source_page_for(page, "flattening forms")?;
-        self.flatten_forms_pages.insert(source_page);
-        self.edit.record_edit();
+        self.edit.mark_forms([source_page]);
         Ok(())
     }
 
@@ -9759,27 +9774,29 @@ impl DocumentEditor {
     /// editor.save("flattened.pdf")?;
     /// ```
     pub fn flatten_forms(&mut self) -> Result<()> {
+        self.refuse_merged_flatten("flattening forms", |annotation| {
+            annotation.subtype_enum == crate::annotation_types::AnnotationSubtype::Widget
+        })?;
         let page_count = self.current_page_count();
         // ── pdf_manipulator patch: every page, named by the source page it shows ──
         let mut keys = Vec::with_capacity(page_count);
         for page in 0..page_count {
             crate::cancel::poll()?;
-            keys.push(match self.page_key(page) {
-                PageKey::Source(source_page) => source_page,
-                PageKey::Merged(_) => page,
-            });
+            // A merged page has no source page; one with fields was refused above.
+            if let PageKey::Source(source_page) = self.page_key(page) {
+                keys.push(source_page);
+            }
         }
-        self.flatten_forms_pages.extend(keys);
+        self.edit.mark_forms(keys);
         // ── end pdf_manipulator patch ──
         self.remove_acroform = true;
-        self.edit.record_edit();
         Ok(())
     }
 
     /// Check if a page has form fields marked for flattening.
     pub fn is_page_marked_for_form_flatten(&self, page: usize) -> bool {
         matches!(self.page_key(page), PageKey::Source(source_page)
-            if self.flatten_forms_pages.contains(&source_page))
+            if self.edit.form_marks().contains(&source_page))
     }
 
     /// Check if AcroForm will be removed on save.
@@ -9798,12 +9815,12 @@ impl DocumentEditor {
     // ── pdf_manipulator patch: the AcroForm keeps the fields a flatten leaves ──
     /// The widgets the pending flattens take off their pages.
     fn flattened_widgets(&self, reading: &FlattenReading) -> Result<HashSet<u32>> {
-        let mut pages: HashSet<usize> = self.flatten_forms_pages.iter().copied().collect();
-        pages.extend(self.flatten_annotations_pages.keys().copied());
+        let mut pages: HashSet<usize> = self.edit.form_marks().clone();
+        pages.extend(self.edit.annotation_marks().keys().copied());
         // What the flatten calls read serves when it covers every page: a
         // form flatten's widgets for a page it covers, else an annotation's.
         let read = |page: &usize| {
-            if self.flatten_forms_pages.contains(page) {
+            if self.edit.form_marks().contains(page) {
                 reading.form_pages.contains(page)
             } else {
                 reading.annotation_pages.contains(page)
@@ -9816,11 +9833,15 @@ impl DocumentEditor {
         for page in pages {
             crate::cancel::poll()?;
             self.source.clear_object_cache();
-            let Ok(refs) = self.source.annotation_refs(page) else {
+            let Ok(refs) = self
+                .source
+                .get_page_ref(page)
+                .and_then(|page_ref| self.page_annotations(page_ref, &HashSet::new()))
+            else {
                 continue;
             };
-            let scope = (!self.flatten_forms_pages.contains(&page))
-                .then(|| self.flatten_annotations_pages.get(&page))
+            let scope = (!self.edit.form_marks().contains(&page))
+                .then(|| self.edit.annotation_marks().get(&page))
                 .flatten();
             for annotation_ref in refs {
                 if scope.is_some_and(|scope| !scope.ids.contains(&annotation_ref.id)) {
@@ -9842,24 +9863,28 @@ impl DocumentEditor {
         Ok(widgets)
     }
 
-    /// The `/AcroForm` the pending flattens leave the catalog `catalog_dict`:
-    /// `None` keeps it as it is, `Some(None)` removes it, since no field has a
-    /// widget left.
+    /// The `/AcroForm` the removed fields (`removed_ids`) and the pending
+    /// flattens leave the catalog `catalog_dict`: `None` keeps it as it is,
+    /// `Some(None)` removes it, since no field is left. One walk decides what
+    /// leaves the form tree, whichever took it: a field that was removed, a
+    /// widget a flatten drew, and a parent with no kid left. The `/CO`
+    /// calculation order loses them too.
     ///
-    /// An `/XFA` form is not rebuilt, since its expressions name the fields.
-    fn acroform_after_flatten(
+    /// An `/XFA` form keeps the fields a flatten drew, since its expressions
+    /// name them; a removed field leaves it all the same.
+    fn acroform_left(
         &mut self,
         catalog_dict: &HashMap<String, Object>,
         reading: &FlattenReading,
+        removed_ids: &HashSet<u32>,
     ) -> Result<Option<Option<Object>>> {
-        if self.flatten_forms_pages.is_empty() && self.flatten_annotations_pages.is_empty() {
-            return Ok(None);
-        }
+        let flattens = !self.edit.form_marks().is_empty() || !self.edit.annotation_marks().is_empty();
         // Without a form no field list changes, whatever leaves the pages.
-        if !catalog_dict.contains_key("AcroForm") {
+        if (!flattens && removed_ids.is_empty()) || !catalog_dict.contains_key("AcroForm") {
             return Ok(None);
         }
-        let removed = self.flattened_widgets(reading)?;
+        let mut removed = if flattens { self.flattened_widgets(reading)? } else { HashSet::new() };
+        removed.extend(removed_ids);
         if removed.is_empty() && !self.remove_acroform {
             return Ok(None);
         }
@@ -9871,16 +9896,22 @@ impl DocumentEditor {
         let Some(acroform) = acroform.as_dict() else {
             return Ok(None);
         };
-        if acroform.contains_key("XFA") {
+        let xfa = acroform.contains_key("XFA");
+        if xfa {
             if self.remove_acroform {
                 return Ok(Some(None));
             }
-            self.flatten_warnings.push(
-                "XFA form detected — AcroForm not rebuilt after a flatten; \
-                 XFA SOM expressions may reference flattened widgets"
-                    .to_string(),
-            );
-            return Ok(None);
+            if removed.len() > removed_ids.len() {
+                self.flatten_warnings.push(
+                    "XFA form detected — AcroForm not rebuilt after a flatten; \
+                     XFA SOM expressions may reference flattened widgets"
+                        .to_string(),
+                );
+            }
+            removed.clone_from(removed_ids);
+            if removed.is_empty() {
+                return Ok(None);
+            }
         }
         let fields = match acroform.get("Fields") {
             Some(Object::Reference(r)) => self.staged_object(*r)?,
@@ -9897,11 +9928,22 @@ impl DocumentEditor {
                 kept.push(field.clone());
             }
         }
-        if kept.is_empty() {
+        if kept.is_empty() && !xfa {
             return Ok(Some(None));
         }
         let mut rebuilt = acroform.clone();
         rebuilt.insert("Fields".to_string(), Object::Array(kept));
+        let order = match acroform.get("CO") {
+            Some(Object::Reference(r)) => Some(self.staged_object(*r)?),
+            other => other.cloned(),
+        };
+        if let Some(Object::Array(order)) = order {
+            let kept_order: Vec<Object> = order
+                .into_iter()
+                .filter(|entry| entry.as_reference().map_or(true, |r| !removed.contains(&r.id)))
+                .collect();
+            rebuilt.insert("CO".to_string(), Object::Array(kept_order));
+        }
         Ok(Some(Some(Object::Dictionary(rebuilt))))
     }
 
@@ -9919,6 +9961,9 @@ impl DocumentEditor {
         if !seen.insert(field_ref.id) {
             return Ok(false);
         }
+        if removed.contains(&field_ref.id) {
+            return Ok(false);
+        }
         // A field that cannot be read is kept.
         let Ok(object) = self.staged_object(field_ref) else {
             return Ok(true);
@@ -9929,7 +9974,7 @@ impl DocumentEditor {
         let kids = match dict.get("Kids") {
             Some(Object::Reference(r)) => self.staged_object(*r)?,
             Some(other) => other.clone(),
-            None => return Ok(!removed.contains(&field_ref.id)),
+            None => return Ok(true),
         };
         let Some(kids) = kids.as_array() else {
             return Ok(true);
@@ -9953,58 +9998,22 @@ impl DocumentEditor {
     // ── end pdf_manipulator patch ──
 
     // ── pdf_manipulator patch: `remove_form_field` must reach the saved file ──
-    // `deleted_form_fields` was consulted only by the in-memory query helpers
-    // (`has_form_field`, `get_form_fields`, `modify_form_field`); the save
-    // writer never dropped the field from `/AcroForm /Fields` nor its widget
-    // from the owning page's `/Annots`, so a "removed" field reappeared on
-    // reopen. Filters both, modelled on `rebuild_partial_acroform` above.
-    /// Rebuilds the AcroForm's `/Fields` array to drop every field named in
-    /// `self.deleted_form_fields`, and stages each owning page's `/Annots`
-    /// with that field's widget removed. Returns `None` when there is
-    /// nothing to remove (unchanged catalog).
-    fn remove_deleted_form_fields_from_acroform(
-        &mut self,
-        catalog_dict: &HashMap<String, Object>,
-    ) -> Result<Option<Object>> {
+    // Which widgets exist is one decision for the whole save: the widgets of
+    // removed fields leave the pages before any flatten looks at one, and the
+    // fields leave the form tree with what a flatten takes.
+    /// Adds the object ids of the fields named `name` and of their descendants
+    /// to the removed ids. A field's kids are part of it: a radio group's
+    /// widgets are in the pages' `/Annots`, never the group itself.
+    fn note_removed_field(&mut self, name: &str) -> Result<()> {
         use crate::extractors::forms::FormExtractor;
 
-        if self.deleted_form_fields.is_empty() {
-            return Ok(None);
-        }
-
-        let acroform_obj = match catalog_dict.get("AcroForm") {
-            Some(o) => o.clone(),
-            None => return Ok(None),
-        };
-        let acroform_dict: HashMap<String, Object> = match acroform_obj {
-            Object::Dictionary(d) => d,
-            Object::Reference(r) => match self.source.load_object(r)? {
-                Object::Dictionary(d) => d,
-                _ => return Ok(None),
-            },
-            _ => return Ok(None),
-        };
-        let fields_array = match acroform_dict.get("Fields") {
-            Some(Object::Array(arr)) => arr.clone(),
-            Some(Object::Reference(r)) => match self.source.load_object(*r) {
-                Ok(Object::Array(arr)) => arr,
-                _ => return Ok(None),
-            },
-            _ => return Ok(None),
-        };
-
-        // The object id of every deleted field — `remove_form_field` names the
-        // field the caller asked for, which is the terminal/root field itself.
-        // A field's kids are part of it: a radio group's widgets are in the
-        // pages' /Annots, never the group itself, so every descendant goes too.
         let mut pending: Vec<ObjectRef> = FormExtractor::extract_fields(&self.source)?
             .into_iter()
-            .filter(|f| self.deleted_form_fields.contains(&f.full_name))
+            .filter(|f| f.full_name == name)
             .filter_map(|f| f.object_ref)
             .collect();
-        let mut deleted_ids: HashSet<u32> = HashSet::new();
         while let Some(field_ref) = pending.pop() {
-            if !deleted_ids.insert(field_ref.id) {
+            if !self.deleted_field_ids.insert(field_ref.id) {
                 continue;
             }
             let kids = match self.source.load_object(field_ref) {
@@ -10019,50 +10028,92 @@ impl DocumentEditor {
                 pending.extend(kids.iter().filter_map(|k| k.as_reference()));
             }
         }
-        if deleted_ids.is_empty() {
-            return Ok(None);
-        }
+        Ok(())
+    }
 
-        let surviving: Vec<Object> = fields_array
-            .into_iter()
-            .filter(|entry| entry.as_reference().map(|r| !deleted_ids.contains(&r.id)).unwrap_or(true))
-            .collect();
-        let mut new_acroform = acroform_dict.clone();
-        new_acroform.insert("Fields".to_string(), Object::Array(surviving));
-
-        // Strip the deleted widgets from every page's /Annots (a merged
-        // field/widget appears there directly; the id set covers that case).
-        for page_ref in self.source.all_page_refs().unwrap_or_default() {
-            let page_obj = match self.source.load_object(page_ref) {
-                Ok(o) => o,
-                Err(_) => continue,
+    /// What the save leaves out for the removed fields: their ids, and the ids
+    /// of each parent left with no kid, which leaves with its last one. Nothing
+    /// of them is written, so a structure element or an order list that still
+    /// names one reads a null.
+    fn removed_from_form(&self) -> Result<HashSet<u32>> {
+        let mut removed: HashSet<u32> = self.deleted_field_ids.iter().copied().collect();
+        let mut queue: Vec<u32> = removed.iter().copied().collect();
+        while let Some(id) = queue.pop() {
+            let Ok(object) = self.staged_object(ObjectRef::new(id, 0)) else {
+                continue;
             };
-            let page_dict = match page_obj.as_dict() {
-                Some(d) => d.clone(),
+            let Some(parent) = object.as_dict().and_then(|d| d.get("Parent")).and_then(Object::as_reference) else {
+                continue;
+            };
+            if removed.contains(&parent.id) {
+                continue;
+            }
+            let Ok(object) = self.staged_object(parent) else {
+                continue;
+            };
+            let kids = match object.as_dict().and_then(|d| d.get("Kids")) {
+                Some(Object::Reference(r)) => self.staged_object(*r)?,
+                Some(other) => other.clone(),
                 None => continue,
             };
-            let annots = match page_dict.get("Annots") {
-                Some(Object::Array(arr)) => arr.clone(),
-                Some(Object::Reference(r)) => match self.source.load_object(*r) {
-                    Ok(Object::Array(arr)) => arr,
-                    _ => continue,
-                },
-                _ => continue,
-            };
-            let filtered: Vec<Object> = annots
-                .iter()
-                .filter(|a| a.as_reference().map(|r| !deleted_ids.contains(&r.id)).unwrap_or(true))
-                .cloned()
-                .collect();
-            if filtered.len() != annots.len() {
-                let mut new_page = page_dict;
-                new_page.insert("Annots".to_string(), Object::Array(filtered));
-                self.modified_objects.insert(page_ref.id, Object::Dictionary(new_page));
+            let all_gone = kids.as_array().is_some_and(|kids| {
+                !kids.is_empty() && kids.iter().all(|k| k.as_reference().is_some_and(|r| removed.contains(&r.id)))
+            });
+            if all_gone {
+                removed.insert(parent.id);
+                queue.push(parent.id);
             }
         }
-
-        Ok(Some(Object::Dictionary(new_acroform)))
+        Ok(removed)
     }
+
+    /// The annotations of the page `page_ref` as the save writes them: the
+    /// staged `/Annots`, without the widgets of the removed fields.
+    fn page_annotations(&self, page_ref: ObjectRef, removed: &HashSet<u32>) -> Result<Vec<ObjectRef>> {
+        let mut refs = match self.staged_object(page_ref)?.as_dict() {
+            Some(dict) => self.annotation_refs_of(dict)?,
+            None => Vec::new(),
+        };
+        refs.retain(|r| !removed.contains(&r.id));
+        Ok(refs)
+    }
+
+    /// Stages each page whose `/Annots` lists a removed widget, without it and
+    /// with whatever else the session staged there.
+    fn stage_without_widgets(&mut self, removed: &HashSet<u32>) -> Result<()> {
+        if removed.is_empty() {
+            return Ok(());
+        }
+        for page_ref in self.source.all_page_refs().unwrap_or_default() {
+            let Ok(page_obj) = self.staged_object(page_ref) else {
+                continue;
+            };
+            let Some(page_dict) = page_obj.as_dict() else {
+                continue;
+            };
+            let listed = self.annotation_refs_of(page_dict)?;
+            if !listed.iter().any(|r| removed.contains(&r.id)) {
+                continue;
+            }
+            let annots = match page_dict.get("Annots") {
+                Some(Object::Reference(r)) => self.staged_object(*r)?,
+                Some(other) => other.clone(),
+                None => continue,
+            };
+            let kept: Vec<Object> = annots
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|a| a.as_reference().map_or(true, |r| !removed.contains(&r.id)))
+                .cloned()
+                .collect();
+            let mut new_page = page_dict.clone();
+            new_page.insert("Annots".to_string(), Object::Array(kept));
+            self.modified_objects.insert(page_ref.id, Object::Dictionary(new_page));
+        }
+        Ok(())
+    }
+
     // ── end pdf_manipulator patch ──
 
     // =========================================================================
@@ -10749,6 +10800,7 @@ impl DocumentEditor {
         self.modified_form_fields.remove(name);
 
         // Add to deleted set
+        self.note_removed_field(name)?;
         self.deleted_form_fields.insert(name.to_string());
 
         self.edit.record_edit();
@@ -11042,7 +11094,9 @@ impl DocumentEditor {
         use crate::annotation_types::AnnotationSubtype;
 
         // ── pdf_manipulator patch: one annotation is held at a time ──
-        let annotation_refs = self.source.annotation_refs(page)?;
+        // The save has staged the pages without the removed fields' widgets.
+        let page_ref = self.source.get_page_ref(page)?;
+        let annotation_refs = self.page_annotations(page_ref, &HashSet::new())?;
         let mut flat = Flattened::default();
 
         for (at, annotation_ref) in annotation_refs.into_iter().enumerate() {
@@ -11058,6 +11112,10 @@ impl DocumentEditor {
                 continue;
             };
             // ── end pdf_manipulator patch ──
+            // An annotation flatten of this page draws the widgets it covers.
+            if self.edit.annotation_marks().get(&page).is_some_and(|scope| scope.ids.contains(&annotation_ref.id)) {
+                continue;
+            }
             // Only process Widget annotations (form fields)
             if annotation.subtype_enum != AnnotationSubtype::Widget
                 || !matches!(flatten_fate(&self.source, &annotation), FlattenFate::Drawn)
@@ -11351,17 +11409,25 @@ impl DocumentEditor {
 
     /// Fails as the save would when a widget that a pending flatten must
     /// rebuild cannot be drawn: with `op` in the error, and nothing kept of the
-    /// look. `forms` checks the form flatten's pages, else the annotation
-    /// flatten's. A widget whose own appearance is used is not looked at.
-    pub(crate) fn check_flatten_fonts(&mut self, forms: bool, op: &str) -> Result<()> {
-        let mut pages: Vec<usize> = if forms {
-            self.flatten_forms_pages.iter().copied().collect()
-        } else {
-            self.flatten_annotations_pages.keys().copied().collect()
+    /// look. `forms` checks the form flatten, else the annotation flatten, and
+    /// `marked` names the pages this call marked, as they are numbered now, or
+    /// `None` for every page. A widget whose own appearance is used is not
+    /// looked at.
+    pub(crate) fn check_flatten_fonts(&mut self, forms: bool, marked: Option<&[usize]>, op: &str) -> Result<()> {
+        let mut pages: Vec<usize> = match marked {
+            Some(marked) => marked
+                .iter()
+                .map(|&page| self.source_page_for(page, "flattening"))
+                .collect::<Result<_>>()?,
+            None if forms => self.edit.form_marks().iter().copied().collect(),
+            None => self.edit.annotation_marks().keys().copied().collect(),
         };
         pages.sort_unstable();
+        pages.dedup();
         let form = self.source.acro_form();
         let warnings = self.flatten_warnings.len();
+        // What a rebuilt appearance takes an id for is not kept.
+        let next_object_id = self.next_object_id;
         // What is read here the save draws from, so it is read as the save
         // reads it: the staged object where one is staged.
         let mut reading = FlattenReading::default();
@@ -11378,16 +11444,15 @@ impl DocumentEditor {
             let Some(&page_ref) = page_refs.get(page) else {
                 continue;
             };
-            let Ok(refs) = self
-                .staged_object(page_ref)
-                .and_then(|object| object.as_dict().map_or_else(|| Ok(Vec::new()), |dict| self.annotation_refs_of(dict)))
-            else {
+            let Ok(refs) = self.page_annotations(page_ref, &self.deleted_field_ids) else {
                 continue;
             };
             for annotation_ref in refs {
+                crate::cancel::poll()?;
                 if !forms
                     && !self
-                        .flatten_annotations_pages
+                        .edit
+                        .annotation_marks()
                         .get(&page)
                         .is_some_and(|scope| scope.ids.contains(&annotation_ref.id))
                 {
@@ -11432,6 +11497,7 @@ impl DocumentEditor {
             }
         }
         self.flatten_warnings.truncate(warnings);
+        self.next_object_id = next_object_id;
         self.edit.keep_reading(reading);
         Ok(())
     }
@@ -12019,14 +12085,11 @@ impl DocumentEditor {
         reading: &FlattenReading,
     ) -> Result<Flattened> {
         // ── pdf_manipulator patch: one annotation is held at a time ──
-        let Some(scope) = self.flatten_annotations_pages.get(&page).cloned() else {
+        let Some(scope) = self.edit.annotation_marks().get(&page).cloned() else {
             return Ok(Flattened::default());
         };
         let page_ref = self.source.get_page_ref(page)?;
-        let annotation_refs = match self.staged_object(page_ref)?.as_dict() {
-            Some(dict) => self.annotation_refs_of(dict)?,
-            None => Vec::new(),
-        };
+        let annotation_refs = self.page_annotations(page_ref, &HashSet::new())?;
         let mut flat = Flattened::default();
         // Popups and the annotations they belong to
         let mut popups: Vec<(u32, Option<u32>)> = Vec::new();
@@ -12757,7 +12820,10 @@ impl DocumentEditor {
     /// `/Redact` annotation the document carries is not a queued mark and
     /// stays.
     pub fn clear_redactions(&mut self) {
-        self.redaction_regions.clear();
+        if !self.redaction_regions.is_empty() {
+            self.redaction_regions.clear();
+            self.edit.record_edit();
+        }
     }
     // ── end pdf_manipulator patch ──
 

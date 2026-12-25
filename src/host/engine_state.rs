@@ -67,6 +67,7 @@ impl EngineState {
 impl Drop for EngineState {
     fn drop(&mut self) {
         caches::uninstall(&self.caches);
+        crate::host::builder_fonts::forget_advances();
     }
 }
 

@@ -96,14 +96,14 @@ fn style_of(metrics: &FontManager, font_name: &str) -> (bool, bool) {
 /// the env, or, after them, its standard sans.
 enum Candidate {
     Fallback(Arc<[u8]>),
-    Sans(font_env::SansFace),
+    Sans(font_env::FaceBytes),
 }
 
 impl Candidate {
     fn bytes(&self) -> &[u8] {
         match self {
             Self::Fallback(face) => face,
-            Self::Sans(face) => face.bytes(),
+            Self::Sans(face) => face,
         }
     }
 }
@@ -305,6 +305,12 @@ pub(crate) fn building() -> &'static str {
 /// an office import.
 pub(crate) fn set_building(op: &'static str) {
     BUILDING.with(|b| b.set(op));
+}
+
+/// Lets go of the env the advances were measured in, when the executor that
+/// measured them drops.
+pub(crate) fn forget_advances() {
+    ADVANCES.with(|cell| cell.borrow_mut().take());
 }
 
 /// The advance of `c` in em, in the face that draws it: the first candidate of

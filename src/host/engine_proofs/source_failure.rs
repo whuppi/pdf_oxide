@@ -79,6 +79,17 @@ fn a_failed_read_of_the_xref_ends_the_open_without_a_rebuild() {
     );
 }
 
+/// A job whose source failed asks the host for nothing more, a face it has not
+/// read yet among them.
+#[cfg(feature = "rendering")]
+#[test]
+fn a_job_that_failed_reads_no_face() {
+    super::own_process::alone(module_path!(), "a_job_that_failed_reads_no_face", || {
+        drop(crate::host::bridge_api::fail_source("the source is gone"));
+        assert!(crate::host::font_embed::shared(0).is_none(), "a face was read");
+    });
+}
+
 #[cfg(feature = "native-bridge")]
 mod bridge {
     use super::*;
@@ -89,13 +100,15 @@ mod bridge {
     use crate::host::native::callback_reader::CallbackReader;
     use crate::host::native::cancel::CancelFlags;
     use crate::host::native::shared_buffer::{self as sb, read_channel as rc};
-    use std::sync::atomic::AtomicPtr;
+    use std::sync::atomic::{AtomicI64, AtomicPtr};
     use std::sync::OnceLock;
 
     static TRIPS: AtomicUsize = AtomicUsize::new(0);
     static FAIL_TRIP: AtomicUsize = AtomicUsize::new(usize::MAX);
     static CHANNEL: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
     static SOURCE: OnceLock<Vec<u8>> = OnceLock::new();
+    /// The length an answer claims in place of what it wrote; 0 claims it.
+    static CLAIMED: AtomicI64 = AtomicI64::new(0);
 
     /// The host side of a read: the trip numbered `FAIL_TRIP` answers with an
     /// error, every other one with the bytes.
@@ -111,7 +124,8 @@ mod bridge {
         let count = sb::read_i64(channel, rc::OFFSET_REQUEST_COUNT) as usize;
         let n = count.min(source.len() - offset);
         std::ptr::copy_nonoverlapping(source[offset..].as_ptr(), sb::data_ptr(channel, rc::OFFSET_DATA), n);
-        sb::write_i64(channel, rc::OFFSET_RESPONSE_LENGTH, n as i64);
+        let claimed = CLAIMED.load(Ordering::SeqCst);
+        sb::write_i64(channel, rc::OFFSET_RESPONSE_LENGTH, if claimed == 0 { n as i64 } else { claimed });
         sb::host_respond(channel, rc::OFFSET_REQUEST_SEQ, rc::OFFSET_RESPONSE, sb::FLAG_READY);
     }
 
@@ -163,5 +177,19 @@ mod bridge {
 
         let (again, _) = open(&mut state, usize::MAX);
         assert_eq!(again[0], 1, "the next op on the lane starts clean");
+    }
+
+    /// Only a host that is no Dart one can answer this, and the engine must not
+    /// take the channel's bytes for a read's.
+    #[test]
+    fn a_length_outside_the_buffer_fails_the_read() {
+        for claimed in [-1, rc::DATA_CAPACITY as i64 + 1] {
+            let mut state = EngineState::new();
+            CLAIMED.store(claimed, Ordering::SeqCst);
+            let (response, held) = open(&mut state, usize::MAX);
+            CLAIMED.store(0, Ordering::SeqCst);
+            assert_eq!(response[..2], [0, ErrorKind::Io as u8], "a length of {claimed} was taken");
+            assert_eq!(held, 0);
+        }
     }
 }
