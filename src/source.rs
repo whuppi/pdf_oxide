@@ -260,8 +260,8 @@ impl<'a> Window<'a> {
             return Ok(false);
         }
         let have = self.buf.len();
-        // ── pdf_manipulator patch: a job holds no more than its limit ──
-        if have + self.want > self.buf.capacity() && !crate::host::heap::room_for(self.buf.capacity().max(self.want)) {
+        // ── pdf_manipulator patch: an object expands to no more than the limit ──
+        if have >= crate::host::heap::EXPANSION_LIMIT_BYTES {
             return Err(crate::host::heap::past_limit());
         }
         // ── end pdf_manipulator patch ──

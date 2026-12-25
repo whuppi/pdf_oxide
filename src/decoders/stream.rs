@@ -198,12 +198,11 @@ pub fn read_whole(r: impl Read, hint: usize) -> Result<Vec<u8>> {
 fn read_whole_loose(mut r: impl Read, hint: usize) -> Result<Vec<u8>> {
     const STEP: usize = 64 * 1024;
     let mut out: Vec<u8> = Vec::new();
-    let refused = |wanted: usize| {
-        Error::Decode(format!("could not allocate {wanted} bytes to hold the decoded stream"))
-    };
+    // ── pdf_manipulator patch: a stream expands to no more than the limit ──
     if hint > 0 {
-        reserve(&mut out, hint, true).map_err(|_| refused(hint))?;
+        reserve(&mut out, hint, true)?;
     }
+    // ── end pdf_manipulator patch ──
     loop {
         let spare = out.capacity() - out.len();
         if spare == 0 {
@@ -218,7 +217,9 @@ fn read_whole_loose(mut r: impl Read, hint: usize) -> Result<Vec<u8>> {
             if n == 0 {
                 return Ok(out);
             }
-            reserve(&mut out, STEP, false).map_err(|_| refused(out.len() + STEP))?;
+            // ── pdf_manipulator patch: a stream expands to no more than the limit ──
+            reserve(&mut out, n, false)?;
+            // ── end pdf_manipulator patch ──
             out.extend_from_slice(&probe[..n]);
             continue;
         }
@@ -238,23 +239,35 @@ fn read_whole_loose(mut r: impl Read, hint: usize) -> Result<Vec<u8>> {
     }
 }
 
-fn reserve(out: &mut Vec<u8>, extra: usize, exact: bool) -> std::result::Result<(), ()> {
+// ── pdf_manipulator patch: a stream expands to no more than the limit ──
+/// Makes room for `need` more bytes: exactly that when `exact`, else by
+/// doubling, and never past the limit, so a stream of the limit's size is
+/// still read.
+fn reserve(out: &mut Vec<u8>, need: usize, exact: bool) -> Result<()> {
+    const LIMIT: usize = crate::host::heap::EXPANSION_LIMIT_BYTES;
+    let wanted = out.len().saturating_add(need);
+    if wanted > LIMIT {
+        return Err(crate::host::heap::past_limit());
+    }
+    let refused = || Error::Decode(format!("could not allocate {wanted} bytes to hold the decoded stream"));
     #[cfg(test)]
     if let Some(limit) = TEST_ALLOCATION_LIMIT.with(|l| l.get()) {
-        if out.len() + extra > limit {
-            return Err(());
+        if wanted > limit {
+            return Err(refused());
         }
     }
-    // ── pdf_manipulator patch: a job holds no more than its limit ──
-    // What the buffer will have grown by, a doubling included.
-    let grows = if exact { extra } else { extra.max(out.capacity()) };
-    if !crate::host::heap::room_for(grows) {
-        return Err(());
-    }
-    // ── end pdf_manipulator patch ──
-    let grown = if exact { out.try_reserve_exact(extra) } else { out.try_reserve(extra) };
-    grown.map_err(|_| ())
+    let grow = if exact {
+        need
+    } else {
+        // A stream past a few steps is filled and probed again each time the
+        // buffer is full, so the buffer doubles.
+        need.max(out.capacity()).max(64 * 1024).min(LIMIT - out.len())
+    };
+    // Past its contents a buffer may already hold room; only the rest is asked for.
+    let grown = out.try_reserve_exact(grow);
+    grown.map_err(|_| refused())
 }
+// ── end pdf_manipulator patch ──
 
 #[cfg(test)]
 thread_local! {

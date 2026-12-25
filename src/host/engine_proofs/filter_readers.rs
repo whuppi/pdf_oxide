@@ -515,3 +515,16 @@ fn a_64_mib_stream_through_ascii85_and_flate_is_never_held() {
     eprintln!("64 MiB through A85+Fl: peak growth {growth} bytes");
 }
 
+
+/// No Dart battery sees the edge: it takes a gigabyte of zeros to stand on it.
+#[test]
+fn a_stream_of_the_expansion_limit_is_read_whole_and_one_byte_more_is_refused() {
+    let limit = crate::host::heap::EXPANSION_LIMIT_BYTES as u64;
+    // Zeros made as they are read, never a file.
+    let read = |len: u64| read_whole(std::io::repeat(0).take(len), 0).map(|out| out.len() as u64);
+    assert_eq!(read(limit).expect("a stream of the limit's size"), limit);
+    match read(limit + 1) {
+        Err(Error::ResourceLimit(message)) => assert!(message.contains("1024 MiB"), "{message}"),
+        other => panic!("expected the resource limit, got {other:?}"),
+    }
+}

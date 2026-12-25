@@ -175,15 +175,33 @@ pub fn parse_object(input: &[u8]) -> IResult<&[u8], Object> {
 pub(crate) fn parse_object_with<N: crate::host::file_facts::Lexical>(input: &[u8]) -> IResult<&[u8], Object> {
     // ── end pdf_manipulator patch ──
     // ── pdf_manipulator patch: a file does not decide how deep the parser recurses ──
-    parse_nested::<N>(input, 0)
+    parse_nested::<N>(input, Nest::outermost(0))
 }
 
-/// [`parse_object_with`] inside `depth` open arrays and dictionaries.
-fn parse_nested<N: crate::host::file_facts::Lexical>(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
+/// Where a parse stands: how many arrays and dictionaries are open, and what
+/// the thread held when the outermost object began.
+#[derive(Clone, Copy)]
+struct Nest {
+    depth: usize,
+    base: usize,
+}
+
+impl Nest {
+    fn outermost(depth: usize) -> Self {
+        Self { depth, base: crate::host::heap::live() }
+    }
+
+    fn inside(self) -> Self {
+        Self { depth: self.depth + 1, ..self }
+    }
+}
+
+/// [`parse_object_with`] where `at` stands.
+fn parse_nested<N: crate::host::file_facts::Lexical>(input: &[u8], at: Nest) -> IResult<&[u8], Object> {
     // ── end pdf_manipulator patch ──
     let (input, tok) = token(input)?;
     // ── pdf_manipulator patch: a file does not decide how deep the parser recurses ──
-    if depth >= crate::host::depth::MAX_FILE_DEPTH && matches!(tok, Token::ArrayStart | Token::DictStart) {
+    if at.depth >= crate::host::depth::MAX_FILE_DEPTH && matches!(tok, Token::ArrayStart | Token::DictStart) {
         return Err(nom::Err::Failure(nom::error::Error::new(input, nom::error::ErrorKind::TooLarge)));
     }
     // ── end pdf_manipulator patch ──
@@ -235,13 +253,13 @@ fn parse_nested<N: crate::host::file_facts::Lexical>(input: &[u8], depth: usize)
         Token::Name(name) => Ok((input, Object::Name(name))),
 
         // ── pdf_manipulator patch: an ordinary parse notes nothing, by its type ──
-        Token::ArrayStart => parse_array::<N>(input, depth + 1),
+        Token::ArrayStart => parse_array::<N>(input, at.inside()),
         // ── end pdf_manipulator patch ──
 
         Token::DictStart => {
             // Parse dictionary, then check if it's followed by a stream
             // ── pdf_manipulator patch: an ordinary parse notes nothing, by its type ──
-            let (remaining, dict_obj) = parse_entries::<N>(input, depth + 1)?;
+            let (remaining, dict_obj) = parse_entries::<N>(input, at.inside())?;
             // ── end pdf_manipulator patch ──
 
             // Check if next token is 'stream' keyword
@@ -446,7 +464,7 @@ fn find_endstream(input: &[u8]) -> Option<usize> {
 /// - Array is not properly closed with `]`
 /// - Array contains malformed objects
 // ── pdf_manipulator patch: an ordinary parse notes nothing, by its type ──
-fn parse_array<N: crate::host::file_facts::Lexical>(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
+fn parse_array<N: crate::host::file_facts::Lexical>(input: &[u8], at: Nest) -> IResult<&[u8], Object> {
 // ── end pdf_manipulator patch ──
     let mut objects = Vec::new();
     let mut remaining = input;
@@ -465,12 +483,12 @@ fn parse_array<N: crate::host::file_facts::Lexical>(input: &[u8], depth: usize) 
                 // Otherwise, we need to parse this as an object
                 // Put the token back by re-parsing from remaining
                 // ── pdf_manipulator patch: an ordinary parse notes nothing, by its type ──
-                match parse_nested::<N>(remaining, depth) {
+                match parse_nested::<N>(remaining, at) {
                 // ── end pdf_manipulator patch ──
                     Ok((inp, obj)) => {
-                        // ── pdf_manipulator patch: a job holds no more than its limit ──
+                        // ── pdf_manipulator patch: an object expands to no more than the limit ──
                         if objects.len() == objects.capacity()
-                            && !crate::host::heap::room_for(objects.capacity() * std::mem::size_of::<Object>())
+                            && !crate::host::heap::may_expand(at.base, objects.capacity() * std::mem::size_of::<Object>())
                         {
                             return Err(past_limit(inp));
                         }
@@ -497,8 +515,8 @@ fn parse_array<N: crate::host::file_facts::Lexical>(input: &[u8], depth: usize) 
     }
 }
 
-// ── pdf_manipulator patch: a job holds no more than its limit ──
-/// How a parse refused for the job's memory limit fails.
+// ── pdf_manipulator patch: an object expands to no more than the limit ──
+/// How a parse refused for the expansion limit fails.
 pub(crate) const PAST_LIMIT: nom::error::ErrorKind = nom::error::ErrorKind::ManyMN;
 
 fn past_limit(at: &[u8]) -> nom::Err<nom::error::Error<&[u8]>> {
@@ -538,11 +556,11 @@ pub(crate) fn parse_dictionary(input: &[u8]) -> IResult<&[u8], Object> {
 pub(crate) fn parse_dictionary_with<N: crate::host::file_facts::Lexical>(input: &[u8]) -> IResult<&[u8], Object> {
     // ── end pdf_manipulator patch ──
     // ── pdf_manipulator patch: a file does not decide how deep the parser recurses ──
-    parse_entries::<N>(input, 1)
+    parse_entries::<N>(input, Nest::outermost(1))
 }
 
-/// [`parse_dictionary_with`] as the `depth`th open array or dictionary.
-fn parse_entries<N: crate::host::file_facts::Lexical>(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
+/// [`parse_dictionary_with`] where `at` stands.
+fn parse_entries<N: crate::host::file_facts::Lexical>(input: &[u8], at: Nest) -> IResult<&[u8], Object> {
     // ── end pdf_manipulator patch ──
     let mut dict = HashMap::new();
     let mut remaining = input;
@@ -564,7 +582,7 @@ fn parse_entries<N: crate::host::file_facts::Lexical>(input: &[u8], depth: usize
                         // Parse the value; fall back to lenient token for bare words
                         // (e.g. `OBJR` without a `/` prefix in malformed PDFs)
                         // ── pdf_manipulator patch: an ordinary parse notes nothing, by its type ──
-                        let value_result = parse_nested::<N>(inp, depth).or_else(|e| {
+                        let value_result = parse_nested::<N>(inp, at).or_else(|e| {
                         // ── end pdf_manipulator patch ──
                             // ── pdf_manipulator patch: a value refused for its depth stays refused ──
                             if matches!(&e, nom::Err::Failure(f) if f.code == nom::error::ErrorKind::TooLarge || f.code == PAST_LIMIT) {
@@ -584,9 +602,9 @@ fn parse_entries<N: crate::host::file_facts::Lexical>(input: &[u8], depth: usize
                         });
                         match value_result {
                             Ok((inp, value)) => {
-                                // ── pdf_manipulator patch: a job holds no more than its limit ──
+                                // ── pdf_manipulator patch: an object expands to no more than the limit ──
                                 if dict.len() == dict.capacity()
-                                    && !crate::host::heap::room_for(dict.capacity() * std::mem::size_of::<(String, Object)>())
+                                    && !crate::host::heap::may_expand(at.base, dict.capacity() * std::mem::size_of::<(String, Object)>())
                                 {
                                     return Err(past_limit(inp));
                                 }

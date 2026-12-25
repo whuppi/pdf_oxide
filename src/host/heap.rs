@@ -49,23 +49,23 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// three exception rows retire their executor.
 pub const KEEP_BYTES: usize = 32 * 1024 * 1024;
 
-/// The most one job may hold. A read or a parse that would pass it refuses
-/// with a typed error, where the system would end the whole app on a phone.
-/// Far above every lawful peak: converting a 64 MiB Office file, the largest
-/// measured, holds 530 MiB (tool/memprobe).
-pub const JOB_LIMIT_BYTES: usize = 1024 * 1024 * 1024;
+/// The most one decoded stream or one parsed object may expand to. A few
+/// kilobytes of a file can ask for gigabytes, and a phone ends the whole app
+/// where a desktop swaps. It bounds what a file expands to, never what a job
+/// holds, so a large bitmap, merge or converted document does not count.
+pub const EXPANSION_LIMIT_BYTES: usize = 1024 * 1024 * 1024;
 
-/// Whether the current job may hold `extra` more bytes.
-pub fn room_for(extra: usize) -> bool {
-    live().saturating_add(extra) <= JOB_LIMIT_BYTES
+/// The refusal of a stream or object past [`EXPANSION_LIMIT_BYTES`].
+pub fn past_limit() -> crate::error::Error {
+    crate::error::Error::ResourceLimit(format!(
+        "a stream or object of the file expands past {} MiB",
+        EXPANSION_LIMIT_BYTES / (1024 * 1024)
+    ))
 }
 
-/// The refusal of a buffer past [`JOB_LIMIT_BYTES`].
-pub fn past_limit() -> crate::error::Error {
-    crate::error::Error::Decode(format!(
-        "the file asks for more than the {} MiB one operation may hold",
-        JOB_LIMIT_BYTES / (1024 * 1024)
-    ))
+/// Whether what began when the thread held `base` bytes may grow by `extra`.
+pub(crate) fn may_expand(base: usize, extra: usize) -> bool {
+    live().saturating_sub(base).saturating_add(extra) <= EXPANSION_LIMIT_BYTES
 }
 
 struct Counting;
