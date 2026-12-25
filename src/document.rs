@@ -443,6 +443,26 @@ struct RunningArtifactSignature {
     occurrences: Vec<(usize, crate::geometry::Rect)>,
 }
 
+// ── pdf_manipulator patch: the spacing accents, for composing and for placing their letters ──
+/// The combining mark a spacing accent stands for.
+fn combining_for(spacing: char) -> Option<char> {
+    Some(match spacing {
+        '\u{00B4}' => '\u{0301}', // acute
+        '\u{0060}' => '\u{0300}', // grave
+        '\u{005E}' => '\u{0302}', // circumflex
+        '\u{02C6}' => '\u{0302}', // modifier-letter circumflex
+        '\u{007E}' => '\u{0303}', // tilde
+        '\u{02DC}' => '\u{0303}', // small tilde
+        '\u{00A8}' => '\u{0308}', // diaeresis
+        '\u{00AF}' => '\u{0304}', // macron
+        '\u{02C9}' => '\u{0304}', // modifier-letter macron
+        '\u{00B8}' => '\u{0327}', // cedilla
+        '\u{02DA}' => '\u{030A}', // ring above
+        _ => return None,
+    })
+}
+// ── end pdf_manipulator patch ──
+
 /// PDF document.
 ///
 /// This structure represents an open PDF document, providing access to:
@@ -9493,6 +9513,24 @@ impl PdfDocument {
             }
     }
 
+    // ── pdf_manipulator patch: search joins the runs the page text joins ──
+    /// Whether the page's text reads `current` straight on after `prev`: two
+    /// upright runs on one line that touch, between which no space is drawn.
+    pub(crate) fn runs_join(prev: &TextSpan, current: &TextSpan) -> bool {
+        /// The most two runs of different fonts stand apart without a space.
+        const TOUCH: f32 = 0.5;
+        let gap = current.bbox.x - (prev.bbox.x + prev.bbox.width);
+        let fs = current.font_size.max(prev.font_size).max(1.0);
+        prev.rotation_degrees == 0.0
+            && current.rotation_degrees == 0.0
+            && (prev.bbox.y - current.bbox.y).abs() <= Self::same_line_threshold(prev, current)
+            && gap <= TOUCH
+            && gap > -fs
+            && !current.text.starts_with(' ')
+            && !Self::should_insert_space(prev, current)
+    }
+    // ── end pdf_manipulator patch ──
+
     /// # Returns
     /// `true` if a space should be inserted between the spans
     fn should_insert_space(prev: &TextSpan, current: &TextSpan) -> bool {
@@ -13811,6 +13849,9 @@ impl PdfDocument {
             spans.extend(self.extract_widget_spans(page_index));
         }
         // ── end pdf_manipulator patch ──
+        // ── pdf_manipulator patch: a hit's boxes are in the page's user space, whatever its /Rotate ──
+        self.map_spans_out_of_rotated_frame(page_index, &mut spans);
+        // ── end pdf_manipulator patch ──
         let index = std::sync::Arc::new(crate::search::SearchPageIndex::from_spans(&spans));
         self.search_index
             .lock_or_recover()
@@ -13818,6 +13859,12 @@ impl PdfDocument {
             .put(page_index, std::sync::Arc::clone(&index));
             // ── end pdf_manipulator patch ──
         Ok(index)
+    }
+
+    /// The pages the document holds a search index of.
+    #[cfg(test)]
+    pub(crate) fn search_indexed_pages(&self) -> usize {
+        self.search_index.lock_or_recover().len()
     }
 
     /// Build the search index for every page up front.
@@ -13904,6 +13951,30 @@ impl PdfDocument {
         // would re-rotate the already-mapped rect (#806).
         s.page_rotation_applied = rot;
     }
+
+    // ── pdf_manipulator patch: the reading order's rotated frame is undone for search ──
+    /// Puts each span that [`map_span_into_rotated_frame`](Self::map_span_into_rotated_frame)
+    /// moved back into the page's user space.
+    fn map_spans_out_of_rotated_frame(
+        &self,
+        page_index: usize,
+        spans: &mut [crate::layout::TextSpan],
+    ) {
+        if spans.iter().all(|s| s.page_rotation_applied == 0) {
+            return;
+        }
+        let Ok((llx, lly, urx, ury)) = self.get_page_media_box(page_index) else {
+            return;
+        };
+        let (w, h) = (urx - llx, ury - lly);
+        for s in spans.iter_mut().filter(|s| s.page_rotation_applied != 0) {
+            let rot = s.page_rotation_applied;
+            let (shown_w, shown_h) = if rot == 180 { (w, h) } else { (h, w) };
+            Self::map_span_into_rotated_frame(s, 360 - rot, llx, lly, shown_w, shown_h);
+            s.page_rotation_applied = 0;
+        }
+    }
+    // ── end pdf_manipulator patch ──
 
     /// Order rotated runs that were segregated out of the horizontal reading
     /// flow. Spans drawn with a rotated text matrix (`rotation_degrees != 0`)
@@ -14632,7 +14703,35 @@ impl PdfDocument {
             for (k, &g) in glyphs.iter().enumerate() {
                 let mut j = li;
                 let mut steps = 0;
-                while j < line_len && steps < 6 {
+                // ── pdf_manipulator patch: a space no glyph drew takes no later word's space ──
+                // The merger puts a space between two shows that no glyph
+                // drew; looking ahead for it would take the space after the
+                // next word and put every letter from there a word to the
+                // right.
+                let reach = if g.is_whitespace() { 1 } else { 6 };
+                // ── end pdf_manipulator patch ──
+                // ── pdf_manipulator patch: the letter under an accent may start before it ──
+                // An accent is drawn over its letter, so a letter wider than
+                // the accent starts first, and the walk that matched the
+                // accent has passed it. The letter whose middle stands in the
+                // accent's box is still this glyph's.
+                if li >= 2
+                    && k > 0
+                    && combining_for(glyphs[k - 1]).is_some()
+                    && assigned[k - 1] == Some(at(li - 1).origin_x)
+                {
+                    let (accent, letter) = (at(li - 1), at(li - 2));
+                    let middle = letter.origin_x + letter.advance_width / 2.0;
+                    if letter.char == g
+                        && (accent.origin_x..=accent.origin_x + accent.advance_width)
+                            .contains(&middle)
+                    {
+                        assigned[k] = Some(letter.origin_x);
+                        continue;
+                    }
+                }
+                // ── end pdf_manipulator patch ──
+                while j < line_len && steps < reach {
                     if at(j).char == g {
                         assigned[k] = Some(at(j).origin_x);
                         li = j + 1;
@@ -14698,23 +14797,6 @@ impl PdfDocument {
     /// downstream rendering skips it.
     fn apply_combining_mark_composition(spans: &mut Vec<crate::layout::TextSpan>) {
         use unicode_normalization::UnicodeNormalization;
-
-        fn combining_for(spacing: char) -> Option<char> {
-            Some(match spacing {
-                '\u{00B4}' => '\u{0301}', // acute
-                '\u{0060}' => '\u{0300}', // grave
-                '\u{005E}' => '\u{0302}', // circumflex
-                '\u{02C6}' => '\u{0302}', // modifier-letter circumflex
-                '\u{007E}' => '\u{0303}', // tilde
-                '\u{02DC}' => '\u{0303}', // small tilde
-                '\u{00A8}' => '\u{0308}', // diaeresis
-                '\u{00AF}' => '\u{0304}', // macron
-                '\u{02C9}' => '\u{0304}', // modifier-letter macron
-                '\u{00B8}' => '\u{0327}', // cedilla
-                '\u{02DA}' => '\u{030A}', // ring above
-                _ => return None,
-            })
-        }
 
         // First pass: spans that already got merged at the extractor
         // (when the LaTeX `(´)(Ecole)` pair both sit at the same

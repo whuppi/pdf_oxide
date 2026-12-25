@@ -71,9 +71,9 @@ op_unit!(EXTRACT, "extract", pdf_op_extract_anchor, |ctx| {
 op_unit!(SEARCH, "search", pdf_op_search_anchor, |ctx| {
     handle_with_doc(ctx.state, ctx.req, |doc, req| {
         let query = req.get_str("query").unwrap_or("");
-        let page = match req.get_i32("page") {
-            Some(p) => match page_of(p, doc.page_count()?) {
-                Ok(i) => Some(i),
+        let pages = match req.get_int_list("pageIndices") {
+            Some(indices) => match pages_of(indices, doc.page_count()?) {
+                Ok(pages) => Some(pages),
                 Err(resp) => return Ok(resp),
             },
             None => None,
@@ -82,21 +82,28 @@ op_unit!(SEARCH, "search", pdf_op_search_anchor, |ctx| {
             regex: req.get_bool("regex").unwrap_or(false),
             case_sensitive: !req.get_bool("caseInsensitive").unwrap_or(false),
             whole_word: req.get_bool("wholeWord").unwrap_or(false),
+            limit: req.get_i64("limit").map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
         };
-        let result = dispatch::search_text(doc, query, mode, page, ctx.cancel)?;
+        let result = dispatch::search_text(doc, query, mode, pages.as_deref(), ctx.cancel)?;
         let mut w = ResponseWriter::ok();
+        w.put_bool("truncated", result.truncated);
         w.put_map_list("hits", result.hits.len(), |i, item| {
             let h = &result.hits[i];
             item.put_i32("page", h.page as i32);
             item.put_str("text", &h.text);
-            item.put_f64("x", h.x as f64);
-            item.put_f64("y", h.y as f64);
-            item.put_f64("width", h.width as f64);
-            item.put_f64("height", h.height as f64);
+            put_rect(item, &h.bbox);
+            item.put_map_list("rects", h.rects.len(), |j, rect| put_rect(rect, &h.rects[j]));
         });
         Ok(w.finish())
     })
 });
+
+fn put_rect(map: &mut ResponseWriter, rect: &crate::geometry::Rect) {
+    map.put_f64("x", rect.x as f64);
+    map.put_f64("y", rect.y as f64);
+    map.put_f64("width", rect.width as f64);
+    map.put_f64("height", rect.height as f64);
+}
 
 op_unit!(
     PLAN_SPLIT_BY_BOOKMARKS,

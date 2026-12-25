@@ -5552,6 +5552,20 @@ impl<'doc> TextExtractor<'doc> {
                         .char_widths
                         .resize(current_chars_before + separator_count, sep_width);
                 }
+                // ── pdf_manipulator patch: the space before a gap takes the whole of it ──
+                // A space's own advance is often less than the gap to the next
+                // glyph (a TJ offset draws a quarter em, a justified line
+                // spreads its words): left out, every later glyph of the run
+                // would stand short of where it is drawn.
+                else if current.text[..text_len_before].ends_with(' ') {
+                    let gap = span.bbox.x - current_end_x;
+                    if gap.is_finite() && gap > 0.0 {
+                        if let Some(width) = current.char_widths.last_mut() {
+                            *width += gap;
+                        }
+                    }
+                }
+                // ── end pdf_manipulator patch ──
                 // 3. Append the merged-in span's widths, normalized the same
                 //    way at its position.
                 if span.char_widths.is_empty() && span_char_count > 0 {
@@ -6058,6 +6072,18 @@ impl<'doc> TextExtractor<'doc> {
                                 // Same line, same transform, forward along the
                                 // run → carry the visual extent forward.
                                 Some(along) => {
+                                    // ── pdf_manipulator patch: the glyph before a seam takes the gap ──
+                                    // The pen stands `along` the run, which the
+                                    // advances so far may stop short of.
+                                    if buffer.wmode == 0 && buffer.unicode.ends_with(' ') {
+                                        let scale = buffer.start_matrix.a.hypot(buffer.start_matrix.b);
+                                        let short = along / scale.max(f32::EPSILON)
+                                            - buffer.char_widths.iter().sum::<f32>();
+                                        if let Some(last) = buffer.char_widths.last_mut() {
+                                            *last += short.max(0.0);
+                                        }
+                                    }
+                                    // ── end pdf_manipulator patch ──
                                     buffer.accumulated_width = along;
                                     true
                                 },

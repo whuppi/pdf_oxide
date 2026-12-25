@@ -927,28 +927,21 @@ pub(crate) mod utils {
         };
         // ── end pdf_manipulator patch ──
         let mut row_of: Vec<Option<usize>> = vec![None; indices.len()];
-        // Seeded rows indexed by their seed's baseline, ascending, so the
-        // nearest-row search reads a window instead of every row on the page.
-        //
-        // `distance` is the smaller of the baseline gap and the top-edge gap,
-        // and a top-edge gap differs from the baseline gap by at most the two
-        // runs' heights, so `d <= ROW_BAND_TOLERANCE_PT` implies
-        // `|baseline_i - baseline_seed| <= ROW_BAND_TOLERANCE_PT + h_i + h_max`.
-        // Every row that could win is inside that window; the ones outside it
-        // could only lose, and a loss and an absence take the same branch.
-        let mut rows_by_baseline: Vec<(f32, usize)> = Vec::new();
+        // Seeded rows indexed by their seed's baseline and by its top edge.
+        // `distance` is the smaller of the two gaps, so every row within
+        // `ROW_BAND_TOLERANCE_PT` of a run is within it on one of the two
+        // indexes, and the rows outside could only lose: a loss and an absence
+        // take the same branch.
+        // ── pdf_manipulator patch: a page of many rows inserts each in the time of one ──
+        let mut rows_by_baseline: std::collections::BTreeSet<(F32Ord, usize)> =
+            std::collections::BTreeSet::new();
+        let mut rows_by_top: std::collections::BTreeSet<(F32Ord, usize)> =
+            std::collections::BTreeSet::new();
+        // ── end pdf_manipulator patch ──
         // ── pdf_manipulator patch: rows of one signature are searched as one ──
         let mut seen_signatures: std::collections::HashSet<(u32, u32, i32)> =
             std::collections::HashSet::new();
         // ── end pdf_manipulator patch ──
-        let h_max = indices
-            .iter()
-            .map(|&i| {
-                let (b, t) = edges(i);
-                (t - b).abs()
-            })
-            .filter(|h| h.is_finite())
-            .fold(0.0f32, f32::max);
         let is_modal = |i: usize| -> bool {
             modal.is_some_and(|m| ((all_spans[i].font_size * 2.0).round() as i32) == m)
         };
@@ -966,14 +959,16 @@ pub(crate) mod utils {
                 }
                 let q = quadrant(i);
                 let (base_i, top_i) = edges(i);
-                let window = ROW_BAND_TOLERANCE_PT + (top_i - base_i).abs() + h_max;
-                let (lo_b, hi_b) = (base_i - window, base_i + window);
-                let from = rows_by_baseline.partition_point(|&(b, _)| b < lo_b);
-                let to = rows_by_baseline.partition_point(|&(b, _)| b <= hi_b);
-                let mut candidates: Vec<usize> =
-                    rows_by_baseline[from..to].iter().map(|&(_, r)| r).collect();
+                let near = |index: &std::collections::BTreeSet<(F32Ord, usize)>, edge: f32| {
+                    let lo = (F32Ord(edge - ROW_BAND_TOLERANCE_PT), 0);
+                    let hi = (F32Ord(edge + ROW_BAND_TOLERANCE_PT), usize::MAX);
+                    index.range(lo..=hi).map(|&(_, r)| r).collect::<Vec<_>>()
+                };
+                let mut candidates = near(&rows_by_baseline, base_i);
+                candidates.extend(near(&rows_by_top, top_i));
                 // Row order, so a tie still resolves to the row seeded first.
                 candidates.sort_unstable();
+                candidates.dedup();
                 let best = candidates
                     .into_iter()
                     .filter(|&r| quadrant(rows[r]) == q)
@@ -1008,8 +1003,8 @@ pub(crate) mod utils {
                         // search needs to hold; a page of overprinted runs on
                         // one baseline would otherwise search them all.
                         if seen_signatures.insert((base_i.to_bits(), top_i.to_bits(), q)) {
-                            let at = rows_by_baseline.partition_point(|&(b, _)| b <= base_i);
-                            rows_by_baseline.insert(at, (base_i, rows.len()));
+                            rows_by_baseline.insert((F32Ord(base_i), rows.len()));
+                            rows_by_top.insert((F32Ord(top_i), rows.len()));
                         }
                         // ── end pdf_manipulator patch ──
                         rows.push(i);

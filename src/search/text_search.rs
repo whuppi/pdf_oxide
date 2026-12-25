@@ -16,14 +16,15 @@ pub struct SearchResult {
     pub page: usize,
     /// The matched text
     pub text: String,
-    /// Bounding box of the match on the page
+    /// The smallest box that holds every one of [`Self::span_boxes`], in the
+    /// page's user space.
     pub bbox: Rect,
     /// Start index in the extracted text
     pub start_index: usize,
     /// End index in the extracted text
     pub end_index: usize,
-    /// Individual bounding boxes for each span that makes up the match
-    /// (useful for matches spanning multiple lines)
+    /// One box for each line the match touches, from its first character on
+    /// the line to its last, in the page's user space whatever its `/Rotate`.
     pub span_boxes: Vec<Rect>,
 }
 
@@ -87,17 +88,31 @@ impl SearchOptions {
     }
 }
 
-/// Lightweight per-page search index: page text plus per-span bounding
-/// boxes, no font names or per-character widths.
+/// Lightweight per-page search index: the page text, the run of each stretch
+/// of it and where along its run each character starts and ends.
 ///
-/// `compute_match_bbox` only ever needs whole-span boxes, so search never
-/// touches the rest of a [`TextSpan`] — caching this projection instead of
-/// the full spans is cheap enough to retain for every page across repeated
-/// `search()` calls on the same document (see `PdfDocument::search_index`).
+/// Caching this projection instead of the full spans is cheap enough to retain
+/// for every page across repeated `search()` calls on the same document (see
+/// `PdfDocument::search_index`).
 pub(crate) struct SearchPageIndex {
     full_text: String,
+    /// `(start, end, run)` in `full_text`, in order.
     span_positions: Vec<(usize, usize, usize)>,
-    span_boxes: Vec<Rect>,
+    runs: Vec<Run>,
+    /// For each character of `full_text`, the start and end of its glyph
+    /// along the writing axis of its run, from the run's origin. A separator
+    /// the index added holds `(0, 0)`, which no match reads.
+    edges: Vec<(f32, f32)>,
+}
+
+/// Where a run of text sits in the page's user space: `origin` starts its
+/// baseline, the glyphs run along `degrees` and rise `height` across it (on
+/// the other side for a mirrored run).
+struct Run {
+    origin: (f32, f32),
+    height: f32,
+    degrees: f32,
+    mirrored: bool,
 }
 
 impl SearchPageIndex {
@@ -107,18 +122,162 @@ impl SearchPageIndex {
         std::mem::size_of::<Self>()
             + self.full_text.capacity()
             + self.span_positions.capacity() * std::mem::size_of::<(usize, usize, usize)>()
-            + self.span_boxes.capacity() * std::mem::size_of::<Rect>()
+            + self.runs.capacity() * std::mem::size_of::<Run>()
+            + self.edges.capacity() * std::mem::size_of::<(f32, f32)>()
     }
     // ── end pdf_manipulator patch ──
 
+    /// The index of spans whose boxes are in the page's user space.
     pub(crate) fn from_spans(spans: &[TextSpan]) -> Self {
         let (full_text, span_positions) = TextSearcher::build_text_with_positions(spans);
-        let span_boxes = spans.iter().map(|s| s.bbox).collect();
+        let runs = spans
+            .iter()
+            .map(|s| Run {
+                origin: (s.bbox.x, s.bbox.y),
+                height: s.bbox.height,
+                degrees: s.rotation_degrees,
+                mirrored: s.mirrored,
+            })
+            .collect();
+        let mut edges = Vec::with_capacity(full_text.len());
+        for (i, span) in spans.iter().enumerate() {
+            push_edges(span, &mut edges);
+            if separator_follows(spans, i) {
+                edges.push((0.0, 0.0));
+            }
+        }
+        edges.shrink_to_fit();
         Self {
             full_text,
             span_positions,
-            span_boxes,
+            runs,
+            edges,
         }
+    }
+
+    /// The boxes of the match at `full_text[start..end]`, whose first
+    /// character is character number `first_char` of the text: one for each
+    /// line it touches.
+    fn line_boxes(&self, start: usize, end: usize, first_char: usize) -> Vec<Rect> {
+        let mut lines: Vec<Line> = Vec::new();
+        let first = self
+            .span_positions
+            .partition_point(|&(_, span_end, _)| span_end <= start);
+        for &(span_start, span_end, run) in &self.span_positions[first..] {
+            if span_start >= end {
+                break;
+            }
+            let (from, to) = (start.max(span_start), end.min(span_end));
+            let skipped = self.full_text[start..from].chars().count();
+            let taken = self.full_text[from..to].chars().count();
+            let edges = &self.edges[first_char + skipped..first_char + skipped + taken];
+            let (x0, x1) = edges.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &(a, b)| {
+                (lo.min(a), hi.max(b))
+            });
+            if x0 > x1 {
+                continue;
+            }
+            let piece = Line::of(&self.runs[run], x0, x1);
+            match lines.last_mut() {
+                Some(line) if line.holds(&piece) => line.join(&piece),
+                _ => lines.push(piece),
+            }
+        }
+        lines.iter().map(Line::rect).collect()
+    }
+}
+
+/// Appends the edges of each character the index holds for `span`: a glyph's
+/// own where the span keeps its advances, and the whole run for text whose
+/// characters do not stand in the order of their glyphs (right to left),
+/// vertical text, and text that has no advances (a field, an annotation).
+fn push_edges(span: &TextSpan, edges: &mut Vec<(f32, f32)>) {
+    let width = span.bbox.width;
+    let per_glyph = span.wmode == 0
+        && !span.rtl_draw_logical
+        && span.char_widths.len() == span.text.chars().count()
+        && (span.text.is_ascii()
+            || !span
+                .text
+                .chars()
+                .any(|c| crate::text::rtl_detector::is_rtl_text(c as u32)));
+    let mut x = 0.0;
+    for (i, c) in span.text.chars().enumerate() {
+        let edge = if per_glyph {
+            let next = x + span.char_widths[i];
+            let edge = (x.min(next), x.max(next));
+            x = next;
+            edge
+        } else {
+            (0.0, width)
+        };
+        let letters = if c.is_ascii() {
+            1
+        } else {
+            crate::text::ligature_processor::get_ligature_components(c)
+                .map_or(1, |l| l.chars().count())
+        };
+        edges.extend(std::iter::repeat_n(edge, letters));
+    }
+}
+
+/// A match's piece of one line, in a frame turned by `degrees` so that the
+/// line runs along `u` and rises along `v`.
+struct Line {
+    degrees: f32,
+    mirrored: bool,
+    u: (f32, f32),
+    v: (f32, f32),
+}
+
+impl Line {
+    fn of(run: &Run, x0: f32, x1: f32) -> Self {
+        let (sin, cos) = run.degrees.to_radians().sin_cos();
+        let (ox, oy) = run.origin;
+        let (u, v) = (ox * cos + oy * sin, oy * cos - ox * sin);
+        let across = if run.mirrored {
+            (v - run.height, v)
+        } else {
+            (v, v + run.height)
+        };
+        Self {
+            degrees: run.degrees,
+            mirrored: run.mirrored,
+            u: (u + x0, u + x1),
+            v: across,
+        }
+    }
+
+    /// Whether `piece` is on this line: the same direction, and more than half
+    /// of the lower of the two heights shared.
+    fn holds(&self, piece: &Line) -> bool {
+        let shared = self.v.1.min(piece.v.1) - self.v.0.max(piece.v.0);
+        let lower = (self.v.1 - self.v.0).min(piece.v.1 - piece.v.0);
+        self.degrees == piece.degrees && self.mirrored == piece.mirrored && shared > lower * 0.5
+    }
+
+    fn join(&mut self, piece: &Line) {
+        self.u = (self.u.0.min(piece.u.0), self.u.1.max(piece.u.1));
+        self.v = (self.v.0.min(piece.v.0), self.v.1.max(piece.v.1));
+    }
+
+    /// The upright box that holds the line's corners in user space.
+    fn rect(&self) -> Rect {
+        let (sin, cos) = self.degrees.to_radians().sin_cos();
+        let corners = [
+            (self.u.0, self.v.0),
+            (self.u.1, self.v.0),
+            (self.u.0, self.v.1),
+            (self.u.1, self.v.1),
+        ]
+        .map(|(u, v)| (u * cos - v * sin, u * sin + v * cos));
+        let (x0, y0) = corners
+            .iter()
+            .fold((f32::MAX, f32::MAX), |(x, y), c| (x.min(c.0), y.min(c.1)));
+        let (x1, y1) = corners
+            .iter()
+            .fold((f32::MIN, f32::MIN), |(x, y), c| (x.max(c.0), y.max(c.1)));
+        Rect::new(x0, y0, x1 - x0, y1 - y0)
     }
 }
 
@@ -154,9 +313,6 @@ impl TextSearcher {
         options: &SearchOptions,
         cancel: &crate::cancel::CancelCheck,
     ) -> Result<Vec<SearchResult>> {
-        // Build the regex pattern
-        let regex = Self::build_regex(pattern, options)?;
-
         // Determine page range
         let page_count = doc.page_count()?;
         let (start_page, end_page) = options
@@ -165,9 +321,22 @@ impl TextSearcher {
 
         let end_page = end_page.min(page_count.saturating_sub(1));
 
+        Self::search_pages_cancellable(doc, pattern, options, start_page..=end_page, cancel)
+    }
+
+    /// Like [`search_cancellable`](Self::search_cancellable) over `pages` in
+    /// their order, whatever [`SearchOptions::page_range`] says.
+    pub fn search_pages_cancellable(
+        doc: &PdfDocument,
+        pattern: &str,
+        options: &SearchOptions,
+        pages: impl IntoIterator<Item = usize>,
+        cancel: &crate::cancel::CancelCheck,
+    ) -> Result<Vec<SearchResult>> {
+        let regex = Self::build_regex(pattern, options)?;
         let mut results = Vec::new();
 
-        for page in start_page..=end_page {
+        for page in pages {
             cancel.check()?;
             let page_results = Self::search_page_cancellable(doc, page, &regex, options, cancel)?;
             results.extend(page_results);
@@ -213,6 +382,8 @@ impl TextSearcher {
         // ── end pdf_manipulator patch ──
 
         let mut results = Vec::new();
+        // The byte and character the last match started at.
+        let (mut byte, mut character) = (0, 0);
 
         for mat in regex.find_iter(&index.full_text) {
             let start = mat.start();
@@ -223,9 +394,18 @@ impl TextSearcher {
             }
             let matched_text = mat.as_str().to_string();
 
-            // Find the spans that contain this match
-            let (bbox, span_boxes) =
-                Self::compute_match_bbox(start, end, &index.span_boxes, &index.span_positions);
+            character += index.full_text[byte..start].chars().count();
+            byte = start;
+            // A page can hold thousands of matches.
+            if results.len() % 1024 == 1023 {
+                cancel.check()?;
+            }
+            let span_boxes = index.line_boxes(start, end, character);
+            let bbox = span_boxes
+                .iter()
+                .copied()
+                .reduce(|a, b| a.union(&b))
+                .unwrap_or_else(|| Rect::new(0.0, 0.0, 0.0, 0.0));
 
             results.push(SearchResult {
                 page,
@@ -264,12 +444,16 @@ impl TextSearcher {
                     format!("(?:{pattern_str}\n)")
                 };
             }
-            // ── pdf_manipulator patch: a literal that starts or ends on a symbol has no word edge there ──
-            // `\b` needs a letter, digit or underscore on one side of the edge:
-            // wrapped around `C++` or `$100` it would never match. A literal
-            // asks for the boundary only on the side where it has a word
-            // character; a regular expression keeps both.
-            let is_word = |c: char| c.is_alphanumeric() || c == '_';
+            // ── pdf_manipulator patch: a match does not run into a word character ──
+            // A half boundary asks only what stands outside the match, so a
+            // query that ends on a symbol or a number is found at a space. A
+            // literal that starts or ends on a symbol has no word edge there:
+            // `C++` matches `C++x`.
+            let is_word = |c: char| {
+                static WORD: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+                let word = WORD.get_or_init(|| Regex::new(r"^\w$").expect("a fixed pattern"));
+                c.is_alphanumeric() || word.is_match(c.encode_utf8(&mut [0; 4]))
+            };
             let (lead, trail) = if options.literal {
                 (
                     pattern.chars().next().is_some_and(is_word),
@@ -280,9 +464,9 @@ impl TextSearcher {
             };
             pattern_str = format!(
                 "{}{}{}",
-                if lead { r"\b" } else { "" },
+                if lead { r"\b{start-half}" } else { "" },
                 pattern_str,
-                if trail { r"\b" } else { "" }
+                if trail { r"\b{end-half}" } else { "" }
             );
             // ── end pdf_manipulator patch ──
         }
@@ -290,7 +474,13 @@ impl TextSearcher {
         RegexBuilder::new(&pattern_str)
             .case_insensitive(options.case_insensitive)
             .build()
-            .map_err(|e| Error::InvalidPdf(format!("Invalid regex pattern: {}", e)))
+            // ── pdf_manipulator patch: an expression that does not build is the caller's mistake ──
+            .map_err(|e| {
+                Error::InvalidOperation(format!(
+                    "search query {pattern:?} is not a valid regular expression: {e}"
+                ))
+            })
+            // ── end pdf_manipulator patch ──
     }
 
     /// Build concatenated text with position tracking.
@@ -315,44 +505,20 @@ impl TextSearcher {
             positions.push((start, end, idx));
 
             // Add space between spans if needed
-            if idx < spans.len() - 1 && !span.text.ends_with(' ') {
+            if separator_follows(spans, idx) {
                 full_text.push(' ');
             }
         }
 
         (full_text, positions)
     }
+}
 
-    /// Compute the bounding box for a match spanning potentially multiple spans.
-    fn compute_match_bbox(
-        match_start: usize,
-        match_end: usize,
-        span_boxes: &[Rect],
-        span_positions: &[(usize, usize, usize)],
-    ) -> (Rect, Vec<Rect>) {
-        let mut matched_boxes = Vec::new();
-        let mut combined_bbox: Option<Rect> = None;
-
-        for &(span_start, span_end, span_idx) in span_positions {
-            // Check if this span overlaps with the match
-            if span_start < match_end && span_end > match_start {
-                let bbox = span_boxes[span_idx];
-
-                // For simplicity, use the whole span's bbox
-                // A more sophisticated implementation would compute character-level boxes
-                matched_boxes.push(bbox);
-
-                if let Some(ref mut combined) = combined_bbox {
-                    // Expand bbox to include this span
-                    *combined = combined.union(&bbox);
-                } else {
-                    combined_bbox = Some(bbox);
-                }
-            }
-        }
-
-        (combined_bbox.unwrap_or_else(|| Rect::new(0.0, 0.0, 0.0, 0.0)), matched_boxes)
-    }
+/// Whether the page text holds a space after span `i`.
+fn separator_follows(spans: &[TextSpan], i: usize) -> bool {
+    i + 1 < spans.len()
+        && !spans[i].text.ends_with(' ')
+        && !PdfDocument::runs_join(&spans[i], &spans[i + 1])
 }
 
 #[cfg(test)]
