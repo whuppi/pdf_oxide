@@ -221,6 +221,8 @@ mod odd_dash;
 mod group_composite;
 #[cfg(feature = "rendering")]
 mod type3_advance;
+#[cfg(all(feature = "rendering", feature = "pdfa"))]
+mod subset_reach;
 #[cfg(feature = "rendering")]
 mod soft_mask_matrix;
 #[cfg(feature = "rendering")]

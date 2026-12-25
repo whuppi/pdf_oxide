@@ -20,6 +20,8 @@ mod retrofit;
 mod scaled;
 #[cfg(feature = "pdfa")]
 mod sfnt;
+#[cfg(all(test, feature = "pdfa"))]
+pub(crate) use sfnt::{mac_cmap, with_cmap};
 #[cfg(feature = "pdfa")]
 mod usage;
 

@@ -635,6 +635,11 @@ impl Entry {
             if let Some(data) = &info.embedded_font_data {
                 if let Ok(face) = ttf_parser::Face::parse(data, 0) {
                     let mut keys: Vec<u32> = Vec::new();
+                    // The renderer's own route from a code to its glyph, which
+                    // the lookups below only widen.
+                    if let (true, Ok(code)) = (self.kind == Kind::TrueTypeSimple, u8::try_from(code)) {
+                        out.insert(crate::host::named_glyphs::simple_truetype_gid(info, &face, code));
+                    }
                     if self.kind == Kind::TrueTypeSimple {
                         keys.extend([code as u32, 0xF000 | code as u32]);
                     }
