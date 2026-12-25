@@ -33,7 +33,6 @@ use crate::host::font_env;
 use crate::writer::{ContentStreamOp, FontManager, FontWeight};
 use std::borrow::Cow;
 use std::sync::Arc;
-use unicode_normalization::UnicodeNormalization;
 
 /// Whether the standard fonts' encoding has a glyph for `c`.
 pub(crate) fn encodable(c: char) -> bool {
@@ -56,14 +55,28 @@ fn ignorable(c: char) -> bool {
         | 0x2066..=0x206F | 0xFE00..=0xFE0F | 0xFEFF | 0xE0000..=0xE0FFF)
 }
 
-/// `text` as it is drawn: composed (NFC), so a letter and its mark that the
-/// standard font holds as one stay one, without the characters that draw
-/// nothing.
+/// `text` as it is drawn: a letter and the mark after it put together where a
+/// font holds them as one, without the characters that draw nothing. No
+/// character is replaced by another: NFC would turn a compatibility ideograph
+/// into the unified one, a different glyph.
 fn composed(text: &str) -> Cow<'_, str> {
     if text.is_ascii() {
         return Cow::Borrowed(text);
     }
-    Cow::Owned(text.nfc().filter(|&c| !ignorable(c)).collect())
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars().filter(|&c| !ignorable(c)) {
+        match out.pop() {
+            Some(last) => match unicode_normalization::char::compose(last, c) {
+                Some(one) => out.push(one),
+                None => {
+                    out.push(last);
+                    out.push(c);
+                },
+            },
+            None => out.push(c),
+        }
+    }
+    Cow::Owned(out)
 }
 
 /// Whether a zero-width joiner makes one picture of emoji on both sides of it.
