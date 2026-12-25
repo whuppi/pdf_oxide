@@ -4021,7 +4021,9 @@ impl PageRenderer {
 
         let mut x_cursor = 0.0f32;
         for &code in text {
-            let glyph_adv = font_info.get_glyph_width(code as u16) * font_size / 1000.0;
+            // ── pdf_manipulator patch: a Type 3 width is in glyph space ──
+            let glyph_adv = font_info.get_glyph_width(code as u16) * font_size * font_info.font_matrix_a;
+            // ── end pdf_manipulator patch ──
 
             if paint_glyphs {
                 if let Some(name) = font_info.diff_glyph_names.get(&code) {

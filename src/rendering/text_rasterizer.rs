@@ -2074,7 +2074,9 @@ fn measure_text_bytes(
             // case Tw is meant to cover.
             let word_space_eligible = nbytes == 1 && code == 0x20;
             if wmode == 0 {
-                let glyph_adv = font.get_glyph_width(char_code) * font_size / 1000.0;
+                // Glyph space to text space: a thousandth, or the matrix a
+                // Type 3 font names.
+                let glyph_adv = font.get_glyph_width(char_code) * font_size * font.font_matrix_a;
                 advance += (glyph_adv + gs.char_space) * h_scale;
                 if word_space_eligible {
                     advance += gs.word_space * h_scale;

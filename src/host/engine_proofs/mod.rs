@@ -219,3 +219,5 @@ mod stamp_opacity;
 mod odd_dash;
 #[cfg(feature = "rendering")]
 mod group_composite;
+#[cfg(feature = "rendering")]
+mod type3_advance;
