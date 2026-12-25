@@ -12,12 +12,12 @@
 //! A form drawn more than once on the page, or reached by one path from
 //! several `Do`s, is one form: the edit shows in every draw of it on that page.
 
-use super::image_mods::{mul, ImageModStage, IDENTITY, M};
+use super::image_mods::{damaged, mul, ImageModStage, Moved, Stage, IDENTITY, M};
 use super::{DocumentEditor, ImageModification};
 use crate::content::operators::Operator;
 use crate::document::PdfDocument;
 use crate::error::{Error, Result};
-use crate::host::content::{InlineImages, Mode, Operators};
+use crate::host::content::InlineImages;
 use crate::host::images::inventory::{inherited_resources, too_many_draws, xobject_dict, MAX_DRAWS_IN_FORMS};
 use crate::object::{Object, ObjectRef};
 use std::collections::HashMap;
@@ -93,9 +93,7 @@ fn walk_edited(source: &PdfDocument, page_index: usize, staged: Staged<'_>) -> R
     };
     let page = match staged.page {
         Some(mods) => {
-            let mut content = Vec::new();
-            DocumentEditor::write_image_mods_content(operators, mods, &mut content)?;
-            draws(source, Operators::new(content.as_slice(), Mode::Full), &resources, None)?
+            draws(source, Moved::new(operators, Stage::new(mods, IDENTITY)), &resources, None)?
         },
         None => draws(source, operators, &resources, None)?,
     };
@@ -113,7 +111,8 @@ fn walk_edited(source: &PdfDocument, page_index: usize, staged: Staged<'_>) -> R
 }
 
 /// The content of the form `form`, whose space sits at `ctm` in page space,
-/// with `mods` applied: what the copy of the form holds.
+/// with `mods` applied: what the copy of the form holds. The copy is held to be
+/// staged, so writing it stops at the limit, not after it.
 fn moved_form_content(
     source: &PdfDocument,
     form: ObjectRef,
@@ -121,7 +120,7 @@ fn moved_form_content(
     mods: &HashMap<String, ImageModification>,
     path: &[String],
 ) -> Result<Vec<u8>> {
-    let mut content = Vec::new();
+    let mut content = Limited { bytes: Vec::new(), path };
     {
         let mut stage = ImageModStage::within(mods, &mut content, ctm);
         let mut ops = source.form_operators(form)?.with_inline_images(InlineImages::Collect);
@@ -131,20 +130,34 @@ fn moved_form_content(
             stage.push(&item?).map_err(crate::encryption::stream::from_io)?;
         }
         if !ops.damage().is_clean() {
-            return Err(Error::Unsupported(
-                "the form's content is damaged; refusing to move an image in a stream whose \
-                 operators cannot be read in full"
-                    .to_string(),
-            ));
+            return Err(damaged());
         }
         stage.finish().map_err(crate::encryption::stream::from_io)?;
     }
-    if content.len() > MAX_FORM_BYTES {
-        return Err(Error::Unsupported(format!(
-            "the form {path:?} is larger than {MAX_FORM_BYTES} bytes once its image is moved"
-        )));
+    Ok(content.bytes)
+}
+
+/// A form's copy, refused as soon as it passes [`MAX_FORM_BYTES`].
+struct Limited<'a> {
+    bytes: Vec<u8>,
+    path: &'a [String],
+}
+
+impl std::io::Write for Limited<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.bytes.len() + buf.len() > MAX_FORM_BYTES {
+            return Err(std::io::Error::other(Error::Unsupported(format!(
+                "the form {:?} is larger than {MAX_FORM_BYTES} bytes once its image is moved",
+                self.path
+            ))));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
     }
-    Ok(content)
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 fn number(object: &Object) -> Option<f32> {
@@ -359,9 +372,8 @@ impl Walker<'_, '_> {
                         .ctm;
                     let inner = match moved {
                         Some(mods) => {
-                            let content = moved_form_content(self.source, form, first, mods, &at)?;
-                            let operators = Operators::new(content.as_slice(), Mode::Full);
-                            Rc::new(draws(self.source, operators, resources, key.1)?)
+                            let moved = Moved::new(self.source.form_operators(form)?, Stage::new(mods, first));
+                            Rc::new(draws(self.source, moved, resources, key.1)?)
                         },
                         None => self.read(*key, resources)?,
                     };

@@ -384,6 +384,29 @@ fn a_form_drawn_many_times_is_read_once_and_the_walk_is_bounded() {
     assert!(matches!(reduced, Err(crate::error::Error::ResourceLimit(_))), "{:?}", reduced.map(|e| e.len()));
 }
 
+/// Listing the images of a page whose image was moved reads its content as it
+/// goes: a page of megabytes is never written out whole. No Dart battery can
+/// see the memory a listing takes.
+#[test]
+fn listing_a_moved_page_holds_no_copy_of_its_content() {
+    let mut content = "0 0 m 1 1 l S\n".repeat(600_000);
+    content.push_str("q 100 0 0 50 10 20 cm /C Do Q\n");
+    let pdf = pdf_from_objects(&[
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec(),
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_vec(),
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] \
+          /Resources << /XObject << /C 5 0 R >> >> /Contents 4 0 R >>\nendobj\n"
+            .to_vec(),
+        stream_object(4, "", content.as_bytes()),
+        stream_object(5, "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", &[128]),
+    ]);
+    let mut editor = open_editor_from_bytes(&pdf, "form_images");
+    editor.set_image_bounds(0, "C", 200.0, 300.0, 40.0, 20.0).unwrap();
+    let (listed, grown) = super::filter_readers::thread_growth(|| editor.get_page_image_placements(0).unwrap());
+    assert_eq!(listed[0].bounds, [200.0, 300.0, 40.0, 20.0]);
+    assert!(grown < 4 * 1024 * 1024, "{grown} bytes for a page of {}", content.len());
+}
+
 /// Only draws made inside forms count: a page whose own content draws an image
 /// more times than the limit still lists them all.
 #[test]
