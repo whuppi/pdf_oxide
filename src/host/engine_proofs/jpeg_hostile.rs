@@ -9,7 +9,7 @@ use crate::extractors::images::extract_image_from_xobject_at;
 use crate::extractors::ImageData;
 use crate::host::images::dct::Jpeg;
 use crate::object::ObjectRef;
-use jpeg_encoder::{ColorType, Encoder};
+use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use std::io::{Cursor, Read};
 
 use super::support::{pdf_from_objects, stream_object};
@@ -40,6 +40,16 @@ fn encode(channels: usize, progressive: bool) -> Vec<u8> {
     out
 }
 
+/// The planes of [`picture`] stored as a JPEG's components with no colour
+/// conversion, at full chroma.
+fn stored_planes() -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut encoder = Encoder::new(&mut out, 95);
+    encoder.set_sampling_factor(SamplingFactor::R_4_4_4);
+    encoder.encode(&picture(3), W as u16, H as u16, ColorType::Ycbcr).unwrap();
+    out
+}
+
 /// The segments of a JPEG up to its first scan header, as `(marker, payload)`,
 /// and the offset of that header.
 fn segments(jpeg: &[u8]) -> (Vec<(u8, Vec<u8>)>, usize) {
@@ -60,6 +70,39 @@ fn marked(marker: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = vec![0xFF, marker];
     out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
     out.extend_from_slice(payload);
+    out
+}
+
+/// A three-component JPEG with its component ids renamed, its JFIF marker kept
+/// or dropped, and an Adobe marker of the given transform or none.
+pub(super) fn retagged(jpeg: &[u8], ids: [u8; 3], jfif: bool, adobe: Option<u8>) -> Vec<u8> {
+    let (head, scan) = segments(jpeg);
+    let mut out = vec![0xFF, 0xD8];
+    if jfif {
+        out.extend(marked(0xE0, b"JFIF\0\x01\x02\0\0\x01\0\x01\0\0"));
+    }
+    if let Some(transform) = adobe {
+        let mut payload = b"Adobe\0\x64\0\0\0\0".to_vec();
+        payload.push(transform);
+        out.extend(marked(0xEE, &payload));
+    }
+    for (marker, mut payload) in head {
+        match marker {
+            0xE0 | 0xEE => continue,
+            0xC0 | 0xC2 => {
+                for (i, id) in ids.iter().enumerate() {
+                    payload[6 + 3 * i] = *id;
+                }
+            },
+            _ => {},
+        }
+        out.extend(marked(marker, &payload));
+    }
+    let mut rest = jpeg[scan..].to_vec();
+    for (i, id) in ids.iter().enumerate() {
+        rest[5 + 2 * i] = *id;
+    }
+    out.extend(rest);
     out
 }
 
@@ -87,6 +130,45 @@ fn extracted(doc: &PdfDocument) -> crate::error::Result<Vec<u8>> {
     match image.data() {
         ImageData::Raw { pixels, .. } => Ok(pixels.clone()),
         other => panic!("not decoded: {other:?}"),
+    }
+}
+
+fn mean_difference(a: &[u8], b: &[u8]) -> (u8, f64) {
+    assert_eq!(a.len(), b.len());
+    let diffs = a.iter().zip(b).map(|(x, y)| x.abs_diff(*y));
+    let max = diffs.clone().max().unwrap_or(0);
+    (max, diffs.map(f64::from).sum::<f64>() / a.len() as f64)
+}
+
+/// The colour of a three-component JPEG is decided as libjpeg decides it, and a
+/// PDF's `/ColorTransform` speaks only where no marker does. A JPEG whose
+/// components are its R, G and B must come back as the planes it holds.
+#[test]
+fn the_colour_of_a_jpeg_is_decided_as_libjpeg_decides_it() {
+    let planes = picture(3);
+    let stored = stored_planes();
+    let transform_0 = "/DecodeParms << /ColorTransform 0 >>";
+    let kept = [
+        ("ids RGB, no marker", retagged(&stored, *b"RGB", false, None), ""),
+        ("ColorTransform 0", retagged(&stored, [1, 2, 3], false, None), transform_0),
+        ("Adobe transform 0", retagged(&stored, [1, 2, 3], false, Some(0)), ""),
+        ("Adobe transform 0, ids RGB", retagged(&stored, *b"RGB", false, Some(0)), ""),
+    ];
+    for (name, jpeg, parms) in &kept {
+        let got = extracted(&image_document(jpeg, "/DeviceRGB", parms)).unwrap();
+        let (largest, mean) = mean_difference(&got, &planes);
+        assert!(largest <= 8 && mean <= 1.5, "{name}: largest {largest}, mean {mean:.3}");
+    }
+    let converted = [
+        ("ids 123, no marker", retagged(&stored, [1, 2, 3], false, None), ""),
+        ("JFIF before the ids", retagged(&stored, *b"RGB", true, None), ""),
+        ("Adobe transform 1 before the ids", retagged(&stored, *b"RGB", false, Some(1)), ""),
+        ("JFIF before ColorTransform", retagged(&stored, [1, 2, 3], true, None), transform_0),
+    ];
+    for (name, jpeg, parms) in &converted {
+        let got = extracted(&image_document(jpeg, "/DeviceRGB", parms)).unwrap();
+        let (_, mean) = mean_difference(&got, &planes);
+        assert!(mean > 20.0, "{name}: read as RGB, mean {mean:.3}");
     }
 }
 

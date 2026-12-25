@@ -496,6 +496,7 @@ impl PdfImage {
         }
         let clamp = |v: u32| u16::try_from(v).unwrap_or(u16::MAX).max(1);
         let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(jpeg_data));
+        set_color_transform(&mut decoder, &jpeg_color_facts(jpeg_data.as_slice()));
         if decoder.read_info().is_err() {
             return self.to_dynamic_image();
         }
@@ -1312,7 +1313,7 @@ fn extract_image(
         } else {
             // The samples are the decoded raster, so their size and depth are
             // theirs, as for a reduced JPX decode.
-            let (pixels, format, decoded_w, decoded_h, decoded_through_decode) = decode_dct_stream(xobject, target)?;
+            let (pixels, format, decoded_w, decoded_h, decoded_through_decode) = decode_dct_stream(doc, xobject, target)?;
             jpx_decoded_dims = Some((decoded_w, decoded_h));
             stored_bpc = 8;
             if decoded_through_decode {
@@ -2348,6 +2349,7 @@ pub fn decode_cmyk_jpeg_to_rgb(jpeg_data: &[u8]) -> Result<Vec<u8>> {
 #[cfg(feature = "rendering")]
 pub(crate) fn decode_cmyk_jpeg_to_raw_cmyk(jpeg_data: &[u8]) -> Result<Vec<u8>> {
     let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(jpeg_data));
+    set_color_transform(&mut decoder, &jpeg_color_facts(jpeg_data));
     let cmyk = decoder
         .decode()
         .map_err(|e| Error::Decode(format!("Failed to decode CMYK JPEG: {}", e)))?;
@@ -2398,7 +2400,7 @@ pub(crate) fn decode_cmyk_jpeg_to_raw_cmyk(jpeg_data: &[u8]) -> Result<Vec<u8>> 
 /// transform 0 (plain CMYK) or 2 (YCCK). An explicit marker declaring anything
 /// else is taken at its word.
 fn cmyk_jpeg_samples_are_inverted(jpeg_data: &[u8]) -> bool {
-    matches!(scan_app14_color_transform(jpeg_data), None | Some(0) | Some(2))
+    matches!(jpeg_color_facts(jpeg_data).adobe, None | Some(0) | Some(2))
 }
 
 /// Like [`decode_cmyk_jpeg_to_rgb`] but applies the given ICC transform
@@ -2416,6 +2418,7 @@ pub fn decode_cmyk_jpeg_to_rgb_with_profile(
     transform: Option<&crate::color::Transform>,
 ) -> Result<Vec<u8>> {
     let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(jpeg_data));
+    set_color_transform(&mut decoder, &jpeg_color_facts(jpeg_data));
     let cmyk = decoder
         .decode()
         .map_err(|e| Error::Decode(format!("Failed to decode CMYK JPEG: {}", e)))?;
@@ -2456,45 +2459,6 @@ pub fn decode_cmyk_jpeg_to_rgb_with_profile(
         rgb.push(b);
     }
     Ok(rgb)
-}
-
-/// Walk the JPEG marker stream for an Adobe APP14 ("Adobe") segment and
-/// return its `color_transform` byte. The byte is 0 for plain CMYK
-/// (Photoshop), 1 for YCbCr (3-channel), 2 for YCCK (Adobe Illustrator).
-fn scan_app14_color_transform(jpeg_data: &[u8]) -> Option<u8> {
-    let mut i = 0;
-    while i + 1 < jpeg_data.len() {
-        if jpeg_data[i] != 0xFF {
-            i += 1;
-            continue;
-        }
-        let marker = jpeg_data[i + 1];
-        i += 2;
-        if marker == 0x00 || marker == 0xFF {
-            continue;
-        }
-        if matches!(marker, 0xD0..=0xD9) || marker == 0x01 {
-            continue;
-        }
-        if i + 1 >= jpeg_data.len() {
-            break;
-        }
-        let seg_len = u16::from_be_bytes([jpeg_data[i], jpeg_data[i + 1]]) as usize;
-        if seg_len < 2 || i + seg_len > jpeg_data.len() {
-            break;
-        }
-        if marker == 0xEE && seg_len >= 14 {
-            let payload = &jpeg_data[i + 2..i + seg_len];
-            if payload.len() >= 12 && payload.starts_with(b"Adobe") {
-                return Some(payload[11]);
-            }
-        }
-        if marker == 0xDA {
-            break;
-        }
-        i += seg_len;
-    }
-    None
 }
 
 fn save_jpeg_as_png(jpeg_data: &[u8], path: impl AsRef<Path>) -> Result<()> {
@@ -2826,12 +2790,20 @@ fn jpeg_file(xobject: &crate::object::Object) -> Result<Vec<u8>> {
 /// a pixel format this does not name, is an error: there is no file to fall
 /// back to.
 fn decode_dct_stream(
+    doc: Option<&crate::document::PdfDocument>,
     xobject: &crate::object::Object,
     painted: Option<(u32, u32)>,
 ) -> Result<(Vec<u8>, PixelFormat, u32, u32, bool)> {
     let clamp = |v: u32| u16::try_from(v).unwrap_or(u16::MAX).max(1);
-    let source = std::io::BufReader::with_capacity(64 * 1024, crate::decoders::stream::decoded_reader(xobject)?);
+    let header = || -> Result<_> {
+        Ok(std::io::BufReader::with_capacity(64 * 1024, crate::decoders::stream::decoded_reader(xobject)?))
+    };
+    let color_transform = dct_color_transform(doc, xobject.as_dict());
+    let mut facts = jpeg_color_facts(header()?);
+    facts.color_transform = color_transform;
+    let source = header()?;
     let mut decoder = jpeg_decoder::Decoder::new(source);
+    set_color_transform(&mut decoder, &facts);
     decoder
         .read_info()
         .map_err(|e| Error::Image(format!("Unreadable JPEG header: {e}")))?;
@@ -2844,10 +2816,7 @@ fn decode_dct_stream(
         jpeg_decoder::PixelFormat::CMYK32 => PixelFormat::CMYK,
         other => return Err(Error::Image(format!("JPEG pixel format {other:?} is not gray, RGB or CMYK"))),
     };
-    let inverted = format == PixelFormat::CMYK && {
-        let header = std::io::BufReader::with_capacity(64 * 1024, crate::decoders::stream::decoded_reader(xobject)?);
-        matches!(scan_app14_color_transform_stream(header), None | Some(0) | Some(2))
-    };
+    let inverted = format == PixelFormat::CMYK && matches!(facts.adobe, None | Some(0) | Some(2));
     let channels = match format {
         PixelFormat::Grayscale => 1,
         PixelFormat::RGB => 3,
@@ -2859,7 +2828,8 @@ fn decode_dct_stream(
     let by_rows = if format == PixelFormat::CMYK {
         None
     } else {
-        decode_dct_rows(xobject, painted.map(|(want_w, want_h)| (u32::from(clamp(want_w)), u32::from(clamp(want_h)))))?
+        let want = painted.map(|(want_w, want_h)| (u32::from(clamp(want_w)), u32::from(clamp(want_h))));
+        decode_dct_rows(xobject, want, color_transform)?
     };
     let (mut pixels, w, h) = match by_rows {
         Some((pixels, w, h)) => (pixels, w, h),
@@ -2907,11 +2877,12 @@ fn decode_dct_stream(
 fn decode_dct_rows(
     xobject: &crate::object::Object,
     want: Option<(u32, u32)>,
+    color_transform: Option<i64>,
 ) -> Result<Option<(Vec<u8>, u32, u32)>> {
     use crate::host::images::dct::Jpeg;
     let open = || crate::decoders::stream::decoded_reader(xobject);
     let jpeg = match Jpeg::read_with(&open) {
-        Ok(jpeg) if jpeg.has_pixels() => jpeg,
+        Ok(jpeg) if jpeg.has_pixels() => jpeg.with_color_transform(color_transform),
         Err(e @ Error::Io(_)) => return Err(e),
         _ => return Ok(None),
     };
@@ -2926,47 +2897,97 @@ fn decode_dct_rows(
 fn decode_dct_rows(
     _xobject: &crate::object::Object,
     _want: Option<(u32, u32)>,
+    _color_transform: Option<i64>,
 ) -> Result<Option<(Vec<u8>, u32, u32)>> {
     Ok(None)
 }
 
-/// [`scan_app14_color_transform`] over a stream: the marker segments up to the
-/// scan are walked, and only an APP14 segment is held (a segment is 64 KiB at
-/// most).
-fn scan_app14_color_transform_stream(mut reader: impl std::io::Read) -> Option<u8> {
+/// What a JPEG's headers up to its first scan say about its colour: the frame's
+/// component ids and the JFIF and Adobe markers. Only those two segments are
+/// held (a segment is 64 KiB at most); a stream cut short gives what it had.
+fn jpeg_color_facts(mut reader: impl std::io::Read) -> crate::host::images::JpegColorFacts {
     use std::io::Read;
     fn byte(reader: &mut impl std::io::Read) -> Option<u8> {
         let mut one = [0u8; 1];
         reader.read_exact(&mut one).ok().map(|()| one[0])
     }
-    loop {
-        if byte(&mut reader)? != 0xFF {
-            continue;
-        }
-        let marker = byte(&mut reader)?;
-        if marker == 0x00 || marker == 0xFF || matches!(marker, 0xD0..=0xD9) || marker == 0x01 {
-            continue;
-        }
-        if marker == 0xDA {
-            return None;
-        }
-        let length = usize::from(u16::from_be_bytes([byte(&mut reader)?, byte(&mut reader)?]));
-        if length < 2 {
-            return None;
-        }
-        let payload = length - 2;
-        if marker == 0xEE && length >= 14 {
-            let mut held = vec![0u8; payload];
-            reader.read_exact(&mut held).ok()?;
-            if held.starts_with(b"Adobe") {
-                return Some(held[11]);
+    let mut facts = crate::host::images::JpegColorFacts::default();
+    let mut walk = || -> Option<()> {
+        loop {
+            if byte(&mut reader)? != 0xFF {
+                continue;
             }
-        } else {
-            let skipped = std::io::copy(&mut reader.by_ref().take(payload as u64), &mut std::io::sink()).ok()?;
-            if skipped < payload as u64 {
+            let marker = byte(&mut reader)?;
+            if marker == 0x00 || marker == 0xFF || matches!(marker, 0xD0..=0xD9) || marker == 0x01 {
+                continue;
+            }
+            if marker == 0xDA {
+                return Some(());
+            }
+            let length = usize::from(u16::from_be_bytes([byte(&mut reader)?, byte(&mut reader)?]));
+            if length < 2 {
                 return None;
             }
+            let payload = length - 2;
+            let frame = matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC);
+            if frame || marker == 0xE0 || marker == 0xEE {
+                let mut held = vec![0u8; payload];
+                reader.read_exact(&mut held).ok()?;
+                if frame {
+                    facts.ids = held.get(6..).unwrap_or_default().chunks_exact(3).map(|c| c[0]).collect();
+                } else if marker == 0xE0 {
+                    facts.jfif |= held.starts_with(b"JFIF\0");
+                } else if held.len() >= 12 && held.starts_with(b"Adobe") {
+                    facts.adobe = Some(held[11]);
+                }
+            } else {
+                std::io::copy(&mut reader.by_ref().take(payload as u64), &mut std::io::sink()).ok()?;
+            }
         }
+    };
+    walk();
+    facts
+}
+
+/// Has `decoder` take the components as [`JpegColorFacts::color`] decides them:
+/// its own rule reads the ids before the JFIF marker and no `/ColorTransform`.
+///
+/// [`JpegColorFacts::color`]: crate::host::images::JpegColorFacts::color
+fn set_color_transform<R: std::io::Read>(
+    decoder: &mut jpeg_decoder::Decoder<R>,
+    facts: &crate::host::images::JpegColorFacts,
+) {
+    use crate::host::images::JpegColor;
+    use jpeg_decoder::ColorTransform;
+    if !matches!(facts.ids.len(), 1 | 3 | 4) {
+        return;
+    }
+    decoder.set_color_transform(match facts.color() {
+        JpegColor::Gray => ColorTransform::Grayscale,
+        JpegColor::Rgb => ColorTransform::RGB,
+        JpegColor::YCbCr => ColorTransform::YCbCr,
+        JpegColor::Cmyk => ColorTransform::CMYK,
+        JpegColor::Ycck => ColorTransform::YCCK,
+    });
+}
+
+/// The `/ColorTransform` of an image's `/DecodeParms` (ISO 32000-1 Table 13),
+/// which only the DCT filter reads.
+pub(crate) fn dct_color_transform(
+    doc: Option<&crate::document::PdfDocument>,
+    dict: Option<&std::collections::HashMap<String, crate::object::Object>>,
+) -> Option<i64> {
+    use crate::object::Object;
+    let of = |parms: &Object| -> Option<i64> {
+        let value = parms.as_dict()?.get("ColorTransform")?;
+        match (value, doc) {
+            (Object::Reference(_), Some(doc)) => doc.resolve_object(value).ok()?.as_integer(),
+            _ => value.as_integer(),
+        }
+    };
+    match resolved_decode_parms(doc, dict?.get("DecodeParms"))? {
+        Object::Array(entries) => entries.iter().find_map(of),
+        parms => of(&parms),
     }
 }
 // ── end pdf_manipulator patch ──

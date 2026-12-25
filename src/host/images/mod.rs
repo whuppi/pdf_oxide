@@ -28,6 +28,63 @@ pub(crate) fn limit(message: impl Into<String>) -> crate::error::Error {
 /// into memory. The Indexed image decode and the JBIG2 page bitmap both take it.
 pub(crate) const DECODED_IMAGE_LIMIT: usize = 256 * 1024 * 1024;
 
+/// The colour space a JPEG's components are stored in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JpegColor {
+    /// One component.
+    Gray,
+    /// Three components that are red, green and blue.
+    Rgb,
+    /// Three components that are luma and two chroma.
+    YCbCr,
+    /// Four components that are cyan, magenta, yellow and black.
+    Cmyk,
+    /// Four components: YCbCr of the colour inks, then black.
+    Ycck,
+}
+
+/// What a JPEG's headers say about its colour, plus the image dictionary's
+/// `/DecodeParms` `/ColorTransform`.
+#[derive(Default)]
+pub(crate) struct JpegColorFacts {
+    /// The frame's component ids, in order.
+    pub(crate) ids: Vec<u8>,
+    /// Whether an APP0 JFIF marker is present.
+    pub(crate) jfif: bool,
+    /// The colour transform byte of an APP14 Adobe marker.
+    pub(crate) adobe: Option<u8>,
+    /// The image dictionary's `/ColorTransform`.
+    pub(crate) color_transform: Option<i64>,
+}
+
+impl JpegColorFacts {
+    /// Decided as libjpeg-turbo decides it (`default_decompress_parms` in
+    /// `src/jdapimin.c`): for three components a JFIF marker means YCbCr; else
+    /// an Adobe marker decides, "case 0: JCS_RGB", "case 1: JCS_YCbCr", any
+    /// other transform YCbCr; else component ids 1, 2, 3 are YCbCr, ids 'R',
+    /// 'G', 'B' are RGB, and any other ids YCbCr. For four components an Adobe
+    /// transform of 0 is CMYK and any other is YCCK, and with no marker the
+    /// inks are CMYK. A PDF's `/ColorTransform` (ISO 32000-1 Table 13) speaks
+    /// only where no marker does.
+    pub(crate) fn color(&self) -> JpegColor {
+        match self.ids.len() {
+            1 => JpegColor::Gray,
+            4 => match (self.adobe, self.color_transform) {
+                (Some(0), _) => JpegColor::Cmyk,
+                (Some(_), _) | (None, Some(1)) => JpegColor::Ycck,
+                (None, _) => JpegColor::Cmyk,
+            },
+            _ => match (self.jfif, self.adobe, self.color_transform) {
+                (true, _, _) => JpegColor::YCbCr,
+                (false, Some(0), _) | (false, None, Some(0)) => JpegColor::Rgb,
+                (false, Some(_), _) => JpegColor::YCbCr,
+                (false, None, _) if self.ids == [b'R', b'G', b'B'] => JpegColor::Rgb,
+                (false, None, _) => JpegColor::YCbCr,
+            },
+        }
+    }
+}
+
 #[cfg(feature = "rendering")]
 pub mod bilevel;
 #[cfg(feature = "rendering")]

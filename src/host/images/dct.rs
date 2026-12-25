@@ -18,6 +18,7 @@ use std::io::{self, BufReader, Read, Write};
 use crate::cancel::CancelCheck;
 use crate::encryption::stream::from_io;
 use crate::error::{Error, Result};
+use crate::host::images::{JpegColor, JpegColorFacts};
 use std::num::Wrapping;
 use crate::object::StreamBody;
 
@@ -203,6 +204,10 @@ pub(crate) struct Jpeg {
     dc_quant: [u32; 4],
     /// The APP14 (Adobe) payload when the frame has one.
     app14: Option<Vec<u8>>,
+    /// Whether the stream has an APP0 JFIF marker.
+    jfif: bool,
+    /// The image dictionary's `/ColorTransform`, when the caller gave it.
+    color_transform: Option<i64>,
     scans: Vec<Scan>,
 }
 
@@ -327,6 +332,7 @@ impl Jpeg {
         let mut quant = Vec::new();
         let mut dc_quant = [0u32; 4];
         let mut app14 = None;
+        let mut jfif = false;
         let mut restart = 0u32;
         let mut scans = Vec::new();
         while let Some(m) = walk.marker()? {
@@ -405,6 +411,7 @@ impl Jpeg {
                     scans.push(parse_scan(&payload, frame, &dc_tables, &ac_tables, restart, walk.pos)?);
                     walk.skip_entropy()?;
                 },
+                0xE0 => jfif |= walk.segment()?.starts_with(b"JFIF\0"),
                 0xEE => {
                     let payload = walk.segment()?;
                     if payload.starts_with(b"Adobe") {
@@ -430,18 +437,32 @@ impl Jpeg {
             quant,
             dc_quant,
             app14,
+            jfif,
+            color_transform: None,
             scans,
         })
+    }
+
+    /// Takes the image dictionary's `/ColorTransform`, which speaks where no
+    /// marker of the stream says what its components are.
+    pub(crate) fn with_color_transform(mut self, color_transform: Option<i64>) -> Self {
+        self.color_transform = color_transform;
+        self
+    }
+
+    fn color(&self) -> JpegColor {
+        JpegColorFacts {
+            ids: self.frame.components.iter().map(|c| c.id).collect(),
+            jfif: self.jfif,
+            adobe: self.app14.as_ref().and_then(|p| p.get(11).copied()),
+            color_transform: self.color_transform,
+        }
+        .color()
     }
 
     /// The frame's `(width, height)`.
     pub(crate) fn size(&self) -> (u32, u32) {
         (self.frame.width, self.frame.height)
-    }
-
-    /// The Adobe APP14 colour transform: 0 none, 1 YCbCr, 2 YCCK.
-    fn transform(&self) -> Option<u8> {
-        self.app14.as_ref().and_then(|p| p.get(11).copied())
     }
 
     /// The stored sample values of a fill given as straight colour samples: the
@@ -466,13 +487,13 @@ impl Jpeg {
                 byte(128.0 + 0.5 * r - 0.418_688 * g - 0.081_312 * b),
             ]
         };
-        Ok(match (nc, self.transform()) {
+        Ok(match self.color() {
             // The decoder's YCbCr to RGB, read back: the fill's RGB, converted.
-            (3, t) if t != Some(0) => ycc(samples).to_vec(),
+            JpegColor::YCbCr => ycc(samples).to_vec(),
             // jpeg-decoder hands back the stored YCC's RGB and 255 - K, and the
             // extractor inverts all four: the RGB it reads is the inverse of the
             // fill's CMY, so the YCC is that inverse's YCC.
-            (4, Some(2)) => {
+            JpegColor::Ycck => {
                 let inverse: Vec<u32> = samples[..3].iter().map(|&s| 255 - s.min(255)).collect();
                 let [y, cb, cr] = ycc(&inverse);
                 vec![y, cb, cr, samples[3].min(255) as u8]
@@ -1046,8 +1067,21 @@ impl Jpeg {
     /// Annex K tables, one scan over every component.
     fn write_header(&self, out: &mut dyn Write) -> Result<()> {
         out.write_all(&[0xFF, 0xD8])?;
+        // The markers that decide what the components are go into the copy.
+        if self.jfif {
+            segment(out, 0xE0, b"JFIF\0\x01\x02\0\0\x01\0\x01\0\0")?;
+        }
         if let Some(app) = &self.app14 {
             segment(out, 0xEE, app)?;
+        } else if !self.jfif && self.color_transform.is_some() {
+            // The copy's dictionary keeps no `/DecodeParms`: what they said
+            // goes into an Adobe marker.
+            let transform = match self.color() {
+                JpegColor::YCbCr => 1,
+                JpegColor::Ycck => 2,
+                JpegColor::Gray | JpegColor::Rgb | JpegColor::Cmyk => 0,
+            };
+            segment(out, 0xEE, &[b'A', b'd', b'o', b'b', b'e', 0, 100, 0, 0, 0, 0, transform])?;
         }
         for q in &self.quant {
             segment(out, 0xDB, q)?;
@@ -1301,7 +1335,8 @@ impl Jpeg {
     /// row of coefficients is held at a time, whatever the number of scans, and
     /// the samples are the only raster. A chroma plane is widened to the pixels
     /// it covers the way `jpeg-decoder` does, and converted to RGB by its
-    /// fixed-point formula, so the samples are the ones it gives.
+    /// fixed-point formula. What the components are is decided by
+    /// [`JpegColorFacts::color`].
     pub(crate) fn samples<'a>(
         &'a self,
         open: &dyn Fn() -> Result<Box<dyn Read + 'a>>,
@@ -1370,7 +1405,7 @@ impl Jpeg {
                 natural_table
             })
             .collect();
-        let adobe_rgb = channels == 3 && self.transform() == Some(0);
+        let rgb = self.color() == JpegColor::Rgb;
         let mut line = vec![vec![0u8; sizes.iter().map(|s| s.0).max().unwrap_or(0) * f.hmax as usize]; channels];
         let mut tmp = vec![0f32; n * n];
         let mut coef = vec![0f32; n * n];
@@ -1386,7 +1421,7 @@ impl Jpeg {
                 for x in 0..out_w as usize {
                     if channels == 1 {
                         out[x] = line[0][x];
-                    } else if adobe_rgb {
+                    } else if rgb {
                         out[x * 3..x * 3 + 3].copy_from_slice(&[line[0][x], line[1][x], line[2][x]]);
                     } else {
                         let (r, g, b) = ycbcr_to_rgb(line[0][x], line[1][x], line[2][x]);
