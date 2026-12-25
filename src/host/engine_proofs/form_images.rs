@@ -443,18 +443,28 @@ fn listing_a_moved_page_holds_no_copy_of_its_content() {
     assert!(grown < 4 * 1024 * 1024, "{grown} bytes for a page of {}", content.len());
 }
 
-/// A redaction that rewrote the form leaves nothing to copy it from: the save
-/// refuses, and never draws the source's form again.
+/// A redaction that rewrites a form leaves nothing to copy a moved image from,
+/// so the call that would make the pair is refused, in either order, and the
+/// editor still saves with the first edit alone.
 #[test]
-fn a_move_inside_a_form_the_redaction_rewrote_is_refused() {
+fn a_move_inside_a_form_the_redaction_rewrites_is_refused_at_the_call() {
+    let area = [300.0, 400.0, 310.0, 410.0];
+    let refused = |r: crate::error::Result<()>| matches!(r, Err(crate::error::Error::Unsupported(_)));
+    let to = [200.0, 300.0, 40.0, 20.0];
+
     let mut editor = open_editor_from_bytes(&page_and_form_images(), "form_images");
-    editor.add_redaction(0, [300.0, 400.0, 310.0, 410.0], None).unwrap();
-    editor
-        .apply_redactions_destructive(crate::redaction::RedactionOptions::default())
-        .unwrap();
-    editor.set_nested_image_bounds(0, &path(&["Fm1"]), "Im1", [200.0, 300.0, 40.0, 20.0]).unwrap();
-    let refused = editor.save_to_bytes();
-    assert!(matches!(refused, Err(crate::error::Error::Unsupported(_))), "{:?}", refused.map(|b| b.len()));
+    editor.add_redaction(0, area, None).unwrap();
+    editor.apply_redactions_destructive(crate::redaction::RedactionOptions::default()).unwrap();
+    assert!(refused(editor.set_nested_image_bounds(0, &path(&["Fm1"]), "Im1", to)));
+    editor.save_to_bytes().unwrap();
+
+    let mut editor = open_editor_from_bytes(&page_and_form_images(), "form_images");
+    editor.set_nested_image_bounds(0, &path(&["Fm1"]), "Im1", to).unwrap();
+    editor.add_redaction(0, area, None).unwrap();
+    let applied = editor.apply_redactions_destructive(crate::redaction::RedactionOptions::default());
+    assert!(refused(applied.map(|_| ())));
+    let mut saved = reopened(&mut editor);
+    assert!(seen(&mut saved, 0).iter().any(|s| s.1 == "Im1" && s.2 == to));
 }
 
 /// A redacted page keeps a move inside a form too.

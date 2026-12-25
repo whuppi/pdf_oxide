@@ -12477,6 +12477,9 @@ impl DocumentEditor {
             cancel.check()?;
             let rs = self.page_redaction_regions(src, &[])?;
             let plan = self.plan_destruction(src, &rs, &opts, cancel)?;
+            if let Some(plan) = &plan {
+                self.refuse_redacting_moved_forms(src, &plan.page.scope)?;
+            }
             planned.push((src, plan));
         }
 
@@ -12748,6 +12751,9 @@ impl DocumentEditor {
             rs.push(RedactionRegion::from_rect(r[0], r[1], r[2], r[3], fill));
         }
         let plan = self.plan_destruction(src, &rs, opts, cancel)?;
+        if let Some(plan) = &plan {
+                self.refuse_redacting_moved_forms(src, &plan.page.scope)?;
+            }
         let report = self.record_destruction(src, plan);
         self.edit.record_edit();
         Ok(report)

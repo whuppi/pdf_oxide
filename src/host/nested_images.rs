@@ -280,6 +280,12 @@ impl DocumentEditor {
         }
         let (source_page, _) = self.source_page(page, "editing an image")?;
         let walked = walk(&self.source, source_page)?;
+        if let (Some(page), Some(first)) = (self.redacted_pages.get(&source_page), path.first()) {
+            let form = walked.forms.get(std::slice::from_ref(first)).map(|entry| entry.form);
+            if form.is_some_and(|form| page.scope.forms.iter().any(|copy| copy.source == form)) {
+                return Err(rewritten(first));
+            }
+        }
         if !walked.placements.iter().any(|p| p.path == path && p.name == name) {
             return Err(Error::InvalidOperation(format!(
                 "page {page} draws no image {name:?} through the forms {path:?}"
@@ -414,6 +420,30 @@ impl DocumentEditor {
         Ok(Object::Dictionary(resources))
     }
 
+    /// Refuses a redaction of source page `source_page`, planned as `scope`,
+    /// that rewrites a form whose image is moved: the save would have no copy
+    /// to draw that does not bring back what was removed.
+    pub(crate) fn refuse_redacting_moved_forms(
+        &self,
+        source_page: usize,
+        scope: &crate::redaction::transform::Scope,
+    ) -> Result<()> {
+        let Some(edits) = self.nested_image_edits.get(&source_page) else {
+            return Ok(());
+        };
+        let page_ref = self.source.get_page_ref(source_page)?;
+        let resources = inherited_resources(&self.source, page_ref)?.unwrap_or_default();
+        let forms = resources.get("XObject").and_then(|x| xobject_dict(&self.source, x)).unwrap_or_default();
+        for path in edits.copies.keys() {
+            let [first] = &path[..] else { continue };
+            let form = forms.get(first).and_then(Object::as_reference);
+            if form.is_some_and(|form| scope.forms.iter().any(|copy| copy.source == form)) {
+                return Err(rewritten(first));
+            }
+        }
+        Ok(())
+    }
+
     /// The object `r` as the editor has it: staged, else the source's.
     fn staged_or_loaded(&self, r: ObjectRef) -> Result<Object> {
         match self.modified_objects.get(&r.id) {
@@ -459,6 +489,13 @@ impl DocumentEditor {
         self.source
             .content_operators(source_page, page.get("Contents"), |r| self.staged_or_loaded(r))
     }
+}
+
+fn rewritten(form: &str) -> Error {
+    Error::Unsupported(format!(
+        "the redaction of this page rewrites the form {form:?}, whose image is moved: save one edit \
+         before making the other"
+    ))
 }
 
 /// The operators of a page's content.
