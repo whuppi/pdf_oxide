@@ -209,7 +209,14 @@ fn wire_ops() -> Vec<&'static str> {
     let arms = source.split("match edit_op {").nth(1).expect("the dispatch");
     let arms = arms.split("unknown editOp").next().expect("the last arm");
     arms.lines()
-        .filter_map(|line| line.strip_prefix("        \"")?.split("\" => {").next().filter(|_| line.contains("\" => {")))
+        .filter(|line| line.starts_with("        \""))
+        .map(|line| {
+            // An arm written any other way is one this scrape would miss.
+            line.strip_prefix("        \"")
+                .and_then(|arm| arm.strip_suffix("\" => {"))
+                .filter(|name| !name.contains('"'))
+                .unwrap_or_else(|| panic!("an arm this scrape cannot read: {line}"))
+        })
         .collect()
 }
 
@@ -267,6 +274,35 @@ fn flattens_page_by_page_save_what_one_flatten_saves() {
         save(&mut editor)
     };
     assert_eq!(apart, together);
+}
+
+/// The file [`rich`] saves after `flattens`, with no edit between them.
+fn saved_after(flattens: &[(bool, &[usize])]) -> Vec<u8> {
+    let mut editor = open_editor_from_bytes(&rich(), "flatten_reading");
+    for &(forms, pages) in flattens {
+        if forms {
+            dispatch::edit_flatten_forms(&mut editor, Some(pages)).expect("flattens");
+        } else {
+            dispatch::edit_flatten_annotations(&mut editor, Some(pages)).expect("flattens");
+        }
+    }
+    save(&mut editor)
+}
+
+/// The readings of two calls merge: with no edit between them, the save draws
+/// from both and writes what one call for both pages writes.
+#[test]
+fn flattens_with_no_edit_between_save_what_one_flatten_saves() {
+    assert_eq!(saved_after(&[(true, &[0]), (true, &[1])]), saved_after(&[(true, &[0, 1])]));
+}
+
+/// An annotation flatten draws the widgets of its pages too, so a form flatten
+/// of the same page adds nothing, whichever comes first.
+#[test]
+fn the_two_flattens_of_one_page_save_what_the_annotation_flatten_saves() {
+    let alone = saved_after(&[(false, &[0])]);
+    assert_eq!(saved_after(&[(false, &[0]), (true, &[0])]), alone);
+    assert_eq!(saved_after(&[(true, &[0]), (false, &[0])]), alone);
 }
 
 /// `pages` pages of one annotation each, flattened a page at a time: the

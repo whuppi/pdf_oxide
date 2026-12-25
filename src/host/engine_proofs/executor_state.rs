@@ -89,10 +89,8 @@ fn fonts_that_load_fonts_render_and_extract_inside_a_lane() {
     }
 }
 
-/// Configuring the fonts twice keeps the second env, and the form-flatten
-/// lookup reads it. No Dart battery can observe this: the router replays one
-/// configuration to every lane, and which fonts a lane holds shows only in the
-/// font the engine embeds, which a form fixture would have to render to tell.
+/// No Dart battery can observe it: an idle executor's memory is not the
+/// caller's to read.
 #[test]
 fn an_executor_that_is_reset_keeps_nothing_of_its_fonts() {
     use crate::host::font_env::{self, FontEnv, StandardFaces};
@@ -107,6 +105,10 @@ fn an_executor_that_is_reset_keeps_nothing_of_its_fonts() {
     assert_eq!(Arc::strong_count(&held), 1, "the dropped executor's fonts are still held");
 }
 
+/// Configuring the fonts twice keeps the second env, and the form-flatten
+/// lookup reads it. No Dart battery can observe this: the router replays one
+/// configuration to every lane, and which fonts a lane holds shows only in the
+/// font the engine embeds, which a form fixture would have to render to tell.
 #[test]
 fn a_font_env_installed_twice_is_the_second() {
     use crate::host::font_env::{self, FontEnv, StandardFaces};
