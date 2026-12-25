@@ -95,6 +95,26 @@ fn a_jpeg_frame_past_the_limit_is_refused() {
 }
 
 /// No Dart battery sees it: the raster it refuses is past a gigabyte.
+#[cfg(feature = "rendering")]
+#[test]
+fn a_cmyk_jpeg_frame_past_the_limit_is_refused() {
+    let mut jpeg = Vec::new();
+    jpeg_encoder::Encoder::new(&mut jpeg, 80)
+        .encode(&[128; 8 * 8 * 4], 8, 8, jpeg_encoder::ColorType::Cmyk)
+        .expect("encodes");
+    let sof = jpeg.windows(2).position(|w| w == [0xFF, 0xC0]).expect("a baseline frame");
+    for at in [sof + 5, sof + 7] {
+        jpeg[at..at + 2].copy_from_slice(&16_385u16.to_be_bytes());
+    }
+    // The scan is left out: a decoder that allocates and then reads finds no data.
+    let sos = jpeg.windows(2).position(|w| w == [0xFF, 0xDA]).expect("a scan");
+    jpeg.truncate(sos + 16);
+    refused(crate::extractors::images::decode_cmyk_jpeg_to_rgb(&jpeg), "CMYK to RGB");
+    refused(crate::extractors::images::decode_cmyk_jpeg_to_raw_cmyk(&jpeg), "CMYK samples");
+    refused(crate::extractors::images::decode_cmyk_jpeg_to_rgb_with_profile(&jpeg, None), "CMYK with a profile");
+}
+
+/// No Dart battery sees it: the raster it refuses is past a gigabyte.
 #[cfg(all(feature = "rendering", feature = "jpeg2000"))]
 #[test]
 fn a_jpx_frame_past_the_limit_is_refused() {

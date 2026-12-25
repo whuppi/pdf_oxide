@@ -2370,8 +2370,8 @@ pub(crate) fn decode_cmyk_jpeg_to_raw_cmyk(jpeg_data: &[u8]) -> Result<Vec<u8>> 
         .info()
         .ok_or_else(|| Error::Decode("JPEG info unavailable".to_string()))?;
 
-    let pixel_count = (info.width as usize) * (info.height as usize);
-    let expected = pixel_count * 4;
+    let expected = crate::host::images::within_limit(info.width.into(), info.height.into(), 4)?;
+    let pixel_count = expected / 4;
     if cmyk.len() < expected {
         return Err(Error::Decode(format!(
             "CMYK JPEG decoded {} bytes, expected {}",
@@ -2441,8 +2441,8 @@ pub fn decode_cmyk_jpeg_to_rgb_with_profile(
         .info()
         .ok_or_else(|| Error::Decode("JPEG info unavailable".to_string()))?;
 
-    let pixel_count = (info.width as usize) * (info.height as usize);
-    let expected = pixel_count * 4;
+    let expected = crate::host::images::within_limit(info.width.into(), info.height.into(), 4)?;
+    let pixel_count = expected / 4;
     if cmyk.len() < expected {
         return Err(Error::Decode(format!(
             "CMYK JPEG decoded {} bytes, expected {}",
@@ -2532,7 +2532,8 @@ fn check_jpeg_frame(jpeg_data: &[u8]) -> Result<()> {
         jpeg_decoder::PixelFormat::RGB24 => 3,
         jpeg_decoder::PixelFormat::CMYK32 => 4,
     };
-    crate::host::images::within_limit(info.width.into(), info.height.into(), bytes)
+    crate::host::images::within_limit(info.width.into(), info.height.into(), bytes)?;
+    Ok(())
 }
 // ── end pdf_manipulator patch ──
 
@@ -2915,7 +2916,7 @@ fn decode_dct_stream(
         None => {
             let (w, h) = scaled;
             let mut pixels = decoder.decode().map_err(|e| Error::Decode(format!("Failed to decode JPEG: {e}")))?;
-            let expected = usize::from(w) * usize::from(h) * channels;
+            let expected = crate::host::images::within_limit(w.into(), h.into(), channels as u64)?;
             if pixels.len() < expected {
                 return Err(Error::Decode(format!("JPEG decoded {} bytes, expected {}", pixels.len(), expected)));
             }
