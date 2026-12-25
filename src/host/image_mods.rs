@@ -2,11 +2,11 @@
 //! a page and the stream the save writes, and moves the images the caller
 //! named.
 //!
-//! The stage holds the last `cm` since the last `q`. When the next operator is
-//! a `Do` of a modified image it writes that `cm` adjusted (or one of its own
-//! when none preceded); any other operator writes it unchanged first. It holds
-//! one matrix and the matrix stack, never the content, and every error goes
-//! to the save.
+//! The stage holds the last `cm` since the last operator. A `Do` of a modified
+//! image is wrapped in `q`, a `cm` that draws it where asked, and `Q`, and the
+//! held `cm` follows, so nothing after the draw moves. Every other operator is
+//! written as it was read. It holds one matrix and the matrix stack, never the
+//! content, and every error goes to the save.
 
 use super::ImageModification;
 use crate::content::operators::Operator;
@@ -40,14 +40,9 @@ fn inverse(m: M) -> Option<M> {
     Some([a, b, c, d, -(m[4] * a + m[5] * c), -(m[4] * b + m[5] * d)])
 }
 
-/// The matrix that places an image where `modification` wants it, in page
-/// space: `inner` is the last `cm` before the `Do` (the identity when none)
-/// and `ctm` the matrix in force before it. The modification is made on the
-/// composed matrix, then mapped back through the enclosing transform; a
-/// singular enclosing transform (nothing visible anyway) edits `inner`
-/// directly.
-fn adjusted(inner: M, ctm: M, modification: &ImageModification) -> M {
-    let composed = mul(inner, ctm);
+/// The matrix that places an image where `modification` wants it: the
+/// modification is made on `composed`, the matrix in force at its `Do`.
+fn wanted(composed: M, modification: &ImageModification) -> M {
     let mut wanted = composed;
     if let Some(width) = modification.width {
         let len = (composed[0] * composed[0] + composed[1] * composed[1]).sqrt();
@@ -69,17 +64,7 @@ fn adjusted(inner: M, ctm: M, modification: &ImageModification) -> M {
     if let Some(y) = modification.y {
         wanted[5] = y;
     }
-    match inverse(ctm) {
-        Some(inv) => mul(wanted, inv),
-        None => [
-            modification.width.unwrap_or(inner[0]),
-            inner[1],
-            inner[2],
-            modification.height.unwrap_or(inner[3]),
-            modification.x.unwrap_or(inner[4]),
-            modification.y.unwrap_or(inner[5]),
-        ],
-    }
+    wanted
 }
 
 /// The stage. It is a [`Write`] over operator-aligned chunks (the redaction
@@ -129,18 +114,25 @@ impl<'a, W: Write> ImageModStage<'a, W> {
                 self.flush_held()?;
                 self.held = Some([*a, *b, *c, *d, *e, *f]);
             },
+            // Only the draw is moved: the content's own operators stay, and
+            // a `q` ... `Q` of its own keeps the move from what follows.
             Operator::Do { name } if self.mods.contains_key(name.as_str()) => {
-                let inner = self.held.take().unwrap_or(IDENTITY);
-                let placed = adjusted(inner, self.ctm, &self.mods[name.as_str()]);
-                self.out.write_all(
-                    format!(
-                        "{:.6} {:.6} {:.6} {:.6} {:.6} {:.6} cm\n",
-                        placed[0], placed[1], placed[2], placed[3], placed[4], placed[5]
-                    )
-                    .as_bytes(),
-                )?;
-                self.ctm = mul(placed, self.ctm);
+                // The `cm` right before the `Do` belongs to the draw: the
+                // moved draw replaces it, and it is written after the `Q` for
+                // whatever follows.
+                let composed = self.held.map_or(self.ctm, |held| mul(held, self.ctm));
+                let wanted = wanted(composed, &self.mods[name.as_str()]);
+                let Some(back) = inverse(self.ctm) else {
+                    return Err(io::Error::other(crate::error::Error::Unsupported(format!(
+                        "the image {name:?} is drawn with a matrix that has no inverse, so it cannot be moved"
+                    ))));
+                };
+                let [a, b, c, d, e, f] = mul(wanted, back);
+                self.out
+                    .write_all(format!("q\n{a:.6} {b:.6} {c:.6} {d:.6} {e:.6} {f:.6} cm\n").as_bytes())?;
                 self.emit(op)?;
+                self.out.write_all(b"Q\n")?;
+                self.flush_held()?;
             },
             other => {
                 self.flush_held()?;

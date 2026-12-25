@@ -13334,7 +13334,7 @@ impl DocumentEditor {
         let mut stride = crate::cancel::Stride::job();
         for item in ops.by_ref() {
             stride.tick()?;
-            stage.push(&item?)?;
+            stage.push(&item?).map_err(crate::encryption::stream::from_io)?;
         }
         if !ops.damage().is_clean() {
             return Err(Error::Unsupported(
@@ -13343,7 +13343,7 @@ impl DocumentEditor {
                     .to_string(),
             ));
         }
-        stage.finish()?;
+        stage.finish().map_err(crate::encryption::stream::from_io)?;
         Ok(())
     }
 
@@ -13358,7 +13358,7 @@ impl DocumentEditor {
         let mut output = Vec::new();
         let mut stage = image_mods::ImageModStage::new(modifications, &mut output);
         for item in crate::host::content::Operators::new(content_data, crate::host::content::Mode::Full) {
-            stage.push(&item?)?;
+            stage.push(&item?).map_err(crate::encryption::stream::from_io)?;
         }
         stage.finish()?;
         drop(stage);

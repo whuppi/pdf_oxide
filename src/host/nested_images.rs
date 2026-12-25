@@ -127,7 +127,7 @@ fn moved_form_content(
         let mut stride = crate::cancel::Stride::job();
         for item in ops.by_ref() {
             stride.tick()?;
-            stage.push(&item?)?;
+            stage.push(&item?).map_err(crate::encryption::stream::from_io)?;
         }
         if !ops.damage().is_clean() {
             return Err(Error::Unsupported(
@@ -136,7 +136,7 @@ fn moved_form_content(
                     .to_string(),
             ));
         }
-        stage.finish()?;
+        stage.finish().map_err(crate::encryption::stream::from_io)?;
     }
     if content.len() > MAX_FORM_BYTES {
         return Err(Error::Unsupported(format!(
