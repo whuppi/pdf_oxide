@@ -2470,6 +2470,9 @@ pub struct TextExtractor<'doc> {
     /// The running job's check, polled as the operators of a form are read.
     cancel: crate::cancel::CancelCheck,
     // ── end pdf_manipulator patch ──
+    // ── pdf_manipulator patch: a search's spans carry the gap a space stands for ──
+    true_space_widths: bool,
+    // ── end pdf_manipulator patch ──
     /// Configuration for text extraction heuristics
     config: TextExtractionConfig,
     /// Configuration for span merging behavior
@@ -2683,6 +2686,7 @@ impl<'doc> TextExtractor<'doc> {
             // ── end pdf_manipulator patch ──
             config,
             merging_config: SpanMergingConfig::default(),
+            true_space_widths: false,
             current_mcid: None,
             mc_actualtext_mcids: HashSet::new(),
             extract_spans: true,      // Default to span mode (PDF spec compliant)
@@ -2772,6 +2776,12 @@ impl<'doc> TextExtractor<'doc> {
     /// Polls `cancel` as the operators of every form the page draws are read.
     pub fn set_cancel(&mut self, cancel: &crate::cancel::CancelCheck) {
         self.cancel = cancel.clone();
+    }
+
+    /// Makes the space a merged run ends on take the gap up to the run after
+    /// it, so the advances add up to where each glyph stands.
+    pub(crate) fn set_true_space_widths(&mut self, on: bool) {
+        self.true_space_widths = on;
     }
     // ── end pdf_manipulator patch ──
 
@@ -5552,6 +5562,20 @@ impl<'doc> TextExtractor<'doc> {
                         .char_widths
                         .resize(current_chars_before + separator_count, sep_width);
                 }
+                // ── pdf_manipulator patch: for search, the space before a gap takes the whole of it ──
+                // A space's own advance is often less than the gap to the next
+                // glyph (a TJ offset draws a quarter em, a justified line
+                // spreads its words): left out, every later glyph of the run
+                // would stand short of where it is drawn.
+                else if self.true_space_widths && current.text[..text_len_before].ends_with(' ') {
+                    let gap = span.bbox.x - current_end_x;
+                    if gap.is_finite() && gap > 0.0 {
+                        if let Some(width) = current.char_widths.last_mut() {
+                            *width += gap;
+                        }
+                    }
+                }
+                // ── end pdf_manipulator patch ──
                 // 3. Append the merged-in span's widths, normalized the same
                 //    way at its position.
                 if span.char_widths.is_empty() && span_char_count > 0 {
@@ -6058,6 +6082,18 @@ impl<'doc> TextExtractor<'doc> {
                                 // Same line, same transform, forward along the
                                 // run → carry the visual extent forward.
                                 Some(along) => {
+                                    // ── pdf_manipulator patch: for search, the glyph before a seam takes the gap ──
+                                    // The pen stands `along` the run, which the
+                                    // advances so far may stop short of.
+                                    if self.true_space_widths && buffer.wmode == 0 {
+                                        let scale = buffer.start_matrix.a.hypot(buffer.start_matrix.b);
+                                        let short = along / scale.max(f32::EPSILON)
+                                            - buffer.char_widths.iter().sum::<f32>();
+                                        if let Some(last) = buffer.char_widths.last_mut() {
+                                            *last += short.max(0.0);
+                                        }
+                                    }
+                                    // ── end pdf_manipulator patch ──
                                     buffer.accumulated_width = along;
                                     true
                                 },

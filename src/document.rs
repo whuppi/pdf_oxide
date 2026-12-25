@@ -9438,6 +9438,24 @@ impl PdfDocument {
             }
     }
 
+    // ── pdf_manipulator patch: search joins the runs the page text joins ──
+    /// Whether the page's text reads `current` straight on after `prev`: two
+    /// upright runs on one line that touch, between which no space is drawn.
+    pub(crate) fn runs_join(prev: &TextSpan, current: &TextSpan) -> bool {
+        /// The most two runs of different fonts stand apart without a space.
+        const TOUCH: f32 = 0.5;
+        let gap = current.bbox.x - (prev.bbox.x + prev.bbox.width);
+        let fs = current.font_size.max(prev.font_size).max(1.0);
+        prev.rotation_degrees == 0.0
+            && current.rotation_degrees == 0.0
+            && (prev.bbox.y - current.bbox.y).abs() <= Self::same_line_threshold(prev, current)
+            && gap <= TOUCH
+            && gap > -fs
+            && !current.text.starts_with(' ')
+            && !Self::should_insert_space(prev, current)
+    }
+    // ── end pdf_manipulator patch ──
+
     /// # Returns
     /// `true` if a space should be inserted between the spans
     fn should_insert_space(prev: &TextSpan, current: &TextSpan) -> bool {
@@ -13749,12 +13767,26 @@ impl PdfDocument {
             return Ok(std::sync::Arc::clone(cached));
         }
         // ── pdf_manipulator patch: the page's operators poll the cancel check ──
-        let mut spans = self.extract_spans_cancellable(page_index, cancel)?;
+        // A hit is cut where its glyphs stand, so these spans are not the ones
+        // the page's text is made from.
+        let raw = self.extract_spans_with_widths(
+            page_index,
+            crate::extractors::TextExtractionConfig::default(),
+            HashSet::new(),
+            HashSet::new(),
+            true,
+            cancel,
+        )?;
+        let mut spans = self.postprocess_spans(page_index, raw, cancel)?;
+        cancel.check()?;
         // ── end pdf_manipulator patch ──
         // ── pdf_manipulator patch: the widgets' values are on the page, so a search reads them as the page's text does ──
         if !self.is_encrypted_unreadable() {
             spans.extend(self.extract_widget_spans(page_index));
         }
+        // ── end pdf_manipulator patch ──
+        // ── pdf_manipulator patch: a hit's boxes are in the page's user space, whatever its /Rotate ──
+        self.map_spans_out_of_rotated_frame(page_index, &mut spans);
         // ── end pdf_manipulator patch ──
         let index = std::sync::Arc::new(crate::search::SearchPageIndex::from_spans(&spans));
         self.search_index
@@ -13763,6 +13795,12 @@ impl PdfDocument {
             .put(page_index, std::sync::Arc::clone(&index));
             // ── end pdf_manipulator patch ──
         Ok(index)
+    }
+
+    /// The pages the document holds a search index of.
+    #[cfg(test)]
+    pub(crate) fn search_indexed_pages(&self) -> usize {
+        self.search_index.lock_or_recover().len()
     }
 
     /// Build the search index for every page up front.
@@ -13849,6 +13887,30 @@ impl PdfDocument {
         // would re-rotate the already-mapped rect (#806).
         s.page_rotation_applied = rot;
     }
+
+    // ── pdf_manipulator patch: the reading order's rotated frame is undone for search ──
+    /// Puts each span that [`map_span_into_rotated_frame`](Self::map_span_into_rotated_frame)
+    /// moved back into the page's user space.
+    fn map_spans_out_of_rotated_frame(
+        &self,
+        page_index: usize,
+        spans: &mut [crate::layout::TextSpan],
+    ) {
+        if spans.iter().all(|s| s.page_rotation_applied == 0) {
+            return;
+        }
+        let Ok((llx, lly, urx, ury)) = self.get_page_media_box(page_index) else {
+            return;
+        };
+        let (w, h) = (urx - llx, ury - lly);
+        for s in spans.iter_mut().filter(|s| s.page_rotation_applied != 0) {
+            let rot = s.page_rotation_applied;
+            let (shown_w, shown_h) = if rot == 180 { (w, h) } else { (h, w) };
+            Self::map_span_into_rotated_frame(s, 360 - rot, llx, lly, shown_w, shown_h);
+            s.page_rotation_applied = 0;
+        }
+    }
+    // ── end pdf_manipulator patch ──
 
     /// Order rotated runs that were segregated out of the horizontal reading
     /// flow. Spans drawn with a rotated text matrix (`rotation_degrees != 0`)
@@ -18443,6 +18505,30 @@ impl PdfDocument {
         cancel: &crate::cancel::CancelCheck,
         // ── end pdf_manipulator patch ──
     ) -> Result<Vec<crate::layout::TextSpan>> {
+        // ── pdf_manipulator patch: search reads the same spans with other space widths ──
+        self.extract_spans_with_widths(
+            page_index,
+            config,
+            excluded_layers,
+            excluded_inks,
+            false,
+            cancel,
+        )
+    }
+
+    /// [`extract_spans_impl`](Self::extract_spans_impl) where, with
+    /// `true_space_widths`, the space a run ends on takes the gap up to the run
+    /// merged after it, so each glyph stands at its own origin.
+    fn extract_spans_with_widths(
+        &self,
+        page_index: usize,
+        config: crate::extractors::TextExtractionConfig,
+        excluded_layers: HashSet<String>,
+        excluded_inks: HashSet<String>,
+        true_space_widths: bool,
+        cancel: &crate::cancel::CancelCheck,
+    ) -> Result<Vec<crate::layout::TextSpan>> {
+        // ── end pdf_manipulator patch ──
         if self.is_encrypted_unreadable() {
             log::warn!("PDF is encrypted and could not be decrypted; returning no spans");
             return Ok(Vec::new());
@@ -18476,6 +18562,7 @@ impl PdfDocument {
         let mut extractor = TextExtractor::with_config(config);
         // ── pdf_manipulator patch: the forms of the page are read under the job's cancel ──
         extractor.set_cancel(cancel);
+        extractor.set_true_space_widths(true_space_widths);
         // ── end pdf_manipulator patch ──
         // Stamp the page index so spans carry McidScope::Page(page_index)
         // by default; Form XObject Do invocations push their own scope

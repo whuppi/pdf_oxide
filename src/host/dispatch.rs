@@ -15,6 +15,7 @@
 use crate::document::PdfDocument;
 use crate::editor::DocumentEditor;
 use crate::error::{Error, Result};
+use crate::geometry::Rect;
 
 // ═══════════════════════════════════════════════════════════════════
 // Result types — typed structs returned by dispatch functions.
@@ -89,14 +90,10 @@ pub struct SearchHit {
     pub page: usize,
     /// Matched text.
     pub text: String,
-    /// Bounding box X origin in points.
-    pub x: f32,
-    /// Bounding box Y origin in points.
-    pub y: f32,
-    /// Bounding box width in points.
-    pub width: f32,
-    /// Bounding box height in points.
-    pub height: f32,
+    /// The box that holds every one of [`Self::rects`].
+    pub bbox: Rect,
+    /// One box for each line the match touches, in the page's user space.
+    pub rects: Vec<Rect>,
 }
 
 /// Result of a text search across pages.
@@ -393,17 +390,18 @@ impl Default for SearchMode {
     }
 }
 
-/// Search for text across the document, optionally filtered to one page.
+/// Search for text on `pages` in their order, or on every page of the
+/// document.
 pub fn search_text(
     doc: &mut PdfDocument,
     query: &str,
     mode: SearchMode,
-    page: Option<usize>,
+    pages: Option<&[usize]>,
     cancel: &crate::cancel::CancelCheck,
 ) -> Result<SearchResult> {
     #[cfg(not(feature = "extract"))]
     {
-        let _ = (doc, query, mode, page, cancel);
+        let _ = (doc, query, mode, pages, cancel);
         return Err(Error::Unsupported("extract support not enabled in this build".into()));
     }
     #[cfg(feature = "extract")]
@@ -413,30 +411,27 @@ pub fn search_text(
         if query.is_empty() {
             return Ok(SearchResult { hits: Vec::new() });
         }
-        // A regular expression that does not parse is the caller's mistake,
-        // not the document's.
-        if mode.regex {
-            if let Err(why) = regex::Regex::new(query) {
-                return Err(Error::InvalidOperation(format!(
-                    "search query {query:?} is not a valid regular expression: {why}"
-                )));
-            }
-        }
         let opts = SearchOptions::new()
             .with_literal(!mode.regex)
             .with_case_insensitive(!mode.case_sensitive)
             .with_whole_word(mode.whole_word);
-        let all_hits = TextSearcher::search_cancellable(doc, query, &opts, cancel)?;
-        let hits: Vec<SearchHit> = all_hits
+        let found = match pages {
+            Some(pages) => TextSearcher::search_pages_cancellable(
+                doc,
+                query,
+                &opts,
+                pages.iter().copied(),
+                cancel,
+            )?,
+            None => TextSearcher::search_cancellable(doc, query, &opts, cancel)?,
+        };
+        let hits: Vec<SearchHit> = found
             .into_iter()
-            .filter(|h| page.map_or(true, |p| h.page == p))
             .map(|h| SearchHit {
                 page: h.page,
                 text: h.text,
-                x: h.bbox.x,
-                y: h.bbox.y,
-                width: h.bbox.width,
-                height: h.bbox.height,
+                bbox: h.bbox,
+                rects: h.span_boxes,
             })
             .collect();
         Ok(SearchResult { hits })
