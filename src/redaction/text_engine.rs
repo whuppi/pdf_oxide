@@ -32,6 +32,7 @@ use std::collections::BTreeMap;
 // ── end pdf_manipulator patch ──
 use crate::content::graphics_state::{GraphicsState, GraphicsStateStack, Matrix};
 use crate::content::operators::{Operator, TextElement};
+use crate::fonts::ink::InkExtent;
 use crate::geometry::Rect;
 
 /// Glyph metrics + encoding for the fonts referenced by a content stream.
@@ -50,16 +51,11 @@ pub trait FontMetrics {
         0.001
     }
 
-    /// Whether [`Self::glyph_box`] is [`em_box`] for every code of `font`.
-    fn has_em_boxes(&self, _font: &str) -> bool {
-        true
-    }
-
     /// The box `code` may ink, in ems from its origin, when it advances
     /// `advance` ems. `None` when nothing bounds it. A superset is safe, a box
-    /// too small under-redacts.
+    /// too small under-redacts. It may not depend on what else a show shows.
     fn glyph_box(&self, _font: &str, _code: u32, advance: f32) -> Option<Rect> {
-        Some(em_box(advance))
+        Some(ink_box(InkExtent::EM, advance))
     }
 
     /// Split a show string into `(code, source_bytes)` pairs in order.
@@ -158,11 +154,9 @@ fn font_id(name: &str) -> u32 {
     h
 }
 
-/// The box a glyph of an ordinary font may ink, in ems: its advance, and an
-/// envelope of ascent and descent generous enough that no tall or low glyph
-/// escapes it.
-pub fn em_box(advance: f32) -> Rect {
-    Rect::from_points(advance.min(0.0), -0.30, advance.max(0.0), 1.0)
+/// The box of a glyph whose ink reaches `ink`, in ems: its advance across.
+pub fn ink_box(ink: InkExtent, advance: f32) -> Rect {
+    Rect::from_points(advance.min(0.0), ink.bottom, advance.max(0.0), ink.top)
 }
 
 /// The most ems a glyph of no stated width is taken to advance. Readers give
@@ -524,7 +518,6 @@ impl<'a> TextPass<'a> {
         }
         let id = font_id(font);
         let glyph_to_text = fonts.glyph_to_text(font);
-        let em_boxes = fonts.has_em_boxes(font);
         let decoded = fonts.decode(font, text);
         let mut glyphs: Vec<Glyph> = Vec::with_capacity(decoded.len());
         let state = self.stack.current_mut();
@@ -541,11 +534,7 @@ impl<'a> TextPass<'a> {
                     &tm,
                     &state.ctm,
                 );
-                let ink = if em_boxes {
-                    em_box(width * glyph_to_text)
-                } else {
-                    fonts.glyph_box(font, code, width * glyph_to_text)?
-                };
+                let ink = fonts.glyph_box(font, code, width * glyph_to_text)?;
                 let placed = super::classify::transform_bbox(&ink, &rendering);
                 if self.slack != 0.0 {
                     let rendering = text_rendering_matrix(

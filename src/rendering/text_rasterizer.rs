@@ -2235,6 +2235,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: HashMap::new(),
             wmode: 1,
             cid_vertical_metrics: None,

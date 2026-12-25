@@ -1,0 +1,388 @@
+//! How far a glyph's ink reaches above and below the baseline: the vertical box
+//! a redaction tests a glyph by, and the one a search hit is drawn with.
+//!
+//! The extent is the outline's, never the font's stated metrics. An ascent is
+//! the height of `d` or `H` and accented capitals ink a fifth of an em above
+//! it; a `/FontBBox` is the tallest glyph of the whole typeface, and a file may
+//! state either wrongly. The outline is what a reader draws.
+//!
+//! [`FontInfo::ink_of`] is one glyph's. [`FontInfo::glyph_band`], which a
+//! redaction uses, joins it with the ink of the font's basic letters, so a box
+//! over the top of a line takes `m` with `h`. It depends on the font and the
+//! code alone: however a producer cuts a line into shows, the same glyphs go.
+//!
+//! The outline cannot be read, and the extent is [`InkExtent::EM`], for
+//! - a font with no embedded program that is not one of the standard 14: what a
+//!   reader draws it with is not known;
+//! - an embedded Type 1 program (`/FontFile`), which no reader here outlines,
+//!   and any program that does not parse;
+//! - a code no rule leads from to a glyph of the program;
+//! - a Type 3 font, whose glyph procedures the redaction boxes itself.
+
+use super::font_dict::{glyph_name_to_unicode, standard_encoding_lookup, CIDToGIDMap, Encoding, FontInfo};
+use crate::fonts::unicode_decode::TextCharIter;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use ttf_parser::{Face, GlyphId};
+
+/// The most codes read to find the band of a font that has no basic letters. A
+/// font with more is taken to fill the em.
+const BAND_CODES: usize = 512;
+
+/// The lowest and highest ink, in ems from the baseline.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct InkExtent {
+    /// The lowest ink: below zero where a glyph descends.
+    pub bottom: f32,
+    /// The highest ink.
+    pub top: f32,
+}
+
+impl InkExtent {
+    /// What is taken where no outline can be read: an envelope generous enough
+    /// for the letters of any ordinary font.
+    pub const EM: Self = Self { bottom: -0.30, top: 1.0 };
+
+    const fn new(bottom: f32, top: f32) -> Self {
+        Self { bottom, top }
+    }
+
+    /// The extent that covers both.
+    #[must_use]
+    pub fn join(self, other: Self) -> Self {
+        Self { bottom: self.bottom.min(other.bottom), top: self.top.max(other.top) }
+    }
+
+    /// The ink of two runs together; a run that shows no glyph adds none.
+    pub(crate) fn joined(one: Option<Self>, other: Option<Self>) -> Option<Self> {
+        match (one, other) {
+            (Some(one), Some(other)) => Some(one.join(other)),
+            (one, other) => one.or(other),
+        }
+    }
+}
+
+impl Default for InkExtent {
+    fn default() -> Self {
+        Self::EM
+    }
+}
+
+/// The vertical metrics of a standard font a file names without embedding it.
+pub(crate) struct StandardVertical {
+    name: &'static str,
+    /// The AFM file's `Ascender`, or the top of its `FontBBox` where it has none.
+    pub ascent: f32,
+    /// The AFM file's `Descender`, or the bottom of its `FontBBox`.
+    pub descent: f32,
+    /// The ink of the printable ASCII characters.
+    ascii: InkExtent,
+    /// The ink of every character a PDF encoding can name.
+    all: InkExtent,
+}
+
+const fn standard(
+    name: &'static str,
+    (ascent, descent): (f32, f32),
+    (ascii_bottom, ascii_top): (f32, f32),
+    (bottom, top): (f32, f32),
+) -> StandardVertical {
+    StandardVertical {
+        name,
+        ascent,
+        descent,
+        ascii: InkExtent::new(ascii_bottom, ascii_top),
+        all: InkExtent::new(bottom, top),
+    }
+}
+
+/// The standard 14, from Adobe's Core 14 AFM files: the `Ascender` and
+/// `Descender` lines, the glyph boxes (`B`) of the printable ASCII characters,
+/// and the `FontBBox` line. A reader draws these fonts with Adobe's outlines or
+/// with a face of the same metrics, such as the bundled ones, so an extent is
+/// the larger of the two where they differ. Constants, since on the web a
+/// bundled face is a file to fetch, which reading text must not need.
+static STANDARD: [StandardVertical; 14] = [
+    standard("Courier", (0.629, -0.157), (-0.250, 0.750), (-0.250, 0.834)),
+    standard("Courier-Bold", (0.629, -0.157), (-0.250, 0.750), (-0.250, 0.834)),
+    standard("Courier-Oblique", (0.629, -0.157), (-0.250, 0.750), (-0.250, 0.834)),
+    standard("Courier-BoldOblique", (0.629, -0.157), (-0.250, 0.750), (-0.250, 0.834)),
+    standard("Helvetica", (0.718, -0.207), (-0.225, 0.775), (-0.225, 0.931)),
+    standard("Helvetica-Bold", (0.718, -0.207), (-0.225, 0.775), (-0.228, 0.962)),
+    standard("Helvetica-Oblique", (0.718, -0.207), (-0.225, 0.775), (-0.225, 0.931)),
+    standard("Helvetica-BoldOblique", (0.718, -0.207), (-0.225, 0.775), (-0.228, 0.962)),
+    standard("Times-Roman", (0.683, -0.217), (-0.218, 0.782), (-0.269, 0.898)),
+    standard("Times-Bold", (0.683, -0.217), (-0.222, 0.782), (-0.269, 0.935)),
+    standard("Times-Italic", (0.683, -0.217), (-0.217, 0.783), (-0.269, 0.883)),
+    standard("Times-BoldItalic", (0.683, -0.217), (-0.218, 0.782), (-0.269, 0.921)),
+    standard("Symbol", (1.010, -0.293), (-0.293, 1.010), (-0.293, 1.010)),
+    standard("ZapfDingbats", (0.820, -0.143), (-0.143, 0.820), (-0.143, 0.820)),
+];
+
+/// The vertical metrics of the standard font `base_font` names, its subset tag
+/// ignored.
+pub(crate) fn standard_vertical(base_font: &str) -> Option<&'static StandardVertical> {
+    let name = base_font.split_once('+').map_or(base_font, |(_, name)| name);
+    let name = if name == "HelveticaOblique" { "Helvetica-Oblique" } else { name };
+    STANDARD.iter().find(|font| font.name == name)
+}
+
+/// The extents a font has been asked for, each worked out once.
+#[derive(Debug, Default)]
+pub struct InkMemo {
+    /// By single-byte code.
+    simple: OnceLock<Box<[OnceLock<InkExtent>; 256]>>,
+    /// By CID.
+    composite: Mutex<HashMap<u16, InkExtent>>,
+    band: OnceLock<InkExtent>,
+    /// The file embeds a program that could not be loaded, so a standard name
+    /// says nothing of the outlines.
+    unread_program: bool,
+}
+
+impl InkMemo {
+    /// The memo of a font that embeds a program or not, and whose program was
+    /// loaded or not.
+    pub(crate) fn of(embeds: bool, loaded: bool) -> Self {
+        Self { unread_program: embeds && !loaded, ..Self::default() }
+    }
+}
+
+impl Clone for InkMemo {
+    fn clone(&self) -> Self {
+        Self { unread_program: self.unread_program, ..Self::default() }
+    }
+}
+
+impl FontInfo {
+    /// The ink of the glyph `code` shows.
+    pub(crate) fn ink_of(&self, code: u16) -> InkExtent {
+        match u8::try_from(code) {
+            Ok(byte) if self.subtype != "Type0" => {
+                let codes = self
+                    .ink
+                    .simple
+                    .get_or_init(|| Box::new([const { OnceLock::new() }; 256]));
+                *codes[usize::from(byte)].get_or_init(|| self.read_ink(code))
+            },
+            _ => {
+                use crate::cache::MutexExt;
+                if let Some(known) = self.ink.composite.lock_or_recover().get(&code) {
+                    return *known;
+                }
+                let ink = self.read_ink(code);
+                self.ink.composite.lock_or_recover().insert(code, ink);
+                ink
+            },
+        }
+    }
+
+    /// The vertical box a redaction tests the glyph `code` by: its own ink and
+    /// the band of the font's basic letters.
+    pub(crate) fn glyph_band(&self, code: u16) -> InkExtent {
+        self.ink_of(code).join(*self.ink.band.get_or_init(|| self.read_band()))
+    }
+
+    /// The ink of the string `text` as this font shows it, or `None` when it
+    /// shows no glyph.
+    pub(crate) fn ink_of_text(&self, text: &[u8]) -> Option<InkExtent> {
+        if self.subtype == "Type0" {
+            return ink_extent(self, TextCharIter::new(text, Some(self)).map(|(code, _)| code));
+        }
+        ink_extent(self, text.iter().map(|byte| u16::from(*byte)))
+    }
+
+    /// The character `code` shows, when it shows one alone.
+    fn one_char(&self, code: u16) -> Option<char> {
+        let text = self.char_to_unicode(u32::from(code))?;
+        let mut chars = text.chars();
+        chars.next().filter(|_| chars.next().is_none())
+    }
+
+    fn read_ink(&self, code: u16) -> InkExtent {
+        if self.subtype == "Type3" {
+            return InkExtent::EM;
+        }
+        if let Some(data) = &self.embedded_font_data {
+            return match self.outlines(data, code) {
+                Some(Some(ink)) => ink,
+                // A glyph with no outline inks nothing: it is told by the band.
+                Some(None) => *self.ink.band.get_or_init(|| self.read_band()),
+                None => InkExtent::EM,
+            };
+        }
+        if self.ink.unread_program {
+            return InkExtent::EM;
+        }
+        let Some(font) = standard_vertical(&self.base_font) else { return InkExtent::EM };
+        match self.one_char(code) {
+            Some(c) if c == ' ' || c.is_ascii_graphic() => font.ascii,
+            _ => font.all,
+        }
+    }
+
+    /// The ink of the ASCII letters the font has or, with none, of every glyph
+    /// its codes lead to.
+    fn read_band(&self) -> InkExtent {
+        if self.embedded_font_data.is_none() {
+            return match standard_vertical(&self.base_font) {
+                Some(font) if !self.ink.unread_program && self.subtype != "Type3" => font.ascii,
+                _ => InkExtent::EM,
+            };
+        }
+        let codes: Vec<u16> = if self.subtype == "Type0" {
+            let Some(cmap) = self.to_unicode.as_ref().and_then(|cmap| cmap.get()) else {
+                return InkExtent::EM;
+            };
+            cmap.mappings().into_iter().filter_map(|(code, _)| u16::try_from(code).ok()).collect()
+        } else {
+            (0..256).collect()
+        };
+        let Some(data) = &self.embedded_font_data else { return InkExtent::EM };
+        let joined = |codes: &mut dyn Iterator<Item = u16>| {
+            codes.filter_map(|code| self.outlines(data, code).flatten()).reduce(InkExtent::join)
+        };
+        let is_letter =
+            |code: &u16| self.one_char(*code).is_some_and(|c| c.is_ascii_alphabetic());
+        // A CMap may map any number of codes to one letter; an alphabet is
+        // enough of them.
+        if let Some(letters) = joined(&mut codes.iter().copied().filter(is_letter).take(BAND_CODES)) {
+            return letters;
+        }
+        if codes.len() > BAND_CODES {
+            return InkExtent::EM;
+        }
+        joined(&mut codes.iter().copied()).unwrap_or(InkExtent::EM)
+    }
+
+    /// The ink of every glyph of the program `data` a reader may draw for
+    /// `code`: readers follow different rules to the glyph, and the extent holds
+    /// whichever this one follows. `Some(None)` when those glyphs ink nothing,
+    /// `None` when no rule leads to a glyph.
+    fn outlines(&self, data: &[u8], code: u16) -> Option<Option<InkExtent>> {
+        let face = Face::parse(data, 0).ok()?;
+        let em = f32::from(face.units_per_em()).max(1.0);
+        let mut ink: Option<InkExtent> = None;
+        let mut found = false;
+        let mut seen: smallvec::SmallVec<[u16; 8]> = smallvec::SmallVec::new();
+        let mut draw = |glyph: Option<u16>| {
+            let Some(glyph) = glyph.filter(|glyph| *glyph != 0 && !seen.contains(glyph)) else { return };
+            seen.push(glyph);
+            if glyph >= face.number_of_glyphs() {
+                return;
+            }
+            found = true;
+            if let Some(bounds) = face.glyph_bounding_box(GlyphId(glyph)) {
+                let own = InkExtent::new(f32::from(bounds.y_min) / em, f32::from(bounds.y_max) / em);
+                ink = Some(ink.map_or(own, |ink| ink.join(own)));
+            }
+        };
+        let by_char = |c: char| face.glyph_index(c).map(|glyph| glyph.0);
+        if self.subtype == "Type0" {
+            draw(match (&self.cid_to_gid_map, &self.cff_cid_to_gid) {
+                (Some(map @ CIDToGIDMap::Explicit(_)), _) => Some(map.get_gid(code)),
+                (_, Some(map)) => map.get(&code).copied(),
+                _ => Some(code),
+            });
+            draw(self.one_char(code).and_then(by_char));
+        } else {
+            let byte = u8::try_from(code).ok()?;
+            for table in face.tables().cmap.into_iter().flat_map(|cmap| cmap.subtables) {
+                for c in [u32::from(code), 0xF000 | u32::from(code)] {
+                    draw(table.glyph_index(c).map(|glyph| glyph.0));
+                }
+            }
+            draw(self.one_char(code).and_then(by_char));
+            let encoded = match &self.encoding {
+                Encoding::Standard(name) => {
+                    standard_encoding_lookup(name, byte).and_then(|text| text.chars().next())
+                },
+                Encoding::Custom(map) => map.get(&byte).copied(),
+                Encoding::Identity => None,
+            };
+            draw(encoded.and_then(by_char));
+            if let Some(name) = self.diff_glyph_names.get(&byte) {
+                draw(face.glyph_index_by_name(name).map(|glyph| glyph.0));
+                draw(glyph_name_to_unicode(name).and_then(by_char));
+            }
+            draw(self.cff_gid_map.as_ref().and_then(|map| map.get(&byte)).copied());
+            if let Some(cff) = &face.tables().cff {
+                draw(cff.glyph_index(byte).map(|glyph| glyph.0));
+            }
+        }
+        found.then_some(ink)
+    }
+}
+
+/// The lowest and highest ink of the glyphs `codes` show in `font`, or `None`
+/// for no codes.
+pub(crate) fn ink_extent(font: &FontInfo, codes: impl Iterator<Item = u16>) -> Option<InkExtent> {
+    codes.map(|code| font.ink_of(code)).reduce(InkExtent::join)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Adobe's Core 14 AFM files, by face: `Ascender`, `Descender` (none in the
+    /// two symbol fonts), and the second and fourth numbers of `FontBBox`.
+    const AFM: [(&str, Option<(f32, f32)>, (f32, f32)); 14] = [
+        ("Courier", Some((629.0, -157.0)), (-250.0, 805.0)),
+        ("Courier-Bold", Some((629.0, -157.0)), (-250.0, 801.0)),
+        ("Courier-Oblique", Some((629.0, -157.0)), (-250.0, 805.0)),
+        ("Courier-BoldOblique", Some((629.0, -157.0)), (-250.0, 801.0)),
+        ("Helvetica", Some((718.0, -207.0)), (-225.0, 931.0)),
+        ("Helvetica-Bold", Some((718.0, -207.0)), (-228.0, 962.0)),
+        ("Helvetica-Oblique", Some((718.0, -207.0)), (-225.0, 931.0)),
+        ("Helvetica-BoldOblique", Some((718.0, -207.0)), (-228.0, 962.0)),
+        ("Times-Roman", Some((683.0, -217.0)), (-218.0, 898.0)),
+        ("Times-Bold", Some((683.0, -217.0)), (-218.0, 935.0)),
+        ("Times-Italic", Some((683.0, -217.0)), (-217.0, 883.0)),
+        ("Times-BoldItalic", Some((683.0, -217.0)), (-218.0, 921.0)),
+        ("Symbol", None, (-293.0, 1010.0)),
+        ("ZapfDingbats", None, (-143.0, 820.0)),
+    ];
+
+    #[test]
+    fn the_standard_fonts_have_the_vertical_metrics_of_their_afm_files() {
+        for (name, stated, (bottom, top)) in AFM {
+            let font = standard_vertical(name).unwrap();
+            let (ascent, descent) = stated.unwrap_or((top, bottom));
+            assert_eq!((font.ascent, font.descent), (ascent / 1000.0, descent / 1000.0), "{name}");
+            assert!(font.all.bottom <= bottom / 1000.0 && font.all.top >= top / 1000.0, "{name}");
+            assert!(font.ascii.join(font.all) == font.all, "{name}: ASCII reaches out of the box");
+        }
+    }
+
+    /// The bundled face that stands in for each font inks inside its extents,
+    /// over every character the PDF encodings name.
+    #[test]
+    fn the_bundled_faces_ink_inside_the_standard_extents() {
+        let mut outside = Vec::new();
+        for font in STANDARD.iter().filter(|font| font.name != "Symbol") {
+            let program = crate::host::font_embed::standard_text_face(font.name).unwrap();
+            let face = Face::parse(&program, 0).unwrap();
+            let em = f32::from(face.units_per_em());
+            let mut chars = std::collections::BTreeSet::new();
+            for encoding in ["WinAnsiEncoding", "MacRomanEncoding", "StandardEncoding"] {
+                for code in 0..=255 {
+                    chars.extend(standard_encoding_lookup(encoding, code).iter().flat_map(|s| s.chars()));
+                }
+            }
+            if font.name == "ZapfDingbats" {
+                chars = ('\u{2701}'..='\u{27BE}').collect();
+            }
+            for c in chars {
+                let Some(ink) = face.glyph_index(c).and_then(|glyph| face.glyph_bounding_box(glyph)) else {
+                    continue;
+                };
+                let ink = InkExtent::new(f32::from(ink.y_min) / em, f32::from(ink.y_max) / em);
+                let box_of = if c.is_ascii_graphic() { font.ascii } else { font.all };
+                if box_of.join(ink) != box_of {
+                    outside.push((font.name, c, ink));
+                }
+            }
+        }
+        assert!(outside.is_empty(), "{outside:?}");
+    }
+}

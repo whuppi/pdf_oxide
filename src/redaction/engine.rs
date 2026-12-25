@@ -127,13 +127,11 @@ impl FontMetrics for FontInfoMetrics {
             .map_or(0.001, |glyphs| glyphs.matrix.a)
     }
 
-    fn has_em_boxes(&self, font: &str) -> bool {
-        self.fonts.get(font).is_none_or(|font| font.type3.is_none())
-    }
-
     fn glyph_box(&self, font: &str, code: u32, advance: f32) -> Option<Rect> {
-        let Some(glyphs) = self.fonts.get(font).and_then(|font| font.type3.as_ref()) else {
-            return Some(super::text_engine::em_box(advance));
+        let font = self.fonts.get(font)?;
+        let Some(glyphs) = &font.type3 else {
+            let band = font.info.glyph_band(u16::try_from(code).ok()?);
+            return Some(super::text_engine::ink_box(band, advance));
         };
         let ink = super::classify::transform_bbox(&glyphs.glyph_box(code)?, &glyphs.matrix);
         Some(Rect::from_points(

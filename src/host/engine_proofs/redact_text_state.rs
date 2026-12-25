@@ -351,3 +351,17 @@ fn lines_after_a_rewritten_show_stay_where_they_were() {
         }
     }
 }
+
+/// A standard font without `/Widths` advances an accented letter as Adobe's
+/// metrics say: `Adieresis` is as wide as `A`, so the secret stands where it
+/// stands after ten `A`s.
+#[test]
+fn text_after_an_accented_letter_of_a_standard_font_is_placed() {
+    let font = vec![obj(
+        6,
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+    )];
+    let letters = "\\304".repeat(10);
+    let content = format!("BT /F3 12 Tf 1 0 0 1 20 150 Tm ({letters} SECRET PUBLIC) Tj ET\n");
+    assert_removed("accents", &page(&content, "", font), UNDER_LINE, "SECRET", "PUBLIC");
+}

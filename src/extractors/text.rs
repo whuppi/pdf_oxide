@@ -14,6 +14,7 @@ use crate::host::state_fonts::{is_state_font_key, state_font_key, state_fonts};
 use crate::error::Result;
 use crate::extract_log_debug;
 use crate::fonts::unicode_decode::{fallback_char_to_unicode, DecodePolicy, TextCharIter};
+use crate::fonts::ink::InkExtent;
 use crate::fonts::FontInfo;
 use crate::geometry::Rect;
 
@@ -2003,6 +2004,8 @@ struct TjBuffer {
     is_monospace: bool,
     /// Per-character advance widths in text-space units (before user_h_scale).
     char_widths: Vec<f32>,
+    /// The ink of the glyphs shown so far.
+    ink: Option<InkExtent>,
     /// Pre-computed user-space position (CTM applied to text matrix origin).
     /// Avoids two transform_point calls per flush.
     user_pos_x: f32,
@@ -2148,6 +2151,7 @@ impl TjBuffer {
             is_italic,
             is_monospace,
             char_widths: Vec::new(),
+            ink: None,
             user_pos_x: user_pos.x,
             user_pos_y: user_pos.y,
             user_h_scale,
@@ -2161,6 +2165,15 @@ impl TjBuffer {
             },
             render_mode: state.render_mode,
         }
+    }
+
+    /// Joins the ink of the glyphs `text` shows in `font`.
+    fn note_ink(&mut self, font: Option<&FontInfo>, text: &[u8]) {
+        let shown = match font {
+            Some(font) => font.ink_of_text(text),
+            None => Some(InkExtent::EM),
+        };
+        self.ink = InkExtent::joined(self.ink, shown);
     }
 
     /// Check if the buffer is empty.
@@ -5633,6 +5646,8 @@ impl<'doc> TextExtractor<'doc> {
                     current.text.len()
                 );
 
+                current.ink = InkExtent::joined(current.ink, span.ink);
+
                 // Put modified current back
                 // ── pdf_manipulator patch: the open span's character count and script are kept ──
                 current_chars = merged_char_count;
@@ -7991,6 +8006,7 @@ impl<'doc> TextExtractor<'doc> {
             rtl_draw_logical: false,
             mirrored: buffer.mirrored,
             page_rotation_applied: 0,
+            ink: Some(buffer.ink.unwrap_or_default()),
         };
         self.span_sequence_counter += 1;
 
@@ -8379,6 +8395,16 @@ impl<'doc> TextExtractor<'doc> {
             height,
         };
 
+        let ink = state
+            .font_name
+            .as_ref()
+            .and_then(|name| self.font_named(name))
+            .and_then(|font| {
+                let codes = cluster.iter().filter_map(|shown| u16::try_from(shown.code).ok());
+                crate::fonts::ink::ink_extent(&font, codes)
+            })
+            .unwrap_or_default();
+
         // Step 3: Convert characters to Unicode string
         // Use same decoding as existing code
         let mut unicode_text = if let Some(font_name) = state.font_name.as_ref() {
@@ -8540,6 +8566,7 @@ impl<'doc> TextExtractor<'doc> {
             rtl_draw_logical: false,
             mirrored: run_is_mirrored(&state.ctm.multiply(&state.text_matrix)),
             page_rotation_applied: 0,
+            ink: Some(ink),
         };
 
         // Step 6: Increment sequence counter and add to spans
@@ -8777,6 +8804,7 @@ impl<'doc> TextExtractor<'doc> {
             .tj_span_buffer
             .as_mut()
             .expect("tj_span_buffer initialized in begin_text_object");
+        buffer.note_ink(font, text);
 
         let total_width = if let Some(font) = font {
             if font.subtype != "Type0" {
@@ -8958,6 +8986,7 @@ impl<'doc> TextExtractor<'doc> {
         // standard fonts and virtually all Type3 fonts encountered in practice.
         let font_matrix_a = font.map(|f| f.font_matrix_a).unwrap_or(0.001);
         let advance = state.show_advance(font_matrix_a);
+        buffer.note_ink(font, text);
 
         let total_width = if let Some(font) = font {
             if font.subtype != "Type0" {
@@ -9244,6 +9273,7 @@ impl<'doc> TextExtractor<'doc> {
             rtl_draw_logical: false,
             mirrored: run_is_mirrored(&state.ctm.multiply(&state.text_matrix)),
             page_rotation_applied: 0,
+            ink: None,
         };
         self.span_sequence_counter += 1;
 
@@ -9488,6 +9518,7 @@ impl<'doc> TextExtractor<'doc> {
                     rtl_draw_logical: false,
                     mirrored: buffer.mirrored,
                     page_rotation_applied: 0,
+                    ink: Some(buffer.ink.unwrap_or_default()),
                 };
                 self.span_sequence_counter += 1;
 
@@ -10064,6 +10095,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -10746,6 +10778,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -10783,6 +10816,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -11675,6 +11709,7 @@ mod tests {
             rtl_draw_logical: false,
             mirrored: false,
             page_rotation_applied: 0,
+            ink: None,
         }
     }
 
@@ -12702,6 +12737,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -12734,6 +12770,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -12791,6 +12828,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             };
 
         // (glyph, Helvetica per-em advance width)
@@ -12856,6 +12894,7 @@ mod tests {
             rtl_draw_logical: false,
             mirrored: false,
             page_rotation_applied: 0,
+            ink: None,
         };
 
         // Stroke pass + fill pass at ~2 % of advance apart.
@@ -12917,6 +12956,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             });
         }
 
@@ -13120,6 +13160,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -13152,6 +13193,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -13181,6 +13223,7 @@ mod tests {
                 text_rise: 0.0,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
                 artifact_type: None,
                 text: "Hello".to_string(),
                 bbox: Rect::new(100.0, 700.0, 30.0, 12.0),
@@ -13213,6 +13256,7 @@ mod tests {
                 text_rise: 0.0,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
                 artifact_type: None,
                 text: "World".to_string(),
                 bbox: Rect::new(131.0, 700.0, 30.0, 12.0), // 1pt gap
@@ -13288,6 +13332,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -13320,6 +13365,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -13371,6 +13417,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -13403,6 +13450,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -13447,6 +13495,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -13479,6 +13528,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -13511,6 +13561,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -15949,6 +16000,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -15981,6 +16033,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -16023,6 +16076,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -16055,6 +16109,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -16157,6 +16212,7 @@ mod tests {
             rtl_draw_logical: false,
             mirrored: false,
             page_rotation_applied: 0,
+            ink: None,
         }];
 
         extractor.split_fused_words();
@@ -16200,6 +16256,7 @@ mod tests {
             rtl_draw_logical: false,
             mirrored: false,
             page_rotation_applied: 0,
+            ink: None,
         }];
 
         extractor.split_fused_words();
@@ -16390,6 +16447,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -16422,6 +16480,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -16510,6 +16569,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -16542,6 +16602,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -16850,6 +16911,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -16882,6 +16944,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -17097,6 +17160,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -17129,6 +17193,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -17678,6 +17743,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -17710,6 +17776,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -17761,6 +17828,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -17793,6 +17861,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -17844,6 +17913,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -17876,6 +17946,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -17933,6 +18004,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -17965,6 +18037,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -18014,6 +18087,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -18046,6 +18120,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -18092,6 +18167,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -18124,6 +18200,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -18174,6 +18251,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -18206,6 +18284,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -18251,6 +18330,7 @@ mod profile_based_space_tests {
             rtl_draw_logical: false,
             mirrored: false,
             page_rotation_applied: 0,
+            ink: None,
         }
     }
 
@@ -18387,6 +18467,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -18419,6 +18500,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -18478,6 +18560,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -18510,6 +18593,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 

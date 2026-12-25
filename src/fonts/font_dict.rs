@@ -163,6 +163,10 @@ pub struct FontInfo {
     /// is called per glyph and otherwise re-strips the subset prefix and
     /// re-scans a 15-name table every time.
     pub std14_memo: std::sync::OnceLock<Option<Std14Flags>>,
+    // ── pdf_manipulator patch: how far each glyph's ink reaches, worked out once ──
+    /// The ink of the glyphs asked for so far: [`FontInfo::ink_of`].
+    pub ink: super::ink::InkMemo,
+    // ── end pdf_manipulator patch ──
     /// Raw `/Differences` glyph names retained by character code (simple fonts).
     /// Populated alongside the `Encoding::Custom` map during `parse_encoding`,
     /// but unlike the Custom map (which stores the *resolved* char) this keeps the
@@ -1356,12 +1360,15 @@ impl FontInfo {
             None
         };
 
+        let ink = super::ink::InkMemo::of(has_font_program, embedded_font_data.is_some());
+
         // Normalize ascent/descent from 1000ths-of-em to fraction-of-em.
         // PDF spec says these are in 1/1000 of em (glyph space units).
         // Fall back to standard font metrics for the 14 standard PDF fonts,
         // then to Poppler-compatible defaults (0.95 / -0.35).
         let (default_ascent, default_descent) =
-            standard_font_metrics(&base_font).unwrap_or((0.95, -0.35));
+            super::ink::standard_vertical(&base_font)
+                .map_or((0.95, -0.35), |font| (font.ascent, font.descent));
         let ascent = raw_ascent.map(|v| v / 1000.0).unwrap_or(default_ascent);
         // PDF Descent should be ≤ 0 (below baseline). Some PDFs store it as a positive
         // magnitude; Poppler normalizes by negating. Mirror that here.
@@ -1528,6 +1535,7 @@ impl FontInfo {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink,
             diff_glyph_names,
             wmode,
             cid_vertical_metrics,
@@ -3071,20 +3079,25 @@ impl FontInfo {
         if self.is_zapf() {
             return self.get_standard_font_width(char_code);
         }
-        // The standard metrics are looked up by the code of the character, and
-        // `/Differences` may put the glyph of another one here.
-        let code = match u8::try_from(char_code).ok().and_then(|code| self.diff_glyph_names.get(&code)) {
-            Some(name) => {
-                let named = glyph_name_to_unicode(name)?;
-                if u32::from(named) == u32::from(char_code) || named.is_ascii() {
-                    u16::try_from(u32::from(named)).ok()?
-                } else {
-                    return None;
-                }
+        // The standard metrics are looked up by the character: `/Differences` may
+        // put any glyph at a code.
+        let byte = u8::try_from(char_code).ok()?;
+        let shown = match (self.diff_glyph_names.get(&byte), &self.encoding) {
+            (Some(name), _) => Some(glyph_name_to_unicode(name)?),
+            (None, Encoding::Standard(encoding)) => {
+                standard_encoding_lookup(encoding, byte).and_then(|text| text.chars().next())
             },
-            None => char_code,
+            (None, Encoding::Custom(map)) => map.get(&byte).copied(),
+            (None, Encoding::Identity) => None,
         };
-        self.get_standard_font_width(code)
+        match shown {
+            Some(c) if c.is_ascii() => self.get_standard_font_width(c as u16),
+            Some(c) => {
+                let name = self.base_font.split_once('+').map_or(&*self.base_font, |(_, name)| name);
+                super::standard_widths::above_ascii(name, c)
+            },
+            None => self.get_standard_font_width(char_code),
+        }
     }
     // ── end pdf_manipulator patch ──
 
@@ -6516,32 +6529,6 @@ fn lookup_adobe_korea1_to_unicode(cid: u16) -> Option<u32> {
     crate::fonts::cid_mappings::lookup_adobe_korea1(cid)
 }
 
-/// Ascent/descent (as fractions of em) for the 14 standard PDF fonts.
-/// Values from Adobe AFM files; used when no FontDescriptor is present.
-fn standard_font_metrics(base_font: &str) -> Option<(f32, f32)> {
-    // Strip subset prefix (e.g. "ABCDEF+Courier" -> "Courier")
-    let name = if let Some(pos) = base_font.find('+') {
-        &base_font[pos + 1..]
-    } else {
-        base_font
-    };
-    match name {
-        "Courier" | "Courier-Bold" | "Courier-Oblique" | "Courier-BoldOblique" => {
-            Some((0.629, -0.157))
-        },
-        "Helvetica" | "Helvetica-Bold" | "Helvetica-Oblique" | "Helvetica-BoldOblique" => {
-            Some((0.718, -0.207))
-        },
-        "Times-Roman" => Some((0.683, -0.217)),
-        "Times-Bold" => Some((0.676, -0.205)),
-        "Times-Italic" => Some((0.683, -0.205)),
-        "Times-BoldItalic" => Some((0.683, -0.205)),
-        "Symbol" => Some((1.010, -0.293)),
-        "ZapfDingbats" => Some((0.820, -0.143)),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6624,6 +6611,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -6668,6 +6656,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -6715,6 +6704,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -6759,6 +6749,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -6809,6 +6800,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -6860,6 +6852,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -6910,6 +6903,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -6958,6 +6952,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7104,6 +7099,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7240,6 +7236,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7294,6 +7291,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7341,6 +7339,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7392,6 +7391,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7439,6 +7439,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7486,6 +7487,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7537,6 +7539,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7584,6 +7587,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7631,6 +7635,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7682,6 +7687,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7728,6 +7734,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7774,6 +7781,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7820,6 +7828,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7866,6 +7875,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7912,6 +7922,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7958,6 +7969,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -8004,6 +8016,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -8050,6 +8063,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -8344,6 +8358,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -8402,6 +8417,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -8456,6 +8472,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -8520,6 +8537,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -8581,6 +8599,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -10780,6 +10799,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -10835,6 +10855,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -10886,6 +10907,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -10935,6 +10957,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -10990,6 +11013,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -11142,6 +11166,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,

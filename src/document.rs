@@ -10961,6 +10961,7 @@ impl PdfDocument {
             rtl_draw_logical: false,
             mirrored: false,
             page_rotation_applied: 0,
+            ink: None,
         }
     }
     // ── end pdf_manipulator patch ──
@@ -11260,6 +11261,7 @@ impl PdfDocument {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             });
         }
 
@@ -16287,6 +16289,7 @@ impl PdfDocument {
                 merged.text.push(' ');
             }
             merged.text.push_str(&s.text);
+            merged.ink = crate::fonts::ink::InkExtent::joined(merged.ink, s.ink);
             x_max = x_max.max(s.bbox.x + s.bbox.width);
             merged.bbox.y = merged.bbox.y.min(s.bbox.y);
         }
@@ -21358,6 +21361,7 @@ impl PdfDocument {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             })
             .collect())
     }
@@ -29297,6 +29301,7 @@ mod tests {
             rtl_draw_logical: false,
             mirrored: false,
             page_rotation_applied: 0,
+            ink: None,
         }
     }
 
@@ -29833,6 +29838,7 @@ mod tests {
             rtl_draw_logical: false,
             mirrored: false,
             page_rotation_applied: 0,
+            ink: None,
         }
     }
 
@@ -33929,6 +33935,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             }
         }
 
@@ -33990,6 +33997,7 @@ mod tests {
                 text_rise: 0.0,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
                 artifact_type: None,
                 text: label.to_string(),
                 bbox: Rect::new(x, y, 80.0, 12.0),
@@ -34071,6 +34079,7 @@ mod tests {
                 text_rise: 0.0,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
                 artifact_type: None,
                 text: label.to_string(),
                 bbox: Rect::new(x, y, 80.0, 12.0),
@@ -34171,6 +34180,7 @@ mod tests {
             rtl_draw_logical: false,
             mirrored: false,
             page_rotation_applied: 0,
+            ink: None,
         }
     }
 
@@ -34900,6 +34910,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             }
         }
 
@@ -34963,6 +34974,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             }
         }
 
@@ -35040,6 +35052,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             }
         }
 
@@ -35116,6 +35129,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             }
         }
 
@@ -36187,6 +36201,7 @@ mod soft_hyphen_seam_tests {
             rtl_draw_logical: false,
             mirrored: false,
             page_rotation_applied: 0,
+            ink: None,
         }
     }
 
