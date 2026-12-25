@@ -131,9 +131,9 @@ pub(crate) fn standard_vertical(base_font: &str) -> Option<&'static StandardVert
 #[derive(Debug, Default)]
 pub struct InkMemo {
     /// By single-byte code.
-    simple: OnceLock<Box<[OnceLock<InkExtent>; 256]>>,
+    simple: OnceLock<Box<[OnceLock<Option<InkExtent>>; 256]>>,
     /// By CID.
-    composite: Mutex<HashMap<u16, InkExtent>>,
+    composite: Mutex<HashMap<u16, Option<InkExtent>>>,
     band: OnceLock<InkExtent>,
     /// The file embeds a program that could not be loaded, so a standard name
     /// says nothing of the outlines.
@@ -155,8 +155,9 @@ impl Clone for InkMemo {
 }
 
 impl FontInfo {
-    /// The ink of the glyph `code` shows.
-    pub(crate) fn ink_of(&self, code: u16) -> InkExtent {
+    /// The ink of the glyph `code` shows, or `None` when it inks nothing, as a
+    /// space does.
+    pub(crate) fn ink_of(&self, code: u16) -> Option<InkExtent> {
         match u8::try_from(code) {
             Ok(byte) if self.subtype != "Type0" => {
                 let codes = self
@@ -180,11 +181,12 @@ impl FontInfo {
     /// The vertical box a redaction tests the glyph `code` by: its own ink and
     /// the band of the font's basic letters.
     pub(crate) fn glyph_band(&self, code: u16) -> InkExtent {
-        self.ink_of(code).join(*self.ink.band.get_or_init(|| self.read_band()))
+        let band = *self.ink.band.get_or_init(|| self.read_band());
+        self.ink_of(code).map_or(band, |ink| ink.join(band))
     }
 
     /// The ink of the string `text` as this font shows it, or `None` when it
-    /// shows no glyph.
+    /// inks nothing.
     pub(crate) fn ink_of_text(&self, text: &[u8]) -> Option<InkExtent> {
         if self.subtype == "Type0" {
             return ink_extent(self, TextCharIter::new(text, Some(self)).map(|(code, _)| code));
@@ -199,25 +201,21 @@ impl FontInfo {
         chars.next().filter(|_| chars.next().is_none())
     }
 
-    fn read_ink(&self, code: u16) -> InkExtent {
+    fn read_ink(&self, code: u16) -> Option<InkExtent> {
         if self.subtype == "Type3" {
-            return InkExtent::EM;
+            return Some(InkExtent::EM);
         }
         if let Some(data) = &self.embedded_font_data {
-            return match self.outlines(data, code) {
-                Some(Some(ink)) => ink,
-                // A glyph with no outline inks nothing: it is told by the band.
-                Some(None) => *self.ink.band.get_or_init(|| self.read_band()),
-                None => InkExtent::EM,
-            };
+            return self.outlines(data, code).unwrap_or(Some(InkExtent::EM));
         }
         if self.ink.unread_program {
-            return InkExtent::EM;
+            return Some(InkExtent::EM);
         }
-        let Some(font) = standard_vertical(&self.base_font) else { return InkExtent::EM };
+        let Some(font) = standard_vertical(&self.base_font) else { return Some(InkExtent::EM) };
         match self.one_char(code) {
-            Some(c) if c == ' ' || c.is_ascii_graphic() => font.ascii,
-            _ => font.all,
+            Some(' ') => None,
+            Some(c) if c.is_ascii_graphic() => Some(font.ascii),
+            _ => Some(font.all),
         }
     }
 
@@ -315,9 +313,9 @@ impl FontInfo {
 }
 
 /// The lowest and highest ink of the glyphs `codes` show in `font`, or `None`
-/// for no codes.
+/// when they ink nothing.
 pub(crate) fn ink_extent(font: &FontInfo, codes: impl Iterator<Item = u16>) -> Option<InkExtent> {
-    codes.map(|code| font.ink_of(code)).reduce(InkExtent::join)
+    codes.filter_map(|code| font.ink_of(code)).reduce(InkExtent::join)
 }
 
 #[cfg(test)]

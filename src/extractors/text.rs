@@ -8006,7 +8006,7 @@ impl<'doc> TextExtractor<'doc> {
             rtl_draw_logical: false,
             mirrored: buffer.mirrored,
             page_rotation_applied: 0,
-            ink: Some(buffer.ink.unwrap_or_default()),
+            ink: buffer.ink,
         };
         self.span_sequence_counter += 1;
 
@@ -8402,8 +8402,7 @@ impl<'doc> TextExtractor<'doc> {
             .and_then(|font| {
                 let codes = cluster.iter().filter_map(|shown| u16::try_from(shown.code).ok());
                 crate::fonts::ink::ink_extent(&font, codes)
-            })
-            .unwrap_or_default();
+            });
 
         // Step 3: Convert characters to Unicode string
         // Use same decoding as existing code
@@ -8566,7 +8565,7 @@ impl<'doc> TextExtractor<'doc> {
             rtl_draw_logical: false,
             mirrored: run_is_mirrored(&state.ctm.multiply(&state.text_matrix)),
             page_rotation_applied: 0,
-            ink: Some(ink),
+            ink,
         };
 
         // Step 6: Increment sequence counter and add to spans
@@ -9518,7 +9517,7 @@ impl<'doc> TextExtractor<'doc> {
                     rtl_draw_logical: false,
                     mirrored: buffer.mirrored,
                     page_rotation_applied: 0,
-                    ink: Some(buffer.ink.unwrap_or_default()),
+                    ink: buffer.ink,
                 };
                 self.span_sequence_counter += 1;
 

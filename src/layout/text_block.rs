@@ -244,8 +244,9 @@ pub struct TextSpan {
     pub wmode: u8,
     // ── pdf_manipulator patch: how far the glyphs of a span ink above and below its baseline ──
     /// The lowest and highest ink of the glyphs the span shows, in ems from its
-    /// baseline before the text rise. `None` for a span the extractor made up
-    /// for a gap, which shows none.
+    /// baseline before the text rise. `None` for a span that inks nothing (a
+    /// space, or one made up for a gap) and for one whose text is the
+    /// `/ActualText` of its glyphs: take `InkExtent::EM` where a box is needed.
     #[serde(skip)]
     pub ink: Option<crate::fonts::ink::InkExtent>,
     // ── end pdf_manipulator patch ──
