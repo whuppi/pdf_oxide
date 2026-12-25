@@ -1023,6 +1023,8 @@ pub struct DocumentEditor {
     /// Page add, delete, move and merge change `page_order` and `merged_sources`
     /// only, never the source tree, so only a source replacement clears it.
     source_page_refs: Option<std::sync::Arc<[ObjectRef]>>,
+    /// The latest objects watermark calls staged, which the next call reuses.
+    pub(crate) shared_marks: crate::host::shared_marks::SharedMarks,
     /// The way back of an [`DocumentEditor::undoable`] operation that is running.
     checkpoint: Option<Checkpoint>,
     // ── end pdf_manipulator patch ──
@@ -1133,6 +1135,7 @@ impl DocumentEditor {
             merged_acroform_dr: _,
             merged_acroform_da: _,
             source_page_refs: _,
+            shared_marks: _,
             checkpoint: _,
         } = self;
         vec![
@@ -1532,6 +1535,7 @@ impl DocumentEditor {
             merged_acroform_dr: None,
             merged_acroform_da: None,
             source_page_refs: None,
+            shared_marks: Default::default(),
             source_fields: None,
             checkpoint: None,
             // ── end pdf_manipulator patch ──
@@ -1595,6 +1599,7 @@ impl DocumentEditor {
             merged_acroform_dr: None,
             merged_acroform_da: None,
             source_page_refs: None,
+            shared_marks: Default::default(),
             source_fields: None,
             checkpoint: None,
             // ── end pdf_manipulator patch ──
@@ -1662,6 +1667,7 @@ impl DocumentEditor {
             merged_acroform_dr: None,
             merged_acroform_da: None,
             source_page_refs: None,
+            shared_marks: Default::default(),
             source_fields: None,
             checkpoint: None,
             // ── end pdf_manipulator patch ──
@@ -1818,6 +1824,9 @@ impl DocumentEditor {
             source_fields: _,
             original_page_count: _,
             checkpoint: _,
+            // What watermark calls share is checked against the staged
+            // objects before use, so an undone step leaves nothing to restore.
+            shared_marks: _,
             modified_objects,
             new_objects,
             next_object_id,

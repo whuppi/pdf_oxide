@@ -186,6 +186,8 @@ mod text_tj_chunks;
 #[cfg(feature = "rendering")]
 mod watermark_positions;
 #[cfg(feature = "rendering")]
+mod per_call;
+#[cfg(feature = "rendering")]
 mod watermark_layers;
 mod sort_cancel;
 mod attachment_stream;

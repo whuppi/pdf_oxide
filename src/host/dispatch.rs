@@ -2147,10 +2147,10 @@ pub fn edit_watermark(
 
     editor.undoable(|editor| {
         if routed {
-            route_marks(editor, &mut made.values_mut().collect::<Vec<_>>())?;
+            route_marks(editor, text, &mut made.values_mut().collect::<Vec<_>>())?;
         }
-        // One form for each size, and one /XObject dictionary for the pages
-        // that have none of their own: every page shares them.
+        // One form for each size, and one dictionary for the pages that have
+        // none of their own, shared with earlier calls that drew the same.
         let mut forms: std::collections::HashMap<(u32, u32), u32> = Default::default();
         let mut dictionaries = std::collections::HashMap::new();
         for (page, mb) in targets {
@@ -2163,17 +2163,21 @@ pub fn edit_watermark(
                 }
                 continue;
             }
-            let placed = rects
-                .iter()
-                .map(|rect| {
-                    let form = *forms.entry(size(rect)).or_insert_with(|| {
-                        let id = editor.alloc_id();
-                        editor.insert_modified(id, made[&size(rect)].appearance_form());
-                        id
-                    });
-                    (form, rect.x, rect.y)
-                })
-                .collect::<Vec<_>>();
+            let mut placed = Vec::with_capacity(rects.len());
+            for rect in &rects {
+                let form = match forms.get(&size(rect)) {
+                    Some(&form) => form,
+                    None => {
+                        let form = crate::host::shared_marks::shared_object(
+                            editor,
+                            made[&size(rect)].appearance_form(),
+                        );
+                        forms.insert(size(rect), form);
+                        form
+                    },
+                };
+                placed.push((form, rect.x, rect.y));
+            }
             place_under(editor, page, &placed, &mut dictionaries)?;
         }
         Ok(())
@@ -2184,8 +2188,10 @@ pub fn edit_watermark(
 /// call, and writes every mark's appearance with them.
 fn route_marks(
     editor: &mut DocumentEditor,
+    text: &str,
     marks: &mut [&mut crate::writer::WatermarkAnnotation],
 ) -> Result<()> {
+    use crate::host::shared_marks::{keep_fonts, shared_fonts, MarkFonts};
     use crate::object::{Object, ObjectRef};
     use crate::writer::EmbeddedFont;
 
@@ -2211,14 +2217,23 @@ fn route_marks(
         mark.route(&router, &mut register)?;
     }
 
+    // An earlier call that wrote the same text embedded the same subsets.
+    if let Some(kept) = shared_fonts(editor, text) {
+        for mark in marks.iter_mut() {
+            mark.finalize(&kept.remappers, &kept.resources)?;
+        }
+        return Ok(());
+    }
     let mut remappers = std::collections::HashMap::new();
     let mut resources = std::collections::HashMap::new();
+    let mut staged = Vec::new();
     for (at, (_, mut font)) in fonts.into_iter().enumerate() {
         let (ids, objects, remapper) = crate::writer::build_embedded_font_objects(
             &mut font,
             || editor.alloc_id(),
         )?;
         for (id, object) in objects {
+            staged.push((id, object.clone()));
             editor.insert_modified(id, object);
         }
         let name = format!("EF{}", at + 1);
@@ -2228,6 +2243,7 @@ fn route_marks(
     for mark in marks.iter_mut() {
         mark.finalize(&remappers, &resources)?;
     }
+    keep_fonts(editor, MarkFonts { text: text.to_string(), resources, remappers, staged });
     Ok(())
 }
 
@@ -2321,11 +2337,14 @@ fn place_under(
         Object::Dictionary(xobjects)
     } else {
         let named: Vec<u32> = forms.iter().map(|&(form, _, _)| form).collect();
-        let id = *dictionaries.entry(named).or_insert_with(|| {
-            let id = editor.alloc_id();
-            editor.insert_modified(id, Object::Dictionary(xobjects));
-            id
-        });
+        let id = match dictionaries.get(&named) {
+            Some(&id) => id,
+            None => {
+                let id = crate::host::shared_marks::shared_object(editor, Object::Dictionary(xobjects));
+                dictionaries.insert(named, id);
+                id
+            },
+        };
         Object::Reference(ObjectRef::new(id, 0))
     };
     resources.insert("XObject".into(), xobjects);

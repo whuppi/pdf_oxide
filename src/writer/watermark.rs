@@ -354,7 +354,9 @@ impl WatermarkAnnotation {
         f1.insert("Subtype".to_string(), Object::Name("Type1".to_string()));
         f1.insert("BaseFont".to_string(), Object::Name(self.font_name.clone()));
         // ── pdf_manipulator patch: the text above is WinAnsi; the two symbol fonts keep their own ──
-        if !matches!(self.font_name.as_str(), "Symbol" | "ZapfDingbats") {
+        // Only a character the standard encoding reads otherwise needs it.
+        let reads_otherwise = self.text.chars().any(|c| !c.is_ascii() || c == '\'' || c == '`');
+        if reads_otherwise && !matches!(self.font_name.as_str(), "Symbol" | "ZapfDingbats") {
             f1.insert("Encoding".to_string(), Object::Name("WinAnsiEncoding".to_string()));
         }
         // ── end pdf_manipulator patch ──
