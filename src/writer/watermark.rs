@@ -253,7 +253,9 @@ impl WatermarkAnnotation {
         let width = crate::host::builder_fonts::text_width(&self.text, &self.font_name, self.font_size);
         let text_x = ((self.rect.width - width) / 2.0).max(0.0);
         let text_y = ((self.rect.height - self.font_size) / 2.0).max(0.0);
-        operations.push(ContentStreamOp::MoveText(text_x, text_y));
+        // Two decimals: a page that repeats the mark pays for every digit.
+        let hundredths = |v: f32| (v * 100.0).round() / 100.0;
+        operations.push(ContentStreamOp::MoveText(hundredths(text_x), hundredths(text_y)));
         operations.push(ContentStreamOp::ShowText(self.text.clone()));
         operations.push(ContentStreamOp::EndText);
         operations.push(ContentStreamOp::Raw("Q".to_string()));
