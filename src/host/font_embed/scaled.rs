@@ -3,10 +3,14 @@
 //! A font with no twin (a narrow, black or light name, or one whose `/Widths`
 //! differ from every face) is drawn with the face of its nearest family, each
 //! glyph scaled sideways to the width the file gives its code, which is what
-//! the PDF/A width rule asks of an embedded program (ISO 19005-1 §6.3.6) and
-//! what a viewer does when it draws a narrow face with a stand-in. A glyph is
-//! written per code, so two codes of one glyph may take two widths, and a
-//! composite glyph is written as its contours, scaled with them.
+//! the PDF/A width rule asks of an embedded program (ISO 19005-1 §6.3.6). The
+//! scaling goes both ways, so the ink fills the advance. PDFium, drawing a
+//! stand-in it chose itself, scales a glyph only when the file's width is the
+//! narrower one and centres it when it is wider (charposlist.cpp); the two
+//! look alike for a narrow name and differ for a wide or black one, where
+//! PDFium leaves the letters as thin as the stand-in's with space around them.
+//! A glyph is written per code, so two codes of one glyph may take two widths,
+//! and a composite glyph is written as its contours, scaled with them.
 
 use super::sfnt::{mac_cmap, with_cmap};
 use crate::host::font_subset::truetype::tables;

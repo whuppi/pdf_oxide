@@ -226,6 +226,8 @@ pub fn install(env: FontEnv) {
 
 #[cfg(feature = "system-fonts")]
 pub(crate) use database::FontDb;
+#[cfg(feature = "rendering")]
+pub(crate) use database::is_of_a_bundled_family;
 
 #[cfg(feature = "system-fonts")]
 mod database {
@@ -451,6 +453,11 @@ mod database {
             pick(entries, bold, italic)
         }
 
+        /// The PostScript name of face `id`.
+        pub(crate) fn face_name(&self, id: fontdb::ID) -> String {
+            self.db.face(id).map_or_else(String::new, |face| face.post_script_name.clone())
+        }
+
         /// The catalogue index of face `id` when it is a bundled face.
         pub(crate) fn bundled_index(&self, id: fontdb::ID) -> Option<usize> {
             self.bundled.get(&id).copied()
@@ -473,18 +480,46 @@ mod database {
     /// Whether what follows a family name is only a style the stand-ins have:
     /// bold, italic, oblique and the words that name the upright face.
     fn is_plain_style(style: &str) -> bool {
+        only_words(style, &[&PLAIN_WORDS])
+    }
+
+    /// The words of a style the stand-ins have.
+    const PLAIN_WORDS: [&str; 8] = ["bold", "italic", "oblique", "regular", "roman", "psmt", "mt", "ps"];
+
+    /// The words of a weight or a width the stand-ins lack.
+    const OTHER_WORDS: [&str; 15] = [
+        "narrow", "black", "light", "condensed", "cond", "compressed", "extended", "expanded",
+        "medium", "demi", "semi", "extra", "ultra", "thin", "heavy",
+    ];
+
+    /// Whether `text`, without its separators, is made of these words alone.
+    fn only_words(text: &str, words: &[&[&str]]) -> bool {
         let mut rest: String =
-            style.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
+            text.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
         while !rest.is_empty() {
-            let Some(word) = ["bold", "italic", "oblique", "regular", "roman", "psmt", "mt", "ps"]
-                .into_iter()
-                .find(|w| rest.starts_with(w))
-            else {
+            let Some(word) = words.iter().flat_map(|w| w.iter()).find(|w| rest.starts_with(**w)) else {
                 return false;
             };
             rest.drain(..word.len());
         }
         true
+    }
+
+    /// Whether `pdf_font_name` is of a family a bundled face stands for
+    /// (Arial, Helvetica, Times, Times New Roman, Courier, Courier New), in
+    /// any style, weight or width of it. A name with any other word, such as
+    /// `HelveticaNeue` or `ArialRoundedMTBold`, is another design.
+    pub(crate) fn is_of_a_bundled_family(pdf_font_name: &str) -> bool {
+        let name = match pdf_font_name.split_once('+') {
+            Some((tag, rest)) if tag.len() == 6 && tag.bytes().all(|b| b.is_ascii_uppercase()) => rest,
+            _ => pdf_font_name,
+        };
+        let name = key(name);
+        // The longest first: `timesnewroman` also begins with `times`.
+        ["timesnewroman", "times", "couriernew", "courier", "helvetica", "arial"]
+            .into_iter()
+            .find_map(|family| name.strip_prefix(family))
+            .is_some_and(|rest| only_words(rest, &[&PLAIN_WORDS, &OTHER_WORDS]))
     }
 
     /// The data of a bundled face for the face database: the face is decoded

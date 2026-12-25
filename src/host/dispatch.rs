@@ -1642,6 +1642,9 @@ pub struct PdfaConversionRow {
     pub level: &'static str,
     /// The fixes, in the order they were made.
     pub fixes: Vec<PdfaFixRow>,
+    /// The fonts embedded with a substitute whose glyphs were scaled to the
+    /// file's widths: the font's name and the substitute's.
+    pub stand_ins: Vec<(String, String)>,
 }
 
 /// Convert the editor's document to PDF/A at the given conformance level.
@@ -1667,6 +1670,7 @@ pub fn edit_convert_to_pdf_a(
     };
     let converter = crate::compliance::PdfAConverter::new(pdf_level).with_cancel(cancel.clone());
     let mut fixes = Vec::new();
+    let mut stand_ins = Vec::new();
     // The edits are staged and the save writes them. All or nothing: a cancel
     // or an error at any point of the conversion puts the editor back as it was.
     // A problem the conversion cannot fix refuses it, and the editor stays as
@@ -1724,12 +1728,13 @@ pub fn edit_convert_to_pdf_a(
                 clauses,
             });
         }
+        stand_ins = result.stand_ins.into_iter().map(|s| (s.font, s.face)).collect();
         Ok(())
     })?;
     if pdf_level.xmp_part() == "1" {
         editor.require_classic_layout();
     }
-    Ok(PdfaConversionRow { level: name, fixes })
+    Ok(PdfaConversionRow { level: name, fixes, stand_ins })
     }
 }
 

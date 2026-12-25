@@ -145,7 +145,24 @@ pub struct ConversionResult {
     pub actions: Vec<ConversionAction>,
     /// Errors that prevented conversion.
     pub errors: Vec<ConversionError>,
+    // ── pdf_manipulator patch: the report names each scaled stand-in ──
+    /// The fonts embedded with a substitute whose glyphs were scaled to the
+    /// file's widths.
+    pub stand_ins: Vec<StandIn>,
+    // ── end pdf_manipulator patch ──
 }
+
+// ── pdf_manipulator patch: the report names each scaled stand-in ──
+/// A font the file only named, embedded with a substitute face whose glyphs
+/// were scaled sideways to the file's `/Widths`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StandIn {
+    /// The font's name, as the file has it.
+    pub font: String,
+    /// The PostScript name of the face that stands in.
+    pub face: String,
+}
+// ── end pdf_manipulator patch ──
 
 impl ConversionResult {
     /// Create a new conversion result.
@@ -156,6 +173,7 @@ impl ConversionResult {
             validation: ValidationResult::new(level),
             actions: Vec::new(),
             errors: Vec::new(),
+            stand_ins: Vec::new(),
         }
     }
 
@@ -1010,7 +1028,7 @@ impl PdfAConverter {
 
         // Load font bytes from the executor's font env.
         let font_bytes = match load_env_font_bytes(&font_name) {
-            Some(b) => b,
+            Some((b, _)) => b,
             None => {
                 result.add_error(ConversionError::new(
                     ErrorCode::FontNotEmbedded,
@@ -1155,11 +1173,12 @@ impl PdfAConverter {
         // The face is the instance's: a family of its own, or a standard face
         // of its `PdfConfig.fonts`. An instance with none for the name
         // refuses, and the host names the font.
-        // The face of the name, else, for a text font whose widths the file
-        // states, the face of its nearest family, scaled to them.
+        // The face of the name, else, for a bundled family's style it lacks
+        // and widths the file states, the face of the nearest style, scaled to
+        // them.
         let exact = load_env_font_bytes(&name);
         let has_twin = exact.is_some();
-        let Some(face) = exact.or_else(|| load_nearest_font_bytes(&name, &objects, editor.source()))
+        let Some((face, face_name)) = exact.or_else(|| load_nearest_font_bytes(&name, &objects, editor.source()))
         else {
             if objects.iter().all(|(_, dict)| subtype_of(dict) == "TrueType") {
                 return self.embed_font(editor, error, result, read);
@@ -1196,6 +1215,7 @@ impl PdfAConverter {
 
         let mut made: Vec<(Codes, Option<[f32; 256]>, Retrofit)> = Vec::new();
         let mut fonts: Vec<(u32, HashMap<String, Object>)> = Vec::new();
+        let mut scaled_to_the_file = false;
         for (id, dict) in &objects {
             self.cancel.check()?;
             let subtype = subtype_of(dict);
@@ -1256,6 +1276,7 @@ impl PdfAConverter {
             });
             let widths = (!has_twin || differs)
                 .then(|| file_widths(editor.source(), dict, &info, set, &codes, &face));
+            scaled_to_the_file |= widths.is_some();
             let index = match made.iter().position(|(known, scaled, _)| *known == codes && *scaled == widths) {
                 Some(index) => index,
                 None => match retrofit(&face, &codes, widths.as_ref(), &mut || editor.alloc_id()) {
@@ -1295,6 +1316,9 @@ impl PdfAConverter {
             )
             .with_fixed_error(ErrorCode::FontNotEmbedded),
         );
+        if scaled_to_the_file {
+            result.stand_ins.push(StandIn { font: name, face: face_name });
+        }
         Ok(())
     }
 
@@ -2294,7 +2318,7 @@ fn icc_channel_count(icc: &[u8]) -> i32 {
 /// the env has none, which leaves the font unembedded and the conversion
 /// refused.
 #[cfg(feature = "rendering")]
-fn load_env_font_bytes(font_name: &str) -> Option<Vec<u8>> {
+fn load_env_font_bytes(font_name: &str) -> Option<(Vec<u8>, String)> {
     let db = crate::host::font_env::current().db();
     let id = db.resolve_exact(font_name)?;
     let mut result: Option<Vec<u8>> = None;
@@ -2304,7 +2328,7 @@ fn load_env_font_bytes(font_name: &str) -> Option<Vec<u8>> {
             result = Some(data.to_vec());
         }
     });
-    result
+    Some((result?, db.face_name(id)))
 }
 // ── end pdf_manipulator patch ──
 
@@ -2372,34 +2396,40 @@ fn file_widths(
     })
 }
 
-/// The face of the nearest family of `font_name`, for a text font whose widths
-/// the file states: `None` when a font object of the name has no `/Widths`, or
-/// the name is one of symbols, which no family of letters stands for.
+/// The face of the nearest style of `font_name`'s family, with its name: for a
+/// family a bundled face stands for (Arial, Helvetica, Times, Courier and their
+/// kin) in a weight or a width the twin lacks, when the file states the widths.
+/// `None` for any other family, for a font object whose descriptor says
+/// Symbolic or Script (ISO 32000-1 Table 123, bits 3 and 4), and for one with
+/// no `/Widths`.
 #[cfg(feature = "rendering")]
 fn load_nearest_font_bytes(
     font_name: &str,
     objects: &[(u32, std::collections::HashMap<String, Object>)],
     doc: &PdfDocument,
-) -> Option<Vec<u8>> {
-    let lower = font_name.to_lowercase();
-    let symbols = ["symbol", "wingdings", "webdings", "dingbat"].iter().any(|w| lower.contains(w));
-    let stated = objects.iter().all(|(_, dict)| {
-        dict.get("Widths")
-            .and_then(|w| doc.resolve_object(w).ok())
-            .is_some_and(|w| w.as_array().is_some())
+) -> Option<(Vec<u8>, String)> {
+    const SYMBOLIC_OR_SCRIPT: i64 = 4 | 8;
+    let resolved = |object: &Object| doc.resolve_object(object).ok();
+    let text_with_widths = objects.iter().all(|(_, dict)| {
+        let stated = dict.get("Widths").and_then(resolved).is_some_and(|w| w.as_array().is_some());
+        let flags = dict
+            .get("FontDescriptor")
+            .and_then(resolved)
+            .and_then(|d| d.as_dict().and_then(|d| d.get("Flags").and_then(Object::as_integer)));
+        stated && flags.map_or(true, |f| f & SYMBOLIC_OR_SCRIPT == 0)
     });
-    if symbols || !stated {
+    if !text_with_widths || !crate::host::font_env::is_of_a_bundled_family(font_name) {
         return None;
     }
     let db = crate::host::font_env::current().db();
     let id = db.resolve(font_name)?;
-    let mut result: Option<Vec<u8>> = None;
+    let mut result = None;
     db.with_face_data(id, |data, _index| {
         if !data.is_empty() {
             result = Some(data.to_vec());
         }
     });
-    result
+    Some((result?, db.face_name(id)))
 }
 // ── end pdf_manipulator patch ──
 
