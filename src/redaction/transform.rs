@@ -73,8 +73,6 @@ pub const MARKED_STRINGS: [&str; 3] = ["ActualText", "Alt", "E"];
 /// A `/Properties` entry.
 #[derive(Clone, Debug)]
 pub struct PropertyList {
-    /// The list's object when it is indirect.
-    pub reference: Option<ObjectRef>,
     /// The list, its values as the resources hold them.
     pub dict: HashMap<String, Object>,
 }
@@ -365,17 +363,13 @@ enum Decision {
 }
 
 /// What one run of the pass produced: its report and the queue the save
-/// writes from, and the objects the queue replaced.
+/// writes from.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PassOutcome {
     /// The counts the call reports.
     pub report: RedactionReport,
     /// The copies queued and the names kept.
     pub scope: Scope,
-    /// The object ids of every source the pass overwrote, dropped or
-    /// copied: images, mesh shadings, shading patterns and forms, in this
-    /// stream and in the forms below it.
-    pub originals: Vec<u32>,
 }
 
 impl PassOutcome {
@@ -434,8 +428,6 @@ pub struct RedactPass<'a> {
     /// Mesh copies already made, by source and matrix, as indices in the scope.
     #[cfg(feature = "rendering")]
     mesh_copies: HashMap<CopyKey, usize>,
-    /// The sources the pass overwrote, dropped or copied.
-    originals: Vec<u32>,
     /// The report totals of the forms below this stream.
     nested: RedactionReport,
     /// The names handed out so far, so each copy's name is new.
@@ -459,14 +451,6 @@ pub struct RedactPass<'a> {
     /// The `BDC`s the save writes without their strings: the places the
     /// dry run recorded in [`Scope::tainted_marked`].
     marked_plan: Option<&'a BTreeSet<u32>>,
-}
-
-/// Records a source id once in `originals`, the set the page's overwritten
-/// and dropped images keep.
-fn note_original(originals: &mut Vec<u32>, id: u32) {
-    if !originals.contains(&id) {
-        originals.push(id);
-    }
 }
 
 impl<'a> RedactPass<'a> {
@@ -495,7 +479,6 @@ impl<'a> RedactPass<'a> {
             form_names: HashMap::new(),
             #[cfg(feature = "rendering")]
             mesh_copies: HashMap::new(),
-            originals: Vec::new(),
             nested: RedactionReport::default(),
             names_made: 0,
             imgs_removed: 0,
@@ -809,7 +792,6 @@ impl<'a> RedactPass<'a> {
                 ..RedactionReport::default()
             },
             scope: self.scope,
-            originals: self.originals,
         }
     }
 
@@ -831,9 +813,6 @@ impl<'a> RedactPass<'a> {
                 continue;
             }
             if let Some(list) = images.properties.get(name) {
-                if let Some(reference) = list.reference {
-                    note_original(&mut self.originals, reference.id);
-                }
                 self.scope.properties.push(PropertyCopy {
                     name: property_copy_name(images, name),
                     source: name.clone(),
@@ -939,7 +918,6 @@ impl<'a> RedactPass<'a> {
             ImageRedaction::Keep => Ok(None),
             ImageRedaction::DeleteFull => {
                 self.imgs_removed += 1;
-                note_original(&mut self.originals, source.id);
                 Ok(Some(Decision::Dropped))
             },
             ImageRedaction::Overwrite { u0, v0, u1, v1 } => {
@@ -965,7 +943,6 @@ impl<'a> RedactPass<'a> {
                             v1,
                             fills,
                         });
-                        note_original(&mut self.originals, source.id);
                         self.imgs_modified += 1;
                         self.copies
                             .entry(source.id)
@@ -1011,7 +988,6 @@ impl<'a> RedactPass<'a> {
             Classification::Outside => Ok(None),
             Classification::Inside => {
                 self.paths_pruned += 1;
-                note_original(&mut self.originals, source.id);
                 Ok(Some(Decision::Dropped))
             },
             Classification::Straddle => {
@@ -1060,10 +1036,6 @@ impl<'a> RedactPass<'a> {
                 }
                 self.absorb(&inner.report);
                 self.specialized += 1;
-                note_original(&mut self.originals, source.id);
-                for id in &inner.originals {
-                    note_original(&mut self.originals, *id);
-                }
                 let copy_name = self.fresh_name(name);
                 self.form_names.insert(key, copy_name.clone());
                 self.scope.forms.push(FormCopy {
@@ -1106,7 +1078,6 @@ impl<'a> RedactPass<'a> {
             return Ok(None);
         }
         self.scope.replaced_shadings.insert(name.to_string());
-        note_original(&mut self.originals, mesh.reference.id);
         self.paths_pruned += 1;
         if found.kept == 0 {
             return Ok(Some(Decision::Dropped));
@@ -1181,8 +1152,6 @@ impl<'a> RedactPass<'a> {
         let copy_name = match self.copy_names.get(&key) {
             Some(shared) => shared.clone(),
             None => {
-                note_original(&mut self.originals, pattern.reference.id);
-                note_original(&mut self.originals, pattern.mesh.reference.id);
                 self.paths_pruned += 1;
                 let mesh = self.mesh_copy(name, pattern.mesh.reference, to_page, found);
                 let copy_name = self.fresh_name(name);

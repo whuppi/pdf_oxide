@@ -740,8 +740,6 @@ impl FlatPage {
 /// What destroying regions on one page records in the editor, worked out
 /// without changing it.
 struct DestructionPlan {
-    originals: Vec<u32>,
-    orphans: Vec<u32>,
     report: crate::redaction::RedactionReport,
     page: RedactedPage,
 }
@@ -959,19 +957,9 @@ pub struct DocumentEditor {
     /// here: the save streams the rewrite from the source.
     redacted_pages: JournalMap<usize, RedactedPage>,
     // ── end pdf_manipulator patch ──
-    /// Object ids of the *original* `/Contents` streams of redacted
-    /// pages. These hold the pre-redaction (secret) bytes and must NEVER
-    /// be emitted, independent of GC reachability — the hard G6 guarantee
-    /// (#231; reachability alone is insufficient because the page is only
-    /// repointed transiently during the write).
+    /// Object ids of what a sanitize scrubbed. They hold the scrubbed bytes
+    /// and are never written, whether or not something still names them.
     redacted_orphan_ids: JournalSet<u32>,
-    // ── pdf_manipulator patch: the sources redaction overwrote or dropped ──
-    /// The source image XObjects redaction overwrote or dropped: an original
-    /// is written only when something else still references it (a page the
-    /// redaction did not touch, resources another kept page shares), with
-    /// garbage collection on and off.
-    redacted_image_originals: JournalSet<u32>,
-    // ── end pdf_manipulator patch ──
     /// Image modifications per page: page_index -> (image_name -> modification)
     image_modifications: JournalMap<usize, HashMap<String, ImageModification>>,
     // ── pdf_manipulator patch: the images a page draws through forms, moved on copies of the forms ──
@@ -1115,7 +1103,6 @@ impl DocumentEditor {
             redaction_regions: _,
             redacted_pages: _,
             redacted_orphan_ids: _,
-            redacted_image_originals: _,
             image_modifications: _,
             nested_image_edits: _,
             flatten_forms_pages: _,
@@ -1158,7 +1145,6 @@ impl DocumentEditor {
             ("redaction_regions", IncrementalClass::Refused.name(), "'content was redacted or scrubbed'"),
             ("redacted_pages", IncrementalClass::Refused.name(), "'content was redacted or scrubbed'"),
             ("redacted_orphan_ids", IncrementalClass::Refused.name(), "'content was redacted or scrubbed'"),
-            ("redacted_image_originals", IncrementalClass::Refused.name(), "not named by the refusal; set only with redacted_pages, which is"),
             ("image_modifications", IncrementalClass::Refused.name(), "'page content was drawn, erased or rebuilt'"),
             ("nested_image_edits", IncrementalClass::Refused.name(), "'page content was drawn, erased or rebuilt'"),
             ("flatten_forms_pages", IncrementalClass::Refused.name(), "'annotations were changed or flattened'"),
@@ -1507,9 +1493,6 @@ impl DocumentEditor {
             redacted_pages: JournalMap::new(),
             // ── end pdf_manipulator patch ──
             redacted_orphan_ids: JournalSet::new(),
-            // ── pdf_manipulator patch: the sources redaction overwrote or dropped ──
-            redacted_image_originals: JournalSet::new(),
-            // ── end pdf_manipulator patch ──
             image_modifications: JournalMap::new(),
             nested_image_edits: JournalMap::new(),
             flatten_forms_pages: JournalSet::new(),
@@ -1570,9 +1553,6 @@ impl DocumentEditor {
             redacted_pages: JournalMap::new(),
             // ── end pdf_manipulator patch ──
             redacted_orphan_ids: JournalSet::new(),
-            // ── pdf_manipulator patch: the sources redaction overwrote or dropped ──
-            redacted_image_originals: JournalSet::new(),
-            // ── end pdf_manipulator patch ──
             image_modifications: JournalMap::new(),
             nested_image_edits: JournalMap::new(),
             flatten_forms_pages: JournalSet::new(),
@@ -1637,9 +1617,6 @@ impl DocumentEditor {
             redacted_pages: JournalMap::new(),
             // ── end pdf_manipulator patch ──
             redacted_orphan_ids: JournalSet::new(),
-            // ── pdf_manipulator patch: the sources redaction overwrote or dropped ──
-            redacted_image_originals: JournalSet::new(),
-            // ── end pdf_manipulator patch ──
             image_modifications: JournalMap::new(),
             nested_image_edits: JournalMap::new(),
             flatten_forms_pages: JournalSet::new(),
@@ -1836,7 +1813,6 @@ impl DocumentEditor {
             redaction_regions,
             redacted_pages,
             redacted_orphan_ids,
-            redacted_image_originals,
             image_modifications,
             nested_image_edits,
             flatten_forms_pages,
@@ -1870,7 +1846,6 @@ impl DocumentEditor {
         flatten_annotations_pages.step(step);
         apply_redactions_pages.step(step);
         redacted_orphan_ids.step(step);
-        redacted_image_originals.step(step);
         flatten_forms_pages.step(step);
         deleted_form_fields.step(step);
         (step == Step::Begin).then(|| Checkpoint {
@@ -4897,7 +4872,6 @@ impl DocumentEditor {
                 properties.insert(
                     name.clone(),
                     crate::redaction::transform::PropertyList {
-                        reference: value.as_reference(),
                         dict: dict.clone(),
                     },
                 );
@@ -5190,7 +5164,6 @@ impl DocumentEditor {
         scope: &crate::redaction::transform::Scope,
         forms: &DocForms,
         resources: &Object,
-        mask_originals: &mut Vec<u32>,
     ) -> Result<()> {
         let colour_spaces = Self::colour_space_map_of(&self.source, resources)?;
         for placement in &scope.placements {
@@ -5200,14 +5173,13 @@ impl DocumentEditor {
             for key in ["SMask", "Mask"] {
                 if let Some(mask) = dict.get(key).and_then(|o| o.as_reference()) {
                     redact_copy::validate_copy_source(&self.source, mask, &colour_spaces)?;
-                    mask_originals.push(mask.id);
                 }
             }
         }
         for form in &scope.forms {
             let dict = self.source.load_object(form.source)?.as_dict().cloned().unwrap_or_default();
             let inner = forms.resources_of(&dict)?;
-            self.validate_scope(&form.scope, forms, &inner, mask_originals)?;
+            self.validate_scope(&form.scope, forms, &inner)?;
         }
         Ok(())
     }
@@ -5484,6 +5456,17 @@ impl DocumentEditor {
         } else {
             options
         };
+        // What a redaction took out may hang on objects the page no longer
+        // names: a content stream, an image inside a dropped form, the
+        // appearance of a dropped annotation. A redacted document is saved
+        // with only the objects it still reaches, whatever the options say.
+        let collected;
+        let options = if options.garbage_collect || self.redacted_pages.is_empty() {
+            options
+        } else {
+            collected = SaveOptions { garbage_collect: true, ..options.clone() };
+            &collected
+        };
         // A source with no usable /ID, saved unencrypted, gets one made from
         // the bytes the save wrote, so the writer keeps their digest.
         let hash_output = options.encryption.is_none()
@@ -5557,8 +5540,6 @@ impl DocumentEditor {
             &self.modified_objects,
             &self.page_order,
             &dropped_annots,
-            // the image sources destructive redaction replaced
-            &self.redacted_image_originals,
             cancel,
         )?;
         // ── end pdf_manipulator patch ──
@@ -6659,12 +6640,12 @@ impl DocumentEditor {
                                     let mut new_dict = page_dict.clone();
                                     if let Some(contents) = new_dict.get("Contents").cloned() {
                                         if let Some(r) = contents.as_reference() {
-                                            prune.redacted_image_originals.insert(r.id);
+                                            prune.replaced_originals.insert(r.id);
                                         }
                                         let resolved = self.source.resolve_object(&contents)?;
                                         for part in resolved.as_array().into_iter().flatten() {
                                             if let Some(r) = part.as_reference() {
-                                                prune.redacted_image_originals.insert(r.id);
+                                                prune.replaced_originals.insert(r.id);
                                             }
                                         }
                                     }
@@ -6997,11 +6978,8 @@ impl DocumentEditor {
                                     // *all* original content references with the single redacted
                                     // stream — not just entry 0. `redacted_ref` already carries
                                     // the fully redacted content of every original stream, so any other
-                                    // original entries left in the array would be pure
-                                    // duplicates, and every one of them is dropped from the
-                                    // output as an orphan (`redacted_orphan_ids`) regardless —
-                                    // leaving them referenced here produces a dangling
-                                    // `/Contents` entry that strict readers reject (#799, #941).
+                                    // original entries left in the array would write the
+                                    // content the redaction removed.
                                     // We know the addition's object id directly, so there's no
                                     // need to infer it positionally from the array.
                                     let contents_value = match overlay_additions_id {
@@ -8446,12 +8424,12 @@ impl DocumentEditor {
             self.dropped_only_ids(&prune)
         };
         // ── end pdf_manipulator patch ──
-        // ── pdf_manipulator patch: the reachability an original image a redaction replaced is judged by ──
+        // ── pdf_manipulator patch: the reachability an original an edit replaced is judged by ──
         // With garbage collection on the sweep's own reachable set answers;
         // with it off the same walk runs once, over what the output already
         // names, so a copy's original appears exactly when a kept page still
         // quotes it.
-        let redact_reach = if !prune.redacted_image_originals.is_empty() && !options.garbage_collect {
+        let replaced_reach = if !prune.replaced_originals.is_empty() && !options.garbage_collect {
             Some(self.collect_reachable_ids(
                 &prune,
                 Some((&xref_entries, &serializer.written_references())),
@@ -8495,9 +8473,8 @@ impl DocumentEditor {
                 continue;
             }
             // ── end pdf_manipulator patch ──
-            // #231 G6: never emit the original content stream of a
-            // destructively-redacted page (it holds the secret bytes),
-            // regardless of GC reachability.
+            // Never emit an object a sanitize scrubbed, regardless of GC
+            // reachability.
             if self.redacted_orphan_ids.contains(&obj_id) {
                 continue;
             }
@@ -8506,12 +8483,12 @@ impl DocumentEditor {
                 continue;
             }
             // ── end pdf_manipulator patch ──
-            // ── pdf_manipulator patch: an original image a redaction replaced is written only when something else still references it ──
+            // ── pdf_manipulator patch: an original an edit replaced is written only when something else still references it ──
             // Without garbage collection the walk's answer is taken by name.
             // With it there is no walk to take, so the reachable-set check
             // below decides alone.
-            if prune.redacted_image_originals.contains(&obj_id) {
-                let referenced_elsewhere = redact_reach
+            if prune.replaced_originals.contains(&obj_id) {
+                let referenced_elsewhere = replaced_reach
                     .as_ref()
                     .is_none_or(|interesting| interesting.contains(&obj_id));
                 if !referenced_elsewhere {
@@ -12659,15 +12636,12 @@ impl DocumentEditor {
         // here, at the dry run: nothing is recorded and the save is never
         // asked to fail halfway with a rejected copy.
         // A placement's /SMask and /Mask stencil are copied too, so they are
-        // proved and their originals kept out of the output like the image's.
+        // proved like the image.
         // A build without rendering queues no image copy, so there is
         // nothing to prove.
-        let mut originals = outcome.originals.clone();
         #[cfg(feature = "rendering")]
         {
-            let mut mask_originals = Vec::new();
-            self.validate_scope(&outcome.scope, &forms, &page_resources, &mut mask_originals)?;
-            originals.extend(mask_originals);
+            self.validate_scope(&outcome.scope, &forms, &page_resources)?;
         }
         let dropped_annots = self.redacted_annotations(src, rs, opts)?;
         let mut report = crate::redaction::RedactionReport {
@@ -12687,26 +12661,7 @@ impl DocumentEditor {
             report.annotations_removed =
                 report.annotations_removed.saturating_sub(*annotations_before);
         }
-        // The original /Contents object ids, which the save path hard-drops:
-        // the removed content must not survive even as an orphaned, GC-missed
-        // object.
-        let mut orphans = Vec::new();
-        if let Some(d) = page_obj.as_dict() {
-            match d.get("Contents") {
-                Some(Object::Reference(r)) => orphans.push(r.id),
-                Some(Object::Array(arr)) => {
-                    for it in arr {
-                        if let Object::Reference(r) = it {
-                            orphans.push(r.id);
-                        }
-                    }
-                },
-                _ => {},
-            }
-        }
         Ok(Some(DestructionPlan {
-            originals,
-            orphans,
             report,
             page: RedactedPage {
                 regions: rs.clone(),
@@ -12730,8 +12685,6 @@ impl DocumentEditor {
         let Some(plan) = plan else {
             return crate::redaction::RedactionReport::default();
         };
-        self.redacted_image_originals.extend(plan.originals);
-        self.redacted_orphan_ids.extend(plan.orphans);
         self.redacted_pages.insert(src, plan.page);
         self.apply_redactions_pages.insert(src);
         self.edit.record_edit();
@@ -12915,8 +12868,6 @@ impl DocumentEditor {
                 &self.modified_objects,
                 &self.page_order,
                 &dropped_annots,
-                // the image sources destructive redaction replaced
-                &self.redacted_image_originals,
             ),
             None,
             &HashMap::new(),

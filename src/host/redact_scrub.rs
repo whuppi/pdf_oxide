@@ -985,7 +985,6 @@ impl DocumentEditor {
                     &mut std::io::sink(),
                 )?
             };
-            self.redacted_image_originals.extend(outcome.originals.iter().copied());
             if let Some(page) = self.redacted_pages.get_mut(&src) {
                 page.scope = outcome.scope;
                 page.report = outcome.report;
@@ -1113,7 +1112,6 @@ impl DocumentEditor {
             self.place_descendant(&mut rewritten, in_place, prune, &mut scrub);
             self.finish_font(&mut rewritten, &mut scrub);
             let font = Object::Dictionary(rewritten.dict);
-            prune.redacted_image_originals.extend(rewritten.orphans);
             if in_place {
                 prune.overrides.insert(id, font);
             } else {
@@ -1126,7 +1124,6 @@ impl DocumentEditor {
         for (key, name, mut rewritten) in direct_rewrites {
             self.place_descendant(&mut rewritten, false, prune, &mut scrub);
             self.finish_font(&mut rewritten, &mut scrub);
-            prune.redacted_image_originals.extend(rewritten.orphans);
             scrub.fonts.entry(key).or_default().insert(name, Object::Dictionary(rewritten.dict));
             scrub.fonts_scrubbed += 1;
         }

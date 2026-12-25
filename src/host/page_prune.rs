@@ -42,13 +42,11 @@ const INHERITABLE: [&str; 4] = ["Resources", "MediaBox", "CropBox", "Rotate"];
 #[derive(Default)]
 pub(crate) struct PagePrune {
     pub excluded: HashSet<u32>,
-    // ── pdf_manipulator patch: the image sources a redaction replaced ──
-    /// The source image XObjects destructive redaction overwrote or dropped:
-    /// an original is written only when something else still references it,
-    /// with garbage collection on and off (the reachability walk's answer,
-    /// which garbage collection on already applies and garbage collection
-    /// off applies by name here).
-    pub redacted_image_originals: HashSet<u32>,
+    // ── pdf_manipulator patch: the content streams an image move replaced ──
+    /// The source streams a page's rewritten content replaced: an original is
+    /// written only when something else still references it, with garbage
+    /// collection on and off.
+    pub replaced_originals: HashSet<u32>,
     // ── end pdf_manipulator patch ──
     /// The kept source pages: the kids of the root `/Pages` node in the
     /// output. The reachability walk enters them directly, since the
@@ -101,16 +99,12 @@ pub(crate) fn plan(
     staged: &HashMap<u32, Object>,
     page_order: &[PageSlot],
     dropped_annots: &HashSet<u32>,
-    // ── pdf_manipulator patch: the image sources destructive redaction replaced ──
-    redacted_image_originals: &HashSet<u32>,
-    // ── end pdf_manipulator patch ──
 ) -> PagePrune {
     plan_cancellable(
         doc,
         staged,
         page_order,
         dropped_annots,
-        redacted_image_originals,
         &crate::cancel::CancelCheck::none(),
     )
     .expect("a plan that cannot be cancelled succeeds")
@@ -124,7 +118,6 @@ pub(crate) fn plan_cancellable(
     staged: &HashMap<u32, Object>,
     page_order: &[PageSlot],
     dropped_annots: &HashSet<u32>,
-    redacted_image_originals: &HashSet<u32>,
     cancel: &crate::cancel::CancelCheck,
 ) -> crate::error::Result<PagePrune> {
     let mut p = Planner {
@@ -136,9 +129,6 @@ pub(crate) fn plan_cancellable(
         dropped_pages: HashSet::new(),
         removed_names: HashSet::new(),
     };
-    // ── pdf_manipulator patch: the image sources destructive redaction replaced ──
-    p.out.redacted_image_originals = redacted_image_originals.clone();
-    // ── end pdf_manipulator patch ──
     p.run(page_order);
     cancel.check()?;
     Ok(p.out)
