@@ -16,6 +16,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::ops::Deref;
+use std::sync::Arc;
 
 /// One step of an undoable operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,7 +54,9 @@ impl<T: Eq + Hash + Clone> Journal for JournalSet<T> {
 /// A `HashMap` that can undo the changes made since [`Self::begin`].
 #[derive(Debug, Clone)]
 pub(crate) struct JournalMap<K, V> {
-    map: HashMap<K, V>,
+    /// Shared with whoever reads the entries as they are now; a change while
+    /// they do copies the map.
+    map: Arc<HashMap<K, V>>,
     /// What each key changed since `begin` held then: `None` for no entry.
     /// `None` itself when no journal is open.
     before: Option<HashMap<K, Option<V>>>,
@@ -61,7 +64,12 @@ pub(crate) struct JournalMap<K, V> {
 
 impl<K: Eq + Hash + Clone, V: Clone> JournalMap<K, V> {
     pub(crate) fn new() -> Self {
-        Self { map: HashMap::new(), before: None }
+        Self { map: Arc::new(HashMap::new()), before: None }
+    }
+
+    /// The entries as they are now, held without a copy.
+    pub(crate) fn shared(&self) -> Arc<HashMap<K, V>> {
+        Arc::clone(&self.map)
     }
 
     /// Starts recording. Allocates nothing until something changes.
@@ -79,10 +87,12 @@ impl<K: Eq + Hash + Clone, V: Clone> JournalMap<K, V> {
     /// Puts back every entry changed since `begin`.
     pub(crate) fn rollback(&mut self) {
         debug_assert!(self.before.is_some(), "the journal is gone: the map was replaced as a whole while it was open");
-        for (key, old) in self.before.take().into_iter().flatten() {
+        let before = self.before.take();
+        let map = Arc::make_mut(&mut self.map);
+        for (key, old) in before.into_iter().flatten() {
             match old {
-                Some(value) => self.map.insert(key, value),
-                None => self.map.remove(&key),
+                Some(value) => map.insert(key, value),
+                None => map.remove(&key),
             };
         }
     }
@@ -106,7 +116,7 @@ impl<K: Eq + Hash + Clone, V: Clone> JournalMap<K, V> {
 
     pub(crate) fn insert(&mut self, key: K, value: V) -> Option<V> {
         self.record(&key);
-        self.map.insert(key, value)
+        Arc::make_mut(&mut self.map).insert(key, value)
     }
 
     pub(crate) fn remove<Q>(&mut self, key: &Q) -> Option<V>
@@ -117,7 +127,7 @@ impl<K: Eq + Hash + Clone, V: Clone> JournalMap<K, V> {
         if let Some((key, _)) = self.map.get_key_value(key) {
             let key = key.clone();
             self.record(&key);
-            return self.map.remove(key.borrow());
+            return Arc::make_mut(&mut self.map).remove(key.borrow());
         }
         None
     }
@@ -131,34 +141,34 @@ impl<K: Eq + Hash + Clone, V: Clone> JournalMap<K, V> {
             let found = found.clone();
             self.record(&found);
         }
-        self.map.get_mut(key)
+        Arc::make_mut(&mut self.map).get_mut(key)
     }
 
     pub(crate) fn entry(&mut self, key: K) -> Entry<'_, K, V> {
         self.record(&key);
-        self.map.entry(key)
+        Arc::make_mut(&mut self.map).entry(key)
     }
 
     pub(crate) fn clear(&mut self) {
         self.record_all();
-        self.map.clear();
+        Arc::make_mut(&mut self.map).clear();
     }
 
     pub(crate) fn values_mut(&mut self) -> std::collections::hash_map::ValuesMut<'_, K, V> {
         self.record_all();
-        self.map.values_mut()
+        Arc::make_mut(&mut self.map).values_mut()
     }
 
     #[cfg(test)]
     pub(crate) fn iter_mut(&mut self) -> std::collections::hash_map::IterMut<'_, K, V> {
         self.record_all();
-        self.map.iter_mut()
+        Arc::make_mut(&mut self.map).iter_mut()
     }
 
     #[cfg(test)]
     pub(crate) fn retain(&mut self, keep: impl FnMut(&K, &mut V) -> bool) {
         self.record_all();
-        self.map.retain(keep);
+        Arc::make_mut(&mut self.map).retain(keep);
     }
 }
 

@@ -169,6 +169,8 @@ fn left_of_each_line(source: &[u8], leading: f32, low: f32, high: f32) -> [usize
 /// The pass widens a box by half a point of its own.
 const PAD: f32 = 0.5;
 
+/// No Dart battery sees it: the leading and the way a producer moves from line to
+/// line are the content stream's, which the package's builder does not choose.
 #[test]
 fn a_box_round_one_line_takes_that_line_alone() {
     let all = LINES.map(str::len);

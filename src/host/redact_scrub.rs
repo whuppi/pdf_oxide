@@ -1137,6 +1137,7 @@ impl DocumentEditor {
         pages.sort();
         let mut page_ids = HashSet::new();
         for src in &pages {
+            crate::cancel::poll()?;
             page_ids.insert(self.source.get_page_ref(*src)?.id);
         }
         let mut strip = StructureStrip {
@@ -1221,21 +1222,23 @@ impl DocumentEditor {
         Ok(())
     }
 
-    /// Gives each redacted page that is also flattened its flattened
-    /// appearances and decides the page again with them drawn first, so the
-    /// redaction removes what a flattened value shows under a box. The pages
-    /// are decided again on every save: the flattening may be queued after
-    /// the redaction was applied.
+    /// Decides again each redacted page that an edit changed: one that is also
+    /// flattened, with its flattened appearances drawn first, so the redaction
+    /// removes what a flattened value shows under a box, and any page when
+    /// objects are staged, since a mark or a font may have been staged on it.
+    /// The pages are decided again on every save: the edit may have come after
+    /// the redaction was applied, and what it drew under a box goes too.
     pub(super) fn prepare_flat_redactions(&mut self) -> Result<()> {
         let mut pages: Vec<usize> = self.redacted_pages.keys().copied().collect();
         pages.sort();
         let acro_form = self.source().acro_form();
+        let staged = !self.staged_objects().is_empty();
         for src in pages {
             crate::cancel::poll()?;
             let annots = self.flatten_annotations_pages.contains_key(&src);
             let widgets = self.flatten_forms_pages.contains(&src);
             let had = self.redacted_pages[&src].flat.is_some();
-            if !annots && !widgets && !had {
+            if !annots && !widgets && !had && !staged {
                 continue;
             }
             let mut flat = FlatPage {
@@ -1256,32 +1259,35 @@ impl DocumentEditor {
                 self.push_flat_set(&mut flat, drawn.appearances, "FlatForm");
             }
             let flat = (!flat.sets.is_empty()).then_some(flat);
-            let outcome = {
+            let (outcome, fonts) = {
+                let _staged = self.staged_view();
                 let page = &self.redacted_pages[&src];
-                let resources = Self::with_flat_xobjects(
-                    &self.source,
-                    Self::inherited_resources(&self.source, src)?,
-                    flat.as_ref(),
-                )?;
+                let resources = Self::inherited_resources(&self.source, src)?;
+                let fonts = Self::font_metrics_of(&self.source, &resources, None, true)?;
+                let resources = Self::with_flat_xobjects(&self.source, resources, flat.as_ref())?;
                 let images = Self::image_resources_of(&self.source, &resources, flat.as_ref())?;
                 let forms = DocForms {
                     source: &self.source,
                     page_resources: resources,
                     flat: flat.as_ref(),
                 };
-                Self::run_redaction_pass(
+                let outcome = Self::run_redaction_pass(
                     &page.regions,
                     &page.opts,
-                    &page.fonts,
+                    &fonts,
                     &images,
                     &forms,
                     self.source.page_operators(src)?,
                     flat.as_ref().map_or(&[][..], |flat| flat.overlay.as_slice()),
                     None,
                     &mut std::io::sink(),
-                )?
+                )?;
+                #[cfg(feature = "rendering")]
+                self.validate_scope(&outcome.scope, &forms, &forms.page_resources)?;
+                (outcome, fonts)
             };
             if let Some(page) = self.redacted_pages.get_mut(&src) {
+                page.fonts = fonts;
                 page.scope = outcome.scope;
                 page.report = outcome.report;
                 page.flat = flat;
@@ -1396,7 +1402,10 @@ impl DocumentEditor {
         if self.redacted_pages.is_empty() {
             return Ok(scrub);
         }
-        let Computed { rewrites, direct_rewrites, names, structure } = self.compute_scrub()?;
+        let Computed { rewrites, direct_rewrites, names, structure } = {
+            let _staged = self.staged_view();
+            self.compute_scrub()?
+        };
 
         let mut copies: HashMap<u32, u32> = HashMap::new();
         for (id, in_place, mut rewritten) in rewrites {

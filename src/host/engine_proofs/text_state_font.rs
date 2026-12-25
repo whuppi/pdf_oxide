@@ -57,6 +57,8 @@ fn glyphs(doc: &PdfDocument) -> Vec<(char, f32, f32, String)> {
     chars.iter().map(|c| (c.char, c.origin_x, c.origin_y, c.font_name.clone())).collect()
 }
 
+/// No Dart battery sees it: the origin of each glyph, which shows whose widths
+/// moved the pen, is in no result the package returns.
 #[test]
 fn a_font_an_ext_g_state_sets_reads_and_advances_the_text() {
     let doc = page(b"BT /F1 40 Tf q /GS1 gs 1 0 0 1 20 150 Tm <0102> Tj Q 1 0 0 1 20 40 Tm (M) Tj ET\n");
@@ -84,6 +86,8 @@ fn a_page_with_no_font_but_a_state_s_is_read() {
     assert_eq!(glyphs(&doc).len(), 2);
 }
 
+/// No Dart battery sees it: a form whose font comes from its own graphics state is
+/// made of objects the package's builder does not write.
 #[test]
 fn a_form_s_own_state_sets_the_font_of_its_text() {
     let doc = page(b"/Fm0 Do BT /F1 12 Tf 1 0 0 1 20 40 Tm (M) Tj ET\n");

@@ -97,6 +97,7 @@ pub(crate) mod appearance_fill;
 pub mod images;
 pub mod image_embed;
 pub(crate) mod staged;
+pub(crate) mod staged_view;
 pub(crate) mod incremental;
 #[cfg(feature = "rendering")]
 pub(crate) mod named_glyphs;

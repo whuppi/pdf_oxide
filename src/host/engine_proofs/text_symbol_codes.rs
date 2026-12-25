@@ -192,6 +192,8 @@ fn read(doc: &PdfDocument) -> std::collections::BTreeMap<usize, (char, f32)> {
     glyphs.iter().map(|c| (line(c.origin_y), (c.char, c.advance_width * 100.0))).collect()
 }
 
+/// No Dart battery sees it: the advance of a single glyph is in no result the
+/// package returns, and a wrong character may read right through a `/ToUnicode`.
 #[test]
 fn every_code_of_the_symbol_fonts_reads_and_advances_as_adobes_files_say() {
     for (font, rows) in [("Symbol", &SYMBOL[..]), ("ZapfDingbats", &DINGBATS[..])] {

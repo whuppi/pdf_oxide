@@ -170,6 +170,8 @@ mod redact_overhang;
 #[cfg(feature = "rendering")]
 mod redact_shared_content;
 #[cfg(feature = "rendering")]
+mod redact_staged;
+#[cfg(feature = "rendering")]
 mod redact_type1;
 #[cfg(feature = "rendering")]
 mod redact_text_random;

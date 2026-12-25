@@ -758,6 +758,9 @@ struct DroppedAnnotation {
 /// What destroying regions on one page records in the editor, worked out
 /// without changing it.
 struct DestructionPlan {
+    /// The annotations this session added that go, by their place in the
+    /// page's list.
+    dropped_added: Vec<usize>,
     report: crate::redaction::RedactionReport,
     page: RedactedPage,
 }
@@ -3920,8 +3923,7 @@ impl DocumentEditor {
             if let Some(&src) = redacted_page_at.get(&id) {
                 if let Some(page) = self.redacted_pages.get(&src) {
                     if let Some(dict) = self
-                        .source
-                        .load_object(ObjectRef::new(id, 0))
+                        .staged_object(ObjectRef::new(id, 0))
                         .ok()
                         .as_ref()
                         .and_then(|o| o.as_dict())
@@ -4179,19 +4181,6 @@ impl DocumentEditor {
         Ok(prune.cut(r.id, base))
     }
 
-    /// Like `load_source_object`, but the prune plan's replacement wins, and
-    /// its cuts apply to what is found.
-    fn pruned_or_source_object(
-        &self,
-        prune: &crate::host::page_prune::PagePrune,
-        r: ObjectRef,
-    ) -> Result<Object> {
-        let base = match prune.overrides.get(&r.id) {
-            Some(pruned) => pruned.clone(),
-            None => self.load_source_object(r)?,
-        };
-        Ok(prune.cut(r.id, base))
-    }
 
     // an unchanged source stream is copied, not loaded
     /// Writes unstaged source object `r` as a chunked copy of its stream
@@ -4951,6 +4940,7 @@ impl DocumentEditor {
                 None => fonts.clone(),
             };
             for (name, font) in fonts.as_dict().into_iter().flatten() {
+                crate::cancel::poll()?;
                 named.push((name.clone(), font.clone()));
             }
         }
@@ -4959,6 +4949,7 @@ impl DocumentEditor {
         }
         let mut map = HashMap::new();
         for (name, font) in named {
+            crate::cancel::poll()?;
             let resolved = match font.as_reference() {
                 Some(r) => match flat.and_then(|flat| Some((flat, flat.extra(r.id)?))) {
                     Some((flat, extra)) => flat.inline_extras(extra, 8),
@@ -5109,6 +5100,7 @@ impl DocumentEditor {
         page: &RedactedPage,
         copies: &ScopeIds,
     ) -> Result<Object> {
+        let _staged = self.staged_view();
         let resources = Self::inherited_resources(&self.source, page_index)?;
         let rewritten = Self::rewritten_resources(&self.source, &resources, &page.scope, copies)?;
         // The flattened appearances a surviving `Do` still draws.
@@ -5237,6 +5229,7 @@ impl DocumentEditor {
     /// reachability walk: the fonts and colour spaces of a form copy's
     /// resources, the function of a mesh copy, the rest of a pattern copy.
     fn copy_sources(&self, page_index: usize, page: &RedactedPage) -> Result<Vec<Object>> {
+        let _staged = self.staged_view();
         let page_resources = Self::inherited_resources(&self.source, page_index)?;
         let forms = DocForms { source: &self.source, page_resources, flat: page.flat.as_ref() };
         let mut out = Vec::new();
@@ -6568,11 +6561,14 @@ impl DocumentEditor {
                                 // a stream and its /Length. All are allocated with the rest of
                                 // the page's ids so the /Resources rebuild can name them.
                                 let mut redaction_ids = match self.redacted_pages.get(&source_page_index) {
-                                    Some(page) => Self::allocate_scope_ids(
-                                        &self.source,
-                                        &mut self.next_object_id,
-                                        &page.scope,
-                                    )?,
+                                    Some(page) => {
+                                        let _staged = self.staged_view();
+                                        Self::allocate_scope_ids(
+                                            &self.source,
+                                            &mut self.next_object_id,
+                                            &page.scope,
+                                        )?
+                                    },
                                     None => ScopeIds::default(),
                                 };
                                 if let Some(page) = self.redacted_pages.get(&source_page_index) {
@@ -7410,9 +7406,9 @@ impl DocumentEditor {
                                     if let Some(resources_ref) =
                                         page_dict.get("Resources").and_then(|r| r.as_reference())
                                     {
-                                        // ── pdf_manipulator patch: the prune plan's resource dictionary wins ──
+                                        // ── pdf_manipulator patch: the prune plan's resource dictionary wins, then a staged one ──
                                         let mut resources_obj =
-                                            self.pruned_or_source_object(&prune, resources_ref)?;
+                                            self.staged_or_source_object(&prune, resources_ref)?;
                                         // ── end pdf_manipulator patch ──
 
                                         // Inject new XObject refs into Resources dict
@@ -7424,8 +7420,7 @@ impl DocumentEditor {
                                                 {
                                                     Some(Object::Dictionary(d)) => d.clone(),
                                                     Some(Object::Reference(r)) => self
-                                                        .source
-                                                        .load_object(*r)
+                                                        .staged_object(*r)
                                                         .ok()
                                                         .and_then(|o| o.as_dict().cloned())
                                                         .unwrap_or_default(),
@@ -7474,7 +7469,7 @@ impl DocumentEditor {
                                         let resources_dict = match resources {
                                             Object::Dictionary(d) => Some(d.clone()),
                                             Object::Reference(r) => self
-                                                .pruned_or_source_object(&prune, *r)
+                                                .staged_or_source_object(&prune, *r)
                                                 .ok()
                                                 .and_then(|o| o.as_dict().cloned()),
                                             _ => None,
@@ -7487,7 +7482,7 @@ impl DocumentEditor {
                                                 let font_dict = match fonts {
                                                     Object::Dictionary(d) => Some(d.clone()),
                                                     Object::Reference(r) => self
-                                                        .pruned_or_source_object(&prune, *r)
+                                                        .staged_or_source_object(&prune, *r)
                                                         .ok()
                                                         .and_then(|o| o.as_dict().cloned()),
                                                     _ => None,
@@ -7967,6 +7962,7 @@ impl DocumentEditor {
                                 if let (Some((content_id, length_id)), Some(page)) =
                                     (destructive_redaction, self.redacted_pages.get(&source_page_index))
                                 {
+                                    let _staged = self.staged_view();
                                     Self::write_redacted_content(
                                         &self.source,
                                         source_page_index,
@@ -8650,7 +8646,11 @@ impl DocumentEditor {
                 // its /AP stream, which the sweep above did not write.
                 .filter(|(&id, _)| {
                     reachable_ids.as_ref().is_none_or(|reachable| {
-                        reachable.contains(&id) || all_source_ids.binary_search(&id).is_err()
+                        // What a redaction took from a page may be an object an edit
+                        // staged, which the page no longer names.
+                        reachable.contains(&id)
+                            || (self.redacted_pages.is_empty()
+                                && all_source_ids.binary_search(&id).is_err())
                     })
                 })
                 // ── end pdf_manipulator patch ──
@@ -9689,6 +9689,14 @@ impl DocumentEditor {
         self.flatten_annotations_pages
             .insert(source_page, FlattenedAnnotations { ids, pending });
         Ok(())
+    }
+
+    /// Lets every read of the source document see the staged objects, until
+    /// the returned value is dropped. The redaction reads through it, so it
+    /// decides and writes the page the edits before it left.
+    pub(crate) fn staged_view(&self) -> Option<crate::host::staged_view::Laid> {
+        (!self.modified_objects.is_empty())
+            .then(|| self.source.staged.lay(self.modified_objects.shared()))
     }
 
     /// The object `r` as the next save would read it.
@@ -12442,6 +12450,32 @@ impl DocumentEditor {
         }
     }
 
+    /// The annotations this session added to source page `src` that a redaction
+    /// over `rs` drops, by their place in the page's list: those whose rectangle
+    /// meets a padded region. One a flatten draws is left to the pass, which
+    /// cuts what it drew.
+    fn added_annotations_under(
+        &self,
+        src: usize,
+        rs: &crate::redaction::RegionSet,
+        opts: &crate::redaction::RedactionOptions,
+    ) -> Vec<usize> {
+        let drawn = self.flatten_annotations_pages.get(&src).map_or(0, |flat| flat.pending);
+        self.modified_annotations
+            .get(&src)
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter(|(_, annotation)| annotation.is_new())
+            .skip(drawn)
+            .filter(|(_, annotation)| {
+                let rect = annotation.rect();
+                rs.regions.iter().any(|region| region.intersects_rect(&rect, opts.edge_padding))
+            })
+            .map(|(at, _)| at)
+            .collect()
+    }
+
     /// Whether a redaction over `rs` drops the annotation `dict`: its /Rect
     /// meets a padded region or cannot be read.
     fn annotation_meets(
@@ -12469,6 +12503,7 @@ impl DocumentEditor {
         let annots = self.source.resolve_object(annots)?;
         let mut out = Vec::new();
         for entry in annots.as_array().into_iter().flatten() {
+            crate::cancel::poll()?;
             let id = entry.as_reference().map(|r| r.id);
             if id.is_some_and(|id| !redacted.dropped_annots.contains(&id)) {
                 continue;
@@ -12706,12 +12741,12 @@ impl DocumentEditor {
         if rs.is_empty() {
             return Ok(None);
         }
-        let page_ref = self.source.get_page_ref(src)?;
-        let page_obj = self.source.load_object(page_ref)?;
-        // The pass reads the source's content, so a page redacted before must
-        // be redacted again over its earlier regions too, or the new record
-        // replaces the old one and the earlier removals come back. The report
-        // counts only what this call adds.
+        let _staged = self.staged_view();
+        let dropped_added = self.added_annotations_under(src, rs, opts);
+        // The pass reads the page as it was before any redaction, so a page
+        // redacted before must be redacted again over its earlier regions too,
+        // or the new record replaces the old one and the earlier removals come
+        // back. The report counts only what this call adds.
         let earlier = self
             .redacted_pages
             .get(&src)
@@ -12778,8 +12813,10 @@ impl DocumentEditor {
             report.annotations_removed =
                 report.annotations_removed.saturating_sub(*annotations_before);
         }
+        report.annotations_removed += dropped_added.len();
         Ok(Some(DestructionPlan {
             report,
+            dropped_added,
             page: RedactedPage {
                 regions: rs.clone(),
                 opts: *opts,
@@ -12803,6 +12840,15 @@ impl DocumentEditor {
         let Some(plan) = plan else {
             return crate::redaction::RedactionReport::default();
         };
+        if !plan.dropped_added.is_empty() {
+            if let Some(annotations) = self.modified_annotations.get_mut(&src) {
+                let mut at = 0;
+                annotations.retain(|_| {
+                    at += 1;
+                    !plan.dropped_added.contains(&(at - 1))
+                });
+            }
+        }
         self.redacted_pages.insert(src, plan.page);
         self.apply_redactions_pages.insert(src);
         self.edit.record_edit();

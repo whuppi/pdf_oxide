@@ -76,6 +76,8 @@ const CASES: [(&str, &str, &str, f32); 8] = [
     ("Helvetica, curly quotes", "/BaseFont /Helvetica", "'` ", 222.0 + 222.0 + 278.0),
 ];
 
+/// No Dart battery sees it: the glyph, the word and the span must agree on one
+/// place, and the package returns none of the three.
 #[test]
 fn a_word_after_characters_above_ascii_starts_where_a_reader_draws_it() {
     for (name, font, before, units) in CASES {
