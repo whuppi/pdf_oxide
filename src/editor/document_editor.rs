@@ -35,6 +35,8 @@ use std::path::Path;
 // A child module, so it reads the redacted pages and the forms their passes open.
 #[path = "../host/redact_scrub.rs"]
 mod redact_scrub;
+#[path = "../host/text_elsewhere.rs"]
+mod text_elsewhere;
 // ── end pdf_manipulator patch ──
 // ── pdf_manipulator patch: image bounds are edited on the belt ──
 #[path = "../host/image_mods.rs"]
@@ -12614,6 +12616,7 @@ impl DocumentEditor {
         }
         // ── end pdf_manipulator patch ──
         self.edit.record_edit();
+        self.name_text_elsewhere(&mut total)?;
         Ok(total)
     }
 
@@ -12838,9 +12841,23 @@ impl DocumentEditor {
             rs.push(RedactionRegion::from_rect(r[0], r[1], r[2], r[3], fill));
         }
         let plan = self.plan_destruction(src, &rs, opts, cancel)?;
-        let report = self.record_destruction(src, plan);
+        let mut report = self.record_destruction(src, plan);
         self.edit.record_edit();
+        self.name_text_elsewhere(&mut report)?;
         Ok(report)
+    }
+
+    /// Sets in `report` which places the redaction leaves hold text.
+    fn name_text_elsewhere(
+        &mut self,
+        report: &mut crate::redaction::RedactionReport,
+    ) -> Result<()> {
+        let places = self.text_elsewhere()?;
+        report.has_bookmarks = places.bookmarks;
+        report.has_metadata = places.metadata;
+        report.has_attachments = places.attachments;
+        report.has_form_values = places.form_values;
+        Ok(())
     }
 
     /// Drops every mark queued with [`Self::add_redaction`], on every page. A

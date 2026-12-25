@@ -83,6 +83,17 @@ pub struct RedactionReport {
     pub fonts_scrubbed: usize,
     /// Total bytes removed from the document (best-effort estimate).
     pub bytes_removed: u64,
+    // ── pdf_manipulator patch: the places a redaction leaves ──
+    /// The document has bookmarks.
+    pub has_bookmarks: bool,
+    /// The document has an XMP packet, or an `/Info` entry other than who made
+    /// the file and when.
+    pub has_metadata: bool,
+    /// The document lists attached files.
+    pub has_attachments: bool,
+    /// A form field that is left has a text value.
+    pub has_form_values: bool,
+    // ── end pdf_manipulator patch ──
 }
 
 #[cfg(test)]
