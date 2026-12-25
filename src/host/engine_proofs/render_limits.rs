@@ -166,6 +166,32 @@ fn draws_inside_forms_up_to_the_limit_render() {
     refused(rendered(a_form_that_draws(20_001)), "one past the limit");
 }
 
+/// Battery: the plan would hold too few group buffers, and no page shows it.
+#[test]
+fn a_form_first_reached_at_the_depth_limit_is_read_again_on_a_shorter_path() {
+    // A chain of 15 forms ends in F, which draws a group. The walk reaches F
+    // through the chain first, where it may not look inside it, and then
+    // through a soft mask.
+    let form = |id: u32, resources: String, group: &str| {
+        let dict = format!("/Type /XObject /Subtype /Form /BBox [0 0 9 9] {group} /Resources {resources}");
+        (id, stream_object(id, &dict, b""))
+    };
+    let mut more: Vec<(u32, Vec<u8>)> = (5..20)
+        .map(|id| form(id, format!("<< /XObject << /A {} 0 R >> >>", id + 1), ""))
+        .collect();
+    more.push(form(20, "<< /XObject << /B 21 0 R >> >>".to_string(), ""));
+    more.push(form(21, "<< >>".to_string(), "/Group << /S /Transparency >>"));
+    let bytes = page(
+        "0 0 10 10",
+        "<< /XObject << /A 5 0 R >> /ExtGState << /G << /SMask << /G 20 0 R >> >> >> >>",
+        "",
+        more,
+    );
+    let doc = PdfDocument::from_bytes(bytes).expect("opens");
+    let resources = doc.get_page_resources(0).expect("resources");
+    assert_eq!(crate::rendering::band::group_depth(&doc, &resources).expect("walks"), 2);
+}
+
 /// Battery: the row it refuses is 1.6 GB.
 #[test]
 fn a_page_wider_than_a_row_may_be_is_refused() {
