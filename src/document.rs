@@ -14496,11 +14496,10 @@ impl PdfDocument {
         // consumers do.
         // ── pdf_manipulator patch: the cancel check rides to the char extraction ──
         self.stamp_char_x_offsets(page_index, &mut spans, cancel);
-        // ── pdf_manipulator patch: an accent drawn over its letter is one character ──
+        // An accent drawn over its letter is one character.
         for span in &mut spans {
             compose_overlaid_accents(span);
         }
-        // ── end pdf_manipulator patch ──
         // A cancel the stamping swallowed is reported here.
         crate::cancel::poll()?;
         // ── end pdf_manipulator patch ──
