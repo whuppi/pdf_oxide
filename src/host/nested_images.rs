@@ -12,22 +12,17 @@
 //! A form drawn more than once on the page, or reached by one path from
 //! several `Do`s, is one form: the edit shows in every draw of it on that page.
 
-use super::image_mods::{damaged, mul, ImageModStage, Moved, Stage, IDENTITY, M};
+use super::image_mods::{damaged, ImageModStage, Moved, Stage};
 use super::{DocumentEditor, ImageModification};
-use crate::content::operators::Operator;
 use crate::document::PdfDocument;
 use crate::error::{Error, Result};
 use crate::host::content::InlineImages;
-use crate::host::images::inventory::{inherited_resources, too_many_draws, xobject_dict, MAX_DRAWS_IN_FORMS};
+use crate::host::images::inventory::{inherited_resources, xobject_dict};
+use crate::host::images::walk::{draws, Draw, FormKey, Visitor, Walker, IDENTITY, M};
 use crate::object::{Object, ObjectRef};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-#[cfg(test)]
-thread_local! {
-    /// The forms the walk has read on this thread.
-    pub(crate) static FORM_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
 
 /// The deepest chain of forms a page's images are looked for in.
 const MAX_DEPTH: usize = 8;
@@ -93,21 +88,13 @@ fn walk_edited(source: &PdfDocument, page_index: usize, staged: Staged<'_>) -> R
     };
     let page = match staged.page {
         Some(mods) => {
-            draws(source, Moved::new(operators, Stage::new(mods, IDENTITY)), &resources, None)?
+            draws(source, Moved::new(operators, Stage::new(mods, IDENTITY)), &resources, None, false, false)?
         },
-        None => draws(source, operators, &resources, None)?,
+        None => draws(source, operators, &resources, None, false, false)?,
     };
-    let mut walker = Walker {
-        source,
-        staged,
-        read: HashMap::new(),
-        imaged: HashMap::new(),
-        looked: 0,
-        inner: 0,
-        out: Walk::default(),
-    };
-    walker.enter(&page, IDENTITY, &mut Vec::new(), &mut Vec::new())?;
-    Ok(walker.out)
+    let mut listing = Listing { source, staged, out: Walk::default() };
+    Walker::new(source, MAX_DEPTH, false, false).walk(&page, &resources, &mut listing)?;
+    Ok(listing.out)
 }
 
 /// The content of the form `form`, whose space sits at `ctm` in page space,
@@ -168,225 +155,58 @@ fn number(object: &Object) -> Option<f32> {
     }
 }
 
-/// A form's `/Matrix`, the identity when it has none or a malformed one.
-fn form_matrix(source: &PdfDocument, dict: &HashMap<String, Object>) -> M {
-    let Some(Ok(array)) = dict.get("Matrix").map(|m| source.resolve_object(m)) else {
-        return IDENTITY;
-    };
-    let Some(items) = array.as_array() else {
-        return IDENTITY;
-    };
-    let numbers: Vec<f32> = items.iter().filter_map(number).collect();
-    match numbers[..] {
-        [a, b, c, d, e, f] if items.len() == 6 => [a, b, c, d, e, f],
-        _ => IDENTITY,
-    }
-}
 
-/// A form and whose `/Resources` its content is read with: its own, or an
-/// ancestor's (`None` for the page's).
-type FormKey = (ObjectRef, Option<ObjectRef>);
-
-/// One `Do` of a content that draws an image or a form, with the transform in
-/// force at it in the content's own space.
-enum Draw {
-    Image {
-        name: String,
-        matrix: M,
-    },
-    Form {
-        name: String,
-        key: FormKey,
-        /// The form's `/Matrix` composed with the transform at its `Do`.
-        matrix: M,
-        resources: Rc<HashMap<String, Object>>,
-    },
-}
-
-/// The `Do`s of a content that draw an image or a form.
-fn draws(
-    source: &PdfDocument,
-    operators: impl Iterator<Item = Result<Operator>>,
-    resources: &Rc<HashMap<String, Object>>,
-    owner: Option<ObjectRef>,
-) -> Result<Vec<Draw>> {
-    let xobjects = resources.get("XObject").and_then(|x| xobject_dict(source, x)).unwrap_or_default();
-    let mut stride = crate::cancel::Stride::job();
-    let mut ctm = IDENTITY;
-    let mut saved: Vec<M> = Vec::new();
-    let mut out = Vec::new();
-    for op in operators {
-        stride.tick()?;
-        match op? {
-            Operator::SaveState => saved.push(ctm),
-            Operator::RestoreState => {
-                if let Some(state) = saved.pop() {
-                    ctm = state;
-                }
-            },
-            Operator::Cm { a, b, c, d, e, f } => ctm = mul([a, b, c, d, e, f], ctm),
-            Operator::Do { name } => {
-                let Some(target) = xobjects.get(&name) else {
-                    continue;
-                };
-                let Ok(object) = source.resolve_object(target) else {
-                    continue;
-                };
-                let Object::Stream { dict, .. } = &object else {
-                    continue;
-                };
-                match dict.get("Subtype").and_then(Object::as_name) {
-                    Some("Image") => out.push(Draw::Image { name, matrix: ctm }),
-                    Some("Form") => {
-                        let Some(form) = target.as_reference() else {
-                            continue;
-                        };
-                        let own = dict
-                            .get("Resources")
-                            .and_then(|r| source.resolve_object(r).ok())
-                            .and_then(|r| r.as_dict().cloned());
-                        let (owner, resources) = match own {
-                            Some(own) => (Some(form), Rc::new(own)),
-                            None => (owner, Rc::clone(resources)),
-                        };
-                        let matrix = mul(form_matrix(source, dict), ctm);
-                        out.push(Draw::Form { name, key: (form, owner), matrix, resources });
-                    },
-                    _ => {},
-                }
-            },
-            _ => {},
-        }
-    }
-    Ok(out)
-}
-
-/// The walk of one page's forms: each form's content is read once, however
-/// often it is drawn, and only forms that lead to an image are entered.
-struct Walker<'a, 's> {
+/// The editor's listing over the shared walk: the placements, the forms on the
+/// way to them, and a moved form read as the save writes it.
+struct Listing<'a, 's> {
     source: &'a PdfDocument,
     staged: Staged<'s>,
-    read: HashMap<FormKey, Rc<Vec<Draw>>>,
-    /// Whether a form, entered at a depth, leads to an image.
-    imaged: HashMap<(FormKey, usize), bool>,
-    looked: usize,
-    /// The draws made inside forms so far.
-    inner: usize,
     out: Walk,
 }
 
-impl Walker<'_, '_> {
-    fn read(&mut self, key: FormKey, resources: &Rc<HashMap<String, Object>>) -> Result<Rc<Vec<Draw>>> {
-        if let Some(draws) = self.read.get(&key) {
-            return Ok(Rc::clone(draws));
-        }
-        #[cfg(test)]
-        FORM_READS.with(|reads| reads.set(reads.get() + 1));
-        let operators = self.source.form_operators(key.0)?;
-        let draws = Rc::new(draws(self.source, operators, resources, key.1)?);
-        self.read.insert(key, Rc::clone(&draws));
-        Ok(draws)
-    }
-
-    /// Whether the form `key`, entered below the forms in `open`, leads to an
-    /// image; the second value says that a cycle cut the look short.
-    fn leads_to_image(
+impl Visitor for Listing<'_, '_> {
+    fn image(
         &mut self,
-        key: FormKey,
-        resources: &Rc<HashMap<String, Object>>,
-        open: &mut Vec<ObjectRef>,
-    ) -> Result<(bool, bool)> {
-        if let Some(&known) = self.imaged.get(&(key, open.len())) {
-            return Ok((known, false));
-        }
-        self.looked += 1;
-        if self.looked > MAX_DRAWS_IN_FORMS {
-            return Err(too_many_draws());
-        }
-        let mut cut = false;
-        let mut found = false;
-        let draws = self.read(key, resources)?;
-        open.push(key.0);
-        for draw in draws.iter() {
-            match draw {
-                Draw::Image { .. } => found = true,
-                Draw::Form { key, resources, .. } => {
-                    if open.contains(&key.0) {
-                        cut = true;
-                    } else if open.len() < MAX_DEPTH {
-                        let (below, short) = self.leads_to_image(*key, resources, open)?;
-                        found |= below;
-                        cut |= short;
-                    }
-                },
-            }
-            if found {
-                break;
-            }
-        }
-        open.pop();
-        if found || !cut {
-            self.imaged.insert((key, open.len()), found);
-        }
-        Ok((found, cut))
+        path: &[String],
+        name: &str,
+        _target: &Object,
+        matrix: M,
+        _resources: &Rc<HashMap<String, Object>>,
+    ) -> Result<()> {
+        self.out.placements.push(Placement { path: path.to_vec(), name: name.to_string(), matrix });
+        Ok(())
     }
 
-    fn enter(&mut self, list: &[Draw], ctm: M, path: &mut Vec<String>, open: &mut Vec<ObjectRef>) -> Result<()> {
-        let mut stride = crate::cancel::Stride::job();
-        for draw in list {
-            stride.tick()?;
-            if !path.is_empty() {
-                self.inner += 1;
-                if self.inner > MAX_DRAWS_IN_FORMS {
-                    return Err(too_many_draws());
-                }
-            }
-            match draw {
-                Draw::Image { name, matrix } => {
-                    let matrix = mul(*matrix, ctm);
-                    self.out.placements.push(Placement { path: path.clone(), name: name.clone(), matrix });
-                },
-                Draw::Form { name, key, matrix, resources } => {
-                    let form = key.0;
-                    if path.len() >= MAX_DEPTH || open.contains(&form) {
-                        continue;
-                    }
-                    let form_ctm = mul(*matrix, ctm);
-                    let mut at = path.clone();
-                    at.push(name.clone());
-                    let moved = self.staged.forms.and_then(|forms| forms.get(&at));
-                    if moved.is_none() && !self.leads_to_image(*key, resources, open)?.0 {
-                        continue;
-                    }
-                    // A copy is written once, against the transform of the
-                    // first draw of its path.
-                    let first = self
-                        .out
-                        .forms
-                        .entry(at.clone())
-                        .or_insert_with(|| FormEntry {
-                            form,
-                            ctm: form_ctm,
-                            resources: (**resources).clone(),
-                        })
-                        .ctm;
-                    let inner = match moved {
-                        Some(mods) => {
-                            let moved = Moved::new(self.source.form_operators(form)?, Stage::new(mods, first));
-                            Rc::new(draws(self.source, moved, resources, key.1)?)
-                        },
-                        None => self.read(*key, resources)?,
-                    };
-                    path.push(name.clone());
-                    open.push(form);
-                    let entered = self.enter(&inner, form_ctm, path, open);
-                    open.pop();
-                    path.pop();
-                    entered?;
-                },
-            }
-        }
+    fn inline(
+        &mut self,
+        _dict: &HashMap<String, Object>,
+        _data: &[u8],
+        _matrix: M,
+        _resources: &Rc<HashMap<String, Object>>,
+    ) -> Result<()> {
         Ok(())
+    }
+
+    fn entering(
+        &mut self,
+        path: &[String],
+        key: FormKey,
+        ctm: M,
+        resources: &Rc<HashMap<String, Object>>,
+    ) -> Result<Option<Vec<Draw>>> {
+        // A copy is written once, against the transform of the first draw of
+        // its path.
+        let first = self
+            .out
+            .forms
+            .entry(path.to_vec())
+            .or_insert_with(|| FormEntry { form: key.0, ctm, resources: (**resources).clone() })
+            .ctm;
+        let Some(mods) = self.staged.forms.and_then(|forms| forms.get(path)) else {
+            return Ok(None);
+        };
+        let moved = Moved::new(self.source.form_operators(key.0)?, Stage::new(mods, first));
+        draws(self.source, moved, resources, key.1, false, false).map(Some)
     }
 }
 

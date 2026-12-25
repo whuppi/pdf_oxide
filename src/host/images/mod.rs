@@ -14,6 +14,7 @@
 //! also holds the row-at-a-time resampler those rows go through.
 
 pub mod inventory;
+pub(crate) mod walk;
 
 /// The error for a size the engine will not compute or allocate. It is a
 /// limit, never a fault in an image's own data, so `extractImages` fails the

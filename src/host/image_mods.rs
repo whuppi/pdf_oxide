@@ -15,21 +15,7 @@ use crate::redaction::serialize::serialize_operator;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 
-pub(super) type M = [f32; 6];
-
-pub(super) const IDENTITY: M = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-
-/// `m` applied first, then `n` (row-vector convention).
-pub(super) fn mul(m: M, n: M) -> M {
-    [
-        m[0] * n[0] + m[1] * n[2],
-        m[0] * n[1] + m[1] * n[3],
-        m[2] * n[0] + m[3] * n[2],
-        m[2] * n[1] + m[3] * n[3],
-        m[4] * n[0] + m[5] * n[2] + n[4],
-        m[4] * n[1] + m[5] * n[3] + n[5],
-    ]
-}
+pub(super) use crate::host::images::walk::{mul, IDENTITY, M};
 
 fn inverse(m: M) -> Option<M> {
     let det = m[0] * m[3] - m[1] * m[2];

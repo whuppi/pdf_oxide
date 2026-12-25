@@ -363,25 +363,61 @@ fn fanned_forms(levels: usize, draws: usize) -> Vec<u8> {
     pdf_from_objects(&objects)
 }
 
-/// Each form is read once however often it is drawn, and a page whose forms
-/// multiply into more images than any page holds is a limit, not a walk
-/// without end.
+/// Each form is read once however often it is drawn, by the listing and by the
+/// reducer's inventory alike, and a page whose forms multiply into more images
+/// than a page can hold is a limit, not a walk without end.
 #[test]
 fn a_form_drawn_many_times_is_read_once_and_the_walk_is_bounded() {
+    use crate::host::images::inventory::document_images;
+    use crate::host::images::walk::FORM_READS;
+    let reads = || FORM_READS.with(|reads| reads.replace(0));
     let mut editor = open_editor_from_bytes(&fanned_forms(6, 6), "form_images");
-    crate::editor::FORM_READS.with(|reads| reads.set(0));
-    assert_eq!(editor.get_page_image_placements(0).unwrap().len(), 6 * 6 * 6 * 6 * 6);
-    assert_eq!(crate::editor::FORM_READS.with(|reads| reads.get()), 6);
+    let images = 6 * 6 * 6 * 6 * 6;
+    reads();
+    assert_eq!(editor.get_page_image_placements(0).unwrap().len(), images);
+    assert_eq!(reads(), 6, "the listing");
+    let entries = document_images(editor.source(), &[0], &crate::cancel::CancelCheck::none()).unwrap();
+    assert_eq!(entries[0].placements.len(), images);
+    assert_eq!(reads(), 6, "the inventory");
 
     let mut editor = open_editor_from_bytes(&fanned_forms(8, 10), "form_images");
     let refused = editor.get_page_image_placements(0);
     assert!(matches!(refused, Err(crate::error::Error::ResourceLimit(_))), "{:?}", refused.map(|p| p.len()));
-    let reduced = crate::host::images::inventory::document_images(
+    let reduced = document_images(editor.source(), &[0], &crate::cancel::CancelCheck::none());
+    assert!(matches!(reduced, Err(crate::error::Error::ResourceLimit(_))), "{:?}", reduced.map(|e| e.len()));
+}
+
+/// A form that leads to no image is passed over before anything is counted: a
+/// page that is one form drawing an image-less form many times over, with one
+/// image, lists that image, and nothing is refused.
+#[test]
+fn draws_that_hold_no_image_are_not_counted() {
+    let many = crate::host::images::walk::MAX_PLACEMENTS + 1;
+    let outer = format!("{}/I Do", "/E Do ".repeat(many));
+    let pdf = pdf_from_objects(&[
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec(),
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_vec(),
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] \
+          /Resources << /XObject << /F 6 0 R >> >> /Contents 4 0 R >>\nendobj\n"
+            .to_vec(),
+        stream_object(4, "", b"/F Do"),
+        stream_object(5, "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", &[128]),
+        stream_object(
+            6,
+            "/Type /XObject /Subtype /Form /BBox [0 0 600 800] /Resources << /XObject << /E 7 0 R /I 5 0 R >> >>",
+            outer.as_bytes(),
+        ),
+        stream_object(7, "/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Resources << >>", b"0 0 m 1 1 l S"),
+    ]);
+    let mut editor = open_editor_from_bytes(&pdf, "form_images");
+    assert_eq!(editor.get_page_image_placements(0).unwrap().len(), 1);
+    let entries = crate::host::images::inventory::document_images(
         editor.source(),
         &[0],
         &crate::cancel::CancelCheck::none(),
-    );
-    assert!(matches!(reduced, Err(crate::error::Error::ResourceLimit(_))), "{:?}", reduced.map(|e| e.len()));
+    )
+    .unwrap();
+    assert_eq!(entries[0].placements.len(), 1);
 }
 
 /// Listing the images of a page whose image was moved reads its content as it
@@ -405,31 +441,6 @@ fn listing_a_moved_page_holds_no_copy_of_its_content() {
     let (listed, grown) = super::filter_readers::thread_growth(|| editor.get_page_image_placements(0).unwrap());
     assert_eq!(listed[0].bounds, [200.0, 300.0, 40.0, 20.0]);
     assert!(grown < 4 * 1024 * 1024, "{grown} bytes for a page of {}", content.len());
-}
-
-/// Only draws made inside forms count: a page whose own content draws an image
-/// more times than the limit still lists them all.
-#[test]
-fn draws_written_on_the_page_are_not_counted() {
-    let many = crate::host::images::inventory::MAX_DRAWS_IN_FORMS + 1;
-    let pdf = pdf_from_objects(&[
-        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec(),
-        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_vec(),
-        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] \
-          /Resources << /XObject << /C 5 0 R >> >> /Contents 4 0 R >>\nendobj\n"
-            .to_vec(),
-        stream_object(4, "", "/C Do ".repeat(many).as_bytes()),
-        stream_object(5, "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", &[128]),
-    ]);
-    let mut editor = open_editor_from_bytes(&pdf, "form_images");
-    assert_eq!(editor.get_page_image_placements(0).unwrap().len(), many);
-    let entries = crate::host::images::inventory::document_images(
-        editor.source(),
-        &[0],
-        &crate::cancel::CancelCheck::none(),
-    )
-    .unwrap();
-    assert_eq!(entries[0].placements.len(), many);
 }
 
 /// A redaction that rewrote the form leaves nothing to copy it from: the save
