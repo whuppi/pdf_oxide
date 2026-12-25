@@ -21,6 +21,28 @@ fn at(setup: &str, x: u32, y: u32) -> [u8; 3] {
     colour_at(&render_of(&page(setup)), x, y)
 }
 
+/// The bytes a render of 200 glyphs asks for after `setup`.
+fn bytes_of_200_glyphs(setup: &str) -> usize {
+    let font = "5 0 obj\n<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] /FontMatrix [1 0 0 1 0 0] /FirstChar 97 /LastChar 97 /Widths [1] /Encoding << /Type /Encoding /Differences [97 /sq] >> /CharProcs << /sq 6 0 R >> >>\nendobj\n";
+    let pdf = page_with(
+        &format!("{setup} BT /F 0.4 Tf 1 1 Td ({}) Tj ET", "a".repeat(200)),
+        "/Font << /F 5 0 R >>",
+        &[font.as_bytes().to_vec(), stream_object(6, "", b"1 0 d0 0 0 1 1 re f")],
+    );
+    let before = crate::host::heap::bytes_asked();
+    render_of(&pdf);
+    crate::host::heap::bytes_asked() - before
+}
+
+/// A glyph procedure runs under the clip of its show without a copy of the
+/// mask: the 100 by 100 mask of this page is 10,000 bytes, and 200 copies of
+/// it would be 2,000,000.
+#[test]
+fn a_clip_is_not_copied_for_each_glyph() {
+    let (plain, clipped) = (bytes_of_200_glyphs(""), bytes_of_200_glyphs("0 0 90 90 re W n"));
+    assert!(clipped < plain + 200_000, "the clip costs {} bytes", clipped as i64 - plain as i64);
+}
+
 #[test]
 fn a_glyph_takes_the_colour_of_the_show() {
     assert_eq!(at("", 50, 50), [255, 0, 0]);

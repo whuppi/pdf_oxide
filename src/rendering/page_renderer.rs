@@ -46,6 +46,7 @@ use crate::rendering::{
 
 use crate::fonts::FontInfo;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use tiny_skia::{Color, PathBuilder, Pixmap, PixmapPaint, Transform};
 
@@ -910,7 +911,7 @@ impl PageRenderer {
             doc,
             page_num,
             resources,
-            initial_clip,
+            initial_clip.map(Rc::new),
             inherited,
         )
     }
@@ -925,7 +926,9 @@ impl PageRenderer {
         doc: &PdfDocument,
         page_num: usize,
         resources: &Object,
-        initial_clip: Option<tiny_skia::Mask>,
+        // Shared: `q` and each Type 3 glyph procedure hold the same mask, and
+        // a new clip copies it only then.
+        initial_clip: Option<Rc<tiny_skia::Mask>>,
         inherited: Option<&GraphicsState>,
     ) -> Result<()> {
         // ── end pdf_manipulator patch ──
@@ -997,7 +1000,7 @@ impl PageRenderer {
         let mut current_path = PathBuilder::new();
         let mut pending_clip: Option<(tiny_skia::Path, tiny_skia::FillRule)> = None;
         // Depth 0 carries the clip the caller installed, if any; `Q` cannot pop it.
-        let mut clip_stack: Vec<Option<tiny_skia::Mask>> = vec![initial_clip];
+        let mut clip_stack: Vec<Option<Rc<tiny_skia::Mask>>> = vec![initial_clip];
 
         // WS1.5b — text-clip accumulator (ISO 32000-1 §9.3.6 / Table 106,
         // `Tr` modes 4–7). Text render modes ≥4 add the union of their glyph
@@ -1897,7 +1900,7 @@ impl PageRenderer {
                             base_transform,
                             &gs_stack,
                         );
-                        let clip = clip_stack.last().and_then(|c| c.as_ref());
+                        let clip = clip_stack.last().and_then(|c| c.as_deref());
                         // ── pdf_manipulator patch: a paint that misses the band draws nothing ──
                         if let Some(path) = current_path.finish().filter(|path| {
                             !Self::path_misses_band(pixmap, path, base_transform, gs_stack.current(), true)
@@ -2018,7 +2021,7 @@ impl PageRenderer {
                             base_transform,
                             &gs_stack,
                         );
-                        let clip = clip_stack.last().and_then(|c| c.as_ref());
+                        let clip = clip_stack.last().and_then(|c| c.as_deref());
                         // ── pdf_manipulator patch: a paint that misses the band draws nothing ──
                         if let Some(path) = current_path.finish().filter(|path| {
                             !Self::path_misses_band(pixmap, path, base_transform, gs_stack.current(), false)
@@ -2186,7 +2189,7 @@ impl PageRenderer {
                             base_transform,
                             &gs_stack,
                         );
-                        let clip = clip_stack.last().and_then(|c| c.as_ref());
+                        let clip = clip_stack.last().and_then(|c| c.as_deref());
                         // ISO 32000-1 §8.5.3.1 Table 60: `b` and `b*` close
                         // the path before fill+stroke. The parser does not
                         // decompose them (unlike `s`, which is emitted as
@@ -2409,7 +2412,7 @@ impl PageRenderer {
                             base_transform,
                             &gs_stack,
                         );
-                        let clip = clip_stack.last().and_then(|c| c.as_ref());
+                        let clip = clip_stack.last().and_then(|c| c.as_deref());
                         // ── pdf_manipulator patch: a paint that misses the band draws nothing ──
                         if let Some(path) = current_path.finish().filter(|path| {
                             !Self::path_misses_band(
@@ -2671,7 +2674,7 @@ impl PageRenderer {
                         // the clip alone.
                         if !has_coverage && self.text_clip_outlines.get() != 0 {
                             if let Some(slot) = clip_stack.last_mut() {
-                                *slot = tiny_skia::Mask::new_like(pixmap);
+                                *slot = tiny_skia::Mask::new_like(pixmap).map(Rc::new);
                             }
                         }
                         // ── end pdf_manipulator patch ──
@@ -2687,7 +2690,7 @@ impl PageRenderer {
                             if let Some(slot) = clip_stack.last_mut() {
                                 let existing = slot.take();
                                 *slot =
-                                    Some(intersect_with_inherited(text_mask, existing.as_ref()));
+                                    Some(Rc::new(intersect_with_inherited(text_mask, existing.as_deref())));
                             }
                         }
                     }
@@ -2747,7 +2750,7 @@ impl PageRenderer {
                         }
                         let gs = gs_stack.current();
                         let advance = if excluded_layer_depth == 0 {
-                            let clip = clip_stack.last().and_then(|c| c.as_ref());
+                            let clip = clip_stack.last().and_then(|c| c.as_deref());
                             let transform = combine_transforms(base_transform, &gs.ctm);
                             // WS1.5b — modes 4–7 add this show's glyph
                             // outlines to the text clip path (applied at ET).
@@ -2942,7 +2945,7 @@ impl PageRenderer {
 
                         let gs = gs_stack.current();
                         let advance = if excluded_layer_depth == 0 {
-                            let clip = clip_stack.last().and_then(|c| c.as_ref());
+                            let clip = clip_stack.last().and_then(|c| c.as_deref());
                             let transform = combine_transforms(base_transform, &gs.ctm);
                             log::debug!(
                                 "' (Quote): rendering text at Tm=[{}, {}, {}, {}, {}, {}]",
@@ -3122,7 +3125,7 @@ impl PageRenderer {
                         }
                         let gs = gs_stack.current();
                         let advance = if excluded_layer_depth == 0 {
-                            let clip = clip_stack.last().and_then(|c| c.as_ref());
+                            let clip = clip_stack.last().and_then(|c| c.as_deref());
                             let transform = combine_transforms(base_transform, &gs.ctm);
                             log::debug!(
                                 "TJ: rendering array at Tm=[{}, {}, {}, {}, {}, {}]",
@@ -3320,7 +3323,7 @@ impl PageRenderer {
 
                         let gs = gs_stack.current();
                         let advance = if excluded_layer_depth == 0 {
-                            let clip = clip_stack.last().and_then(|c| c.as_ref());
+                            let clip = clip_stack.last().and_then(|c| c.as_deref());
                             let transform = combine_transforms(base_transform, &gs.ctm);
                             log::debug!(
                                 "\" (DoubleQuote): rendering text at Tm=[{}, {}, {}, {}, {}, {}]",
@@ -3479,7 +3482,7 @@ impl PageRenderer {
                     if excluded_layer_depth == 0 {
                         let gs_clone = gs_stack.current().clone();
                         let transform = combine_transforms(base_transform, &gs_clone.ctm);
-                        let clip = clip_stack.last().and_then(|c| c.as_ref());
+                        let clip = clip_stack.last().and_then(|c| c.as_deref());
                         log::debug!("Do: rendering XObject '{}'", name);
                         // §11.4.7 + §11.7.4 + §11.4 cycle: the entire
                         // XObject paint (Form or Image) sits inside the
@@ -3612,7 +3615,7 @@ impl PageRenderer {
                         // ── end pdf_manipulator patch ──
                         let gs_clone = gs_stack.current().clone();
                         let transform = combine_transforms(base_transform, &gs_clone.ctm);
-                        let clip = clip_stack.last().and_then(|c| c.as_ref());
+                        let clip = clip_stack.last().and_then(|c| c.as_deref());
                         let expanded =
                             crate::extractors::images::expand_inline_image_dict((**dict).clone());
                         let is_image_mask = expanded
@@ -3777,7 +3780,7 @@ impl PageRenderer {
                             }
                         }
                         let transform = combine_transforms(base_transform, &gs_clone.ctm);
-                        let clip = clip_stack.last().and_then(|c| c.as_ref());
+                        let clip = clip_stack.last().and_then(|c| c.as_deref());
                         // §11.4.7 + §11.7.4 + §11.4 cycle: shading is
                         // a fill-side paint, so the snapshot/apply
                         // cadence mirrors the path-Fill arm. The
@@ -3921,7 +3924,7 @@ impl PageRenderer {
         doc: &PdfDocument,
         page_num: usize,
         resources: &Object,
-        clip: Option<&tiny_skia::Mask>,
+        clip: Option<&Rc<tiny_skia::Mask>>,
     ) -> Result<f32> {
         use crate::content::operators::TextElement;
         // A local graphics-state copy tracks the cursor across elements; the
@@ -3968,7 +3971,7 @@ impl PageRenderer {
         doc: &PdfDocument,
         page_num: usize,
         resources: &Object,
-        clip: Option<&tiny_skia::Mask>,
+        clip: Option<&Rc<tiny_skia::Mask>>,
     ) -> Result<f32> {
         let font_name = match gs.font_name.as_deref() {
             Some(n) => n,
@@ -4109,7 +4112,7 @@ impl PageRenderer {
         page_num: usize,
         resources: &Object,
         // ── pdf_manipulator patch: a glyph procedure runs in the state of the show ──
-        clip: Option<&tiny_skia::Mask>,
+        clip: Option<&Rc<tiny_skia::Mask>>,
         shown: &GraphicsState,
         // ── end pdf_manipulator patch ──
     ) -> Result<()> {
@@ -5746,7 +5749,7 @@ impl PageRenderer {
                     doc,
                     page_num,
                     &form_resources,
-                    bbox_clip,
+                    bbox_clip.map(Rc::new),
                     group_seed.as_ref(),
                 )?;
             }
@@ -5769,7 +5772,7 @@ impl PageRenderer {
                 doc,
                 page_num,
                 &form_resources,
-                bbox_clip,
+                bbox_clip.map(Rc::new),
                 inherited,
             )?;
         }
@@ -5946,7 +5949,7 @@ impl PageRenderer {
                     doc,
                     page_num,
                     pattern_resources,
-                    Some(cell_clip),
+                    Some(Rc::new(cell_clip)),
                     None,
                 ) {
                     log::debug!("tiling pattern cell failed: {e}");
@@ -12252,7 +12255,7 @@ fn form_bbox_clip(
 
 fn apply_pending_clip(
     pending_clip: &mut Option<(tiny_skia::Path, tiny_skia::FillRule)>,
-    clip_stack: &mut Vec<Option<tiny_skia::Mask>>,
+    clip_stack: &mut Vec<Option<Rc<tiny_skia::Mask>>>,
     pixmap: &Pixmap,
     base_transform: Transform,
     gs_stack: &GraphicsStateStack,
@@ -12293,7 +12296,7 @@ fn apply_pending_clip(
                 if let Some(empty) = tiny_skia::Mask::new_like(pixmap) {
                 // ── end pdf_manipulator patch ──
                     if let Some(slot) = clip_stack.last_mut() {
-                        *slot = Some(empty);
+                        *slot = Some(Rc::new(empty));
                     }
                 }
                 return;
@@ -12306,25 +12309,18 @@ fn apply_pending_clip(
             return;
         };
         match slot {
-            // Intersect the new clip path into the current scope's mask in
-            // place. tiny_skia::Mask::intersect_path allocates one submask,
-            // rasterizes the path into it, then folds it into `self` via the
-            // library's rounded `(a*b)/255` premultiply — replacing the
-            // previous code path which additionally cloned the current mask
-            // (a full page-sized memcpy) before running an equivalent scalar
-            // multiply loop. The clone was redundant: every `q` already pushes
-            // a cloned mask onto `clip_stack`, so the top-of-stack mask at the
-            // current depth is already this scope's private copy and may be
-            // mutated in place.
+            // Intersect the new clip path into the current scope's mask. A mask
+            // an outer scope also holds is copied first; one this scope made is
+            // changed in place.
             Some(existing_mask) => {
-                existing_mask.intersect_path(&path, fill_rule, true, transform);
+                Rc::make_mut(existing_mask).intersect_path(&path, fill_rule, true, transform);
             },
             None => {
                 // ── pdf_manipulator patch: a pixmap made like the band shows the same part of the page ──
                 let mut new_mask = tiny_skia::Mask::new_like(pixmap).unwrap();
                 // ── end pdf_manipulator patch ──
                 new_mask.fill_path(&path, fill_rule, true, transform);
-                *slot = Some(new_mask);
+                *slot = Some(Rc::new(new_mask));
             },
         }
     }
@@ -13188,7 +13184,7 @@ mod tests {
         // with no pending clip. Only the first call should materialize.
         const K: usize = 100;
         APC_MATERIALIZED.store(0, Ordering::Relaxed);
-        let mut clip_stack: Vec<Option<tiny_skia::Mask>> = vec![None];
+        let mut clip_stack: Vec<Option<Rc<tiny_skia::Mask>>> = vec![None];
         let mut pending: Option<(tiny_skia::Path, FillRule)> =
             Some((make_clip_path(), FillRule::Winding));
         for _ in 0..K {
@@ -13205,7 +13201,7 @@ mod tests {
         // Materialization count must equal N, not K*N.
         const N: usize = 5;
         APC_MATERIALIZED.store(0, Ordering::Relaxed);
-        let mut clip_stack: Vec<Option<tiny_skia::Mask>> = vec![None];
+        let mut clip_stack: Vec<Option<Rc<tiny_skia::Mask>>> = vec![None];
         for _ in 0..N {
             let mut pending: Option<(tiny_skia::Path, FillRule)> =
                 Some((make_clip_path(), FillRule::Winding));
