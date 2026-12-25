@@ -66,6 +66,7 @@ static OPS: &[&OpEntry] = &[
     // test-support: a deliberate panic, outside the wire contract
     #[cfg(feature = "test-support")]
     &test_support::PANIC,
+    #[cfg(feature = "test-support")]
     &test_support::OVERFLOW,
 ];
 
