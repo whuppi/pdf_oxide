@@ -248,12 +248,17 @@ impl Line {
         }
     }
 
-    /// Whether `piece` is on this line: the same direction, and more than half
-    /// of the lower of the two heights shared.
+    /// Whether `piece` is on this line: the same direction, more than half of
+    /// the lower of the two heights shared, and no wider a gap between them
+    /// than that height, so that two cells of a table row stay two boxes.
     fn holds(&self, piece: &Line) -> bool {
         let shared = self.v.1.min(piece.v.1) - self.v.0.max(piece.v.0);
         let lower = (self.v.1 - self.v.0).min(piece.v.1 - piece.v.0);
-        self.degrees == piece.degrees && self.mirrored == piece.mirrored && shared > lower * 0.5
+        let gap = (piece.u.0 - self.u.1).max(self.u.0 - piece.u.1);
+        self.degrees == piece.degrees
+            && self.mirrored == piece.mirrored
+            && shared > lower * 0.5
+            && gap <= lower
     }
 
     fn join(&mut self, piece: &Line) {
@@ -401,6 +406,11 @@ impl TextSearcher {
                 cancel.check()?;
             }
             let span_boxes = index.line_boxes(start, end, character);
+            // A match of the spaces the index put between runs alone touches
+            // no glyph, so it is no hit.
+            if span_boxes.is_empty() {
+                continue;
+            }
             let bbox = span_boxes
                 .iter()
                 .copied()

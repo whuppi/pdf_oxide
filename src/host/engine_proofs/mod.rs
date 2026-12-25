@@ -170,6 +170,7 @@ mod render_resampling;
 #[cfg(feature = "rendering")]
 mod render_stream;
 mod scan_proof;
+mod row_snapping_same;
 mod search_hits;
 #[cfg(feature = "rendering")]
 mod stencil_proof;
