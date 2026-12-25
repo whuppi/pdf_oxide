@@ -619,6 +619,13 @@ struct Flattened {
     added: std::collections::HashSet<usize>,
 }
 
+/// Why a flatten refuses the merged page at output index `page`, and what to do.
+fn merged_flatten_refusal(page: usize, op: &str) -> Error {
+    Error::Unsupported(format!(
+        "page {page} was merged in; {op} is not supported on merged pages: save the document, open the saved file and flatten there"
+    ))
+}
+
 /// What a flatten does with one annotation.
 enum FlattenFate {
     /// Drawn into the page content and removed. A widget leaves even when it
@@ -2259,6 +2266,38 @@ impl DocumentEditor {
             rest -= source.pages.len();
         }
         None
+    }
+
+    /// Refuses a flatten of every page when a merged page holds an annotation
+    /// `takes` picks that a flatten would draw: a merged page goes into the
+    /// file as its document wrote it, so it would be left out of the flatten.
+    fn refuse_merged_flatten(&self, op: &str, takes: impl Fn(&crate::annotations::Annotation) -> bool) -> Result<()> {
+        for output in 0..self.current_page_count() {
+            crate::cancel::poll()?;
+            let PageKey::Merged(index) = self.page_key(output) else {
+                continue;
+            };
+            let Some((source, import)) = self.merged_page(index) else {
+                continue;
+            };
+            let page = source.doc.load_object(import.page_ref)?;
+            let annots = match page.as_dict().and_then(|d| d.get("Annots")) {
+                Some(Object::Reference(r)) => source.doc.load_object(*r)?,
+                Some(other) => other.clone(),
+                None => continue,
+            };
+            let taken = annots.as_array().into_iter().flatten().filter_map(Object::as_reference).any(|r| {
+                source.doc.load_object(r).and_then(|object| source.doc.parse_annotation_object(&object)).is_ok_and(
+                    |annotation| {
+                        takes(&annotation) && matches!(flatten_fate(&source.doc, &annotation), FlattenFate::Drawn)
+                    },
+                )
+            });
+            if taken {
+                return Err(merged_flatten_refusal(output, op));
+            }
+        }
+        Ok(())
     }
 
     /// The editable page properties of the page at `output`, by source
@@ -9560,6 +9599,9 @@ impl DocumentEditor {
             return Err(Error::InvalidPdf(format!("Page index {} out of range", page)));
         }
 
+        if let PageKey::Merged(_) = self.page_key(page) {
+            return Err(merged_flatten_refusal(page, "flattening annotations"));
+        }
         let (source_page, page_ref) = self.source_page(page, "flattening annotations")?;
         self.mark_annotations_for_flatten(source_page, page_ref)?;
         Ok(())
@@ -9570,9 +9612,10 @@ impl DocumentEditor {
     /// When the document is saved, all annotations will be rendered
     /// into the page content and removed.
     pub fn flatten_all_annotations(&mut self) -> Result<()> {
+        self.refuse_merged_flatten("flattening annotations", |_| true)?;
         let page_count = self.current_page_count();
         // ── pdf_manipulator patch: every page, named by the source page it shows ──
-        // A merged page has no source page and keeps its annotations.
+        // A merged page has no source page; one with something to draw was refused above.
         let page_refs = self.source.all_page_refs()?;
         for page in 0..page_count {
             crate::cancel::poll()?;
@@ -9711,6 +9754,9 @@ impl DocumentEditor {
             return Err(Error::InvalidPdf(format!("Page index {} out of range", page)));
         }
 
+        if let PageKey::Merged(_) = self.page_key(page) {
+            return Err(merged_flatten_refusal(page, "flattening forms"));
+        }
         let source_page = self.source_page_for(page, "flattening forms")?;
         self.edit.mark_forms([source_page]);
         Ok(())
@@ -9728,12 +9774,15 @@ impl DocumentEditor {
     /// editor.save("flattened.pdf")?;
     /// ```
     pub fn flatten_forms(&mut self) -> Result<()> {
+        self.refuse_merged_flatten("flattening forms", |annotation| {
+            annotation.subtype_enum == crate::annotation_types::AnnotationSubtype::Widget
+        })?;
         let page_count = self.current_page_count();
         // ── pdf_manipulator patch: every page, named by the source page it shows ──
         let mut keys = Vec::with_capacity(page_count);
         for page in 0..page_count {
             crate::cancel::poll()?;
-            // A merged page has no source page and keeps its fields.
+            // A merged page has no source page; one with fields was refused above.
             if let PageKey::Source(source_page) = self.page_key(page) {
                 keys.push(source_page);
             }

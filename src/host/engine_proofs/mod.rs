@@ -53,6 +53,7 @@ mod ext_gstate_lines;
 mod unembedded_faces;
 #[cfg(feature = "rendering")]
 mod caller_faces;
+mod merged_flatten;
 mod removed_fields;
 #[cfg(feature = "pdfa")]
 mod pdfa_shown_fonts;
