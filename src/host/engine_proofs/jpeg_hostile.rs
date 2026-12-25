@@ -217,6 +217,33 @@ fn no_change_of_a_jpeg_header_byte_panics() {
     }
 }
 
+/// A truncated JPEG draws what it holds and leaves the rest flat, as libjpeg
+/// does (`jdhuff.c`: an MCU past the end of the data is left zeroed), not
+/// noise decoded out of zero bits. With restart intervals the cut file is read
+/// the same way, never refused.
+#[test]
+fn the_rows_past_the_end_of_a_truncated_jpeg_are_flat() {
+    for channels in [1, 3] {
+        for restart in [0u16, 2] {
+            let mut jpeg = Vec::new();
+            let mut encoder = Encoder::new(&mut jpeg, 90);
+            encoder.set_sampling_factor(SamplingFactor::R_4_4_4);
+            if restart > 0 {
+                encoder.set_restart_interval(restart);
+            }
+            let color = if channels == 1 { ColorType::Luma } else { ColorType::Rgb };
+            encoder.encode(&picture(channels), W as u16, H as u16, color).unwrap();
+            let (_, scan) = segments(&jpeg);
+            jpeg.truncate(scan + (jpeg.len() - scan) / 2);
+            let open = || Ok(Box::new(Cursor::new(jpeg.clone())) as Box<dyn Read>);
+            let samples = Jpeg::read_with(&open).unwrap().samples(&open, None).unwrap();
+            let tail = &samples.bytes[samples.bytes.len() - W * 8 * channels..];
+            assert!(tail.iter().all(|&s| s == 128), "{channels} channels, restart {restart}");
+            assert!(samples.bytes[..W * 8 * channels].iter().any(|&s| s != 128), "{channels} {restart}");
+        }
+    }
+}
+
 /// A file of many scans opens one decoder each, so past the scans a real file
 /// has the image is refused before any of them is opened.
 #[test]

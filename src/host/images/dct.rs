@@ -726,20 +726,28 @@ impl ScanDecoder<'_> {
         self.acc = 0;
         self.n = 0;
         let marker = match self.marker.take() {
-            Some(m) => m,
-            None => {
-                let mut b = self.byte()?.ok_or_else(|| corrupt("the scan ends before a restart marker"))?;
-                if b != 0xFF {
-                    return Err(corrupt("a restart marker is missing"));
-                }
-                while b == 0xFF {
-                    b = self.byte()?.ok_or_else(|| corrupt("the scan ends before a restart marker"))?;
-                }
-                b
+            Some(m) => Some(m),
+            None => match self.byte()? {
+                None => None,
+                Some(mut b) => {
+                    if b != 0xFF {
+                        return Err(corrupt("a restart marker is missing"));
+                    }
+                    while b == 0xFF {
+                        b = match self.byte()? {
+                            Some(next) => next,
+                            None => EOI,
+                        };
+                    }
+                    Some(b)
+                },
             },
         };
-        if !(0xD0..=0xD7).contains(&marker) {
-            return Err(corrupt("a restart interval ends at a marker other than RST"));
+        match marker {
+            Some(0xD0..=0xD7) => {},
+            // The data ended: the marker stays, and the MCUs left are zeroed.
+            None | Some(EOI) => self.marker = Some(EOI),
+            Some(_) => return Err(corrupt("a restart interval ends at a marker other than RST")),
         }
         self.preds = [0; 4];
         self.eobrun = 0;
@@ -754,7 +762,10 @@ impl ScanDecoder<'_> {
         Ok(())
     }
 
-    /// Decodes this scan's part of MCU row `row` into `planes`.
+    /// Decodes this scan's part of MCU row `row` into `planes`. An MCU past
+    /// the marker the data ended at is left zeroed, as libjpeg leaves it
+    /// (`jdhuff.c`, `decode_mcu`: "If we've run out of data, just leave the
+    /// MCU set to zeroes"), until a restart marker starts the data again.
     fn decode_row(&mut self, row: u32, planes: &mut [Vec<i16>]) -> Result<()> {
         let scan = self.scan;
         let frame = self.frame;
@@ -767,6 +778,9 @@ impl ScanDecoder<'_> {
             for by in first..last {
                 for bx in 0..bw {
                     self.restart_check()?;
+                    if self.marker.is_some() {
+                        continue;
+                    }
                     let at = ((by - first) as usize * stride + bx as usize) * 64;
                     self.block(only, &mut planes[only.index][at..at + 64])?;
                 }
@@ -774,6 +788,9 @@ impl ScanDecoder<'_> {
         } else {
             for mx in 0..frame.mcus_x {
                 self.restart_check()?;
+                if self.marker.is_some() {
+                    continue;
+                }
                 for sc in &scan.comps {
                     let comp = frame.components[sc.index];
                     let stride = frame.stride(comp) as usize;
