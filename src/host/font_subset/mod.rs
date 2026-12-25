@@ -314,7 +314,15 @@ impl<'a> Collector<'a> {
             let dict = dict_of(&obj)?;
             let (kind, file) = self.classify(dict)?;
             let info = FontInfo::from_dict(&Object::Dictionary(dict.clone()), self.doc).ok()?;
-            info.embedded_font_data.as_ref()?;
+            let data = info.embedded_font_data.as_ref()?;
+            // A CID-keyed program whose charset cannot be read gives no glyph
+            // for a CID, though another reader may: it is left whole.
+            let unmapped = kind == Kind::CffCid
+                && info.cff_cid_to_gid.is_none()
+                && crate::fonts::cff_encoding::is_cid_keyed(data);
+            if unmapped {
+                return None;
+            }
             Some(Entry { info, file, kind, memo: HashMap::new() })
         })();
         match &entry {

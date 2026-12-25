@@ -712,6 +712,19 @@ pub(crate) fn parse_cff_cid_to_gid(font_data: &[u8]) -> Option<HashMap<u16, u16>
     Some(map)
 }
 
+// ── pdf_manipulator patch: a CID-keyed font whose map is unknown is told apart ──
+/// Whether `font_data` is a CID-keyed CFF, readable charset or not.
+pub(crate) fn is_cid_keyed(font_data: &[u8]) -> bool {
+    let top_dict = || {
+        let cff = extract_cff_from_opentype(font_data).unwrap_or(font_data);
+        let (_, after_name) = parse_index(cff, *cff.get(2)? as usize)?;
+        let (top_dicts, _) = parse_index(cff, after_name)?;
+        top_dicts.first().map(|dict| top_dict_has_ros(dict))
+    };
+    top_dict() == Some(true)
+}
+// ── end pdf_manipulator patch ──
+
 /// Whether a Top DICT carries the ROS operator (12 30), which marks the font
 /// CID-keyed per Adobe Technical Note #5176.
 fn top_dict_has_ros(dict: &[u8]) -> bool {

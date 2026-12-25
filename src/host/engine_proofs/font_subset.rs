@@ -619,6 +619,22 @@ fn glyphs_of_forms_and_annotations_survive() {
     }
 }
 
+/// Proves a CID-keyed CFF whose charset cannot be read is left whole: the
+/// glyph a CID names is unknown to us, and another reader may know it. No
+/// Dart-level test can observe it: the answer is the program's own bytes.
+#[test]
+fn a_cid_keyed_cff_with_an_unreadable_charset_is_left_whole() {
+    let mut broken = program(Kind::CidCff, PLAIN);
+    let charset: Vec<u8> = std::iter::once(0)
+        .chain([cff_cid(1), cff_cid(2)].into_iter().flat_map(|c| (c as u16).to_be_bytes()))
+        .collect();
+    let at = broken.windows(charset.len()).position(|w| w == charset).expect("the charset");
+    broken[at] = 9; // no such charset format
+    let source = pdf(Kind::CidCff, broken.clone(), &basic());
+    let (program_saved, _) = stored(&save(&source, pruning()));
+    assert_eq!(program_saved, broken, "the program was cut");
+}
+
 /// Proves a composite glyph keeps its components: the only glyph shown is
 /// the composite, its components are shown by nothing, and it renders as it
 /// did. No Dart-level test can observe it: the components are glyph ids no
