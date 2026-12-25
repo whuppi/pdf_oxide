@@ -354,6 +354,7 @@ mod tests {
 
     /// The bundled face that stands in for each font inks inside its extents,
     /// over every character the PDF encodings name.
+    #[cfg(feature = "rendering")]
     #[test]
     fn the_bundled_faces_ink_inside_the_standard_extents() {
         let mut outside = Vec::new();

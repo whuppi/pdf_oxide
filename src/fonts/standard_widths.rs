@@ -248,7 +248,7 @@ pub(crate) fn above_ascii(name: &str, c: char) -> Option<f32> {
     Some(f32::from(ABOVE_ASCII[at].1[column]))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "rendering"))]
 mod tests {
     use super::*;
 
