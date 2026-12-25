@@ -92,19 +92,22 @@ impl PagePrune {
 /// Plans the save of `doc` with the edits in `staged`, the pages in
 /// `page_order` and the annotations a redaction drops. A source page missing
 /// from `page_order` is dropped; a merged page is never part of the plan,
-/// since it is not a page of `doc`. A dropped annotation that is a widget
+/// since it is not a page of `doc`. With `redacted` the form's `/XFA` and the
+/// document's `/PieceInfo` go. A dropped annotation that is a widget
 /// leaves the field tree with its field, as a widget of a dropped page does.
 pub(crate) fn plan(
     doc: &PdfDocument,
     staged: &HashMap<u32, Object>,
     page_order: &[PageSlot],
     dropped_annots: &HashSet<u32>,
+    redacted: bool,
 ) -> PagePrune {
     plan_cancellable(
         doc,
         staged,
         page_order,
         dropped_annots,
+        redacted,
         &crate::cancel::CancelCheck::none(),
     )
     .expect("a plan that cannot be cancelled succeeds")
@@ -118,6 +121,7 @@ pub(crate) fn plan_cancellable(
     staged: &HashMap<u32, Object>,
     page_order: &[PageSlot],
     dropped_annots: &HashSet<u32>,
+    redacted: bool,
     cancel: &crate::cancel::CancelCheck,
 ) -> crate::error::Result<PagePrune> {
     let mut p = Planner {
@@ -125,6 +129,7 @@ pub(crate) fn plan_cancellable(
         doc,
         staged,
         dropped_annots,
+        redacted,
         out: PagePrune::default(),
         dropped_pages: HashSet::new(),
         removed_names: HashSet::new(),
@@ -139,6 +144,9 @@ struct Planner<'a> {
     doc: &'a PdfDocument,
     staged: &'a HashMap<u32, Object>,
     dropped_annots: &'a HashSet<u32>,
+    /// Whether a page is redacted: what holds its content a second time, for
+    /// the whole document, is dropped.
+    redacted: bool,
     out: PagePrune,
     dropped_pages: HashSet<u32>,
     /// Named destinations removed because they targeted a dropped page.
@@ -217,6 +225,9 @@ impl Planner<'_> {
         }
 
         self.renumber_page_labels(&catalog, page_order);
+        if self.redacted {
+            self.drop_second_copies(&catalog);
+        }
 
         // Nothing to prune: the tree was flat, every page is kept and no
         // annotation is dropped.
@@ -711,6 +722,26 @@ impl Planner<'_> {
 
     /// Removes the dropped pages' widgets from the AcroForm's field tree,
     /// and every field left with no widget at all.
+    /// Drops the copies of the pages' content a document keeps elsewhere: an
+    /// XFA form holds every value again, and a reader may draw the form from it
+    /// instead of the page; `/PieceInfo` is an application's own data.
+    fn drop_second_copies(&mut self, catalog: &Dict) {
+        self.catalog_edit(catalog, "PieceInfo", None);
+        let Some(form) = catalog.get("AcroForm") else { return };
+        let mut dropped = false;
+        let new = self.edit(&form.clone(), |_, form| {
+            let Object::Dictionary(mut form) = form else { return None };
+            dropped = form.remove("XFA").is_some();
+            dropped.then_some(Object::Dictionary(form))
+        });
+        if new.is_some() {
+            self.catalog_edit(catalog, "AcroForm", new);
+        }
+        if dropped {
+            self.catalog_edit(catalog, "NeedsRendering", None);
+        }
+    }
+
     fn prune_acroform(&mut self, catalog: &Dict) {
         let Some(acroform) = catalog.get("AcroForm").cloned() else {
             return;
@@ -719,6 +750,9 @@ impl Planner<'_> {
             let Object::Dictionary(mut form) = obj else {
                 return None;
             };
+            if p.redacted {
+                form.remove("XFA");
+            }
             let fields = form.get("Fields")?.clone();
             let mut visited = HashSet::new();
             let new_fields = p.edit(&fields, |p, arr| {

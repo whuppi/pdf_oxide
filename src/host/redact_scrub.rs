@@ -11,7 +11,9 @@
 //! It is a child module of the editor (see `document_editor.rs`), so it reads
 //! the editor's private state: the redacted pages and the forms the pass opens.
 
-use super::{AnnotationAppearance, DocForms, DocumentEditor, FlatPage, FlatSet, ScopeIds};
+use super::{
+    AnnotationAppearance, DocForms, DocumentEditor, DroppedAnnotation, FlatPage, FlatSet, ScopeIds,
+};
 use crate::content::operators::Operator;
 use crate::document::PdfDocument;
 use crate::error::{Error, Result};
@@ -865,7 +867,8 @@ fn cmap_bytes(entries: &BTreeMap<u32, String>, code_width: u8, wmode: u8) -> Vec
     out.into_bytes()
 }
 
-/// The value the number tree `node` holds for `key`: the tree is looked up
+/// The value the number tree `node` holds for `key`, as it is written there:
+/// a reference is not followed. The tree is looked up
 /// through its `/Limits`, never walked.
 fn number_tree_get(
     source: &PdfDocument,
@@ -885,7 +888,7 @@ fn number_tree_get(
         for pair in nums.as_array().into_iter().flatten().collect::<Vec<_>>().chunks(2) {
             if let [at, value] = pair {
                 if source.resolve_object(at)?.as_integer() == Some(key) {
-                    return Ok(Some(source.resolve_object(value)?));
+                    return Ok(Some((*value).clone()));
                 }
             }
         }
@@ -914,90 +917,263 @@ fn number_tree_get(
     Ok(None)
 }
 
-impl DocumentEditor {
-    /// The element dictionaries, copied without `/ActualText`, `/Alt` and
-    /// `/E`, of the structure elements that own the marked content of
-    /// `mcids` under the `/StructParents` key `dict` names.
-    fn strip_structure_strings(
-        &self,
-        tree: &Object,
+/// The entries of a structure element that hold text of what it owns.
+const ELEMENT_STRINGS: [&str; 5] = ["ActualText", "Alt", "E", "T", "AF"];
+
+/// The entries of an attribute object that hold text of the element.
+const ATTRIBUTE_STRINGS: [&str; 2] = ["Summary", "Desc"];
+
+/// The marked content of a page: its `/MCID`s belong to the page's own content
+/// or to the form with that object id.
+type ContentKey = (u32, Option<u32>);
+
+/// The elements that own something, read from the structure tree itself.
+#[derive(Default)]
+struct Owners {
+    content: HashMap<ContentKey, HashMap<u32, ObjectRef>>,
+    objects: HashMap<u32, ObjectRef>,
+}
+
+/// Takes the strings out of the structure elements above removed marks.
+struct StructureStrip<'a> {
+    source: &'a PdfDocument,
+    root: &'a HashMap<String, Object>,
+    /// The page objects whose owners [`Self::owners`] lists.
+    page_ids: HashSet<u32>,
+    /// Read once, and only when the parent tree does not name an owner.
+    owners: Option<Owners>,
+    /// The elements stripped so far; those above each are too.
+    visited: HashSet<u32>,
+    out: HashMap<u32, Object>,
+}
+
+impl StructureStrip<'_> {
+    /// The parent tree's value for the `key` entry of `dict`.
+    fn parent_entry(&self, dict: &HashMap<String, Object>, key: &str) -> Result<Option<Object>> {
+        let (Some(tree), Some(value)) = (self.root.get("ParentTree"), dict.get(key)) else {
+            return Ok(None);
+        };
+        match self.source.resolve_object(value)?.as_integer() {
+            Some(key) => number_tree_get(self.source, tree, key, 0),
+            None => Ok(None),
+        }
+    }
+
+    /// Strips the owners of `mcids`, in the content that `dict` (a page or a
+    /// form) describes and `key` names.
+    fn content(
+        &mut self,
         dict: &HashMap<String, Object>,
+        key: ContentKey,
         mcids: &BTreeSet<u32>,
-        out: &mut HashMap<u32, Object>,
     ) -> Result<()> {
         if mcids.is_empty() {
             return Ok(());
         }
-        let Some(key) = dict.get("StructParents") else {
-            return Ok(());
-        };
-        let Some(key) = self.source.resolve_object(key)?.as_integer() else {
-            return Ok(());
-        };
-        let Some(owners) = number_tree_get(&self.source, tree, key, 0)? else {
-            return Ok(());
-        };
-        let Some(owners) = owners.as_array() else {
-            return Ok(());
-        };
+        let listed = match self.parent_entry(dict, "StructParents")? {
+            Some(value) => self.source.resolve_object(&value)?.as_array().cloned(),
+            None => None,
+        }
+        .unwrap_or_default();
         for mcid in mcids {
-            let Some(Object::Reference(element)) = owners.get(*mcid as usize) else {
-                continue;
+            let owner = match listed.get(*mcid as usize).and_then(Object::as_reference) {
+                Some(owner) => Some(owner),
+                None => self.owners()?.content.get(&key).and_then(|c| c.get(mcid)).copied(),
             };
-            if out.contains_key(&element.id) {
-                continue;
-            }
-            let Ok(object) = self.source.load_object(*element) else { continue };
-            let Some(fields) = object.as_dict() else { continue };
-            let mut fields = fields.clone();
-            let before = fields.len();
-            for key in ["ActualText", "Alt", "E"] {
-                fields.remove(key);
-            }
-            if fields.len() != before {
-                out.insert(element.id, Object::Dictionary(fields));
+            if let Some(owner) = owner {
+                self.upward(owner)?;
             }
         }
         Ok(())
     }
 
-    /// The structure elements that lose their strings, by object id, over
-    /// every redacted page and the form copies below it.
-    fn structure_overrides(&self, forms: &HashMap<usize, DocForms>) -> Result<HashMap<u32, Object>> {
-        let mut out = HashMap::new();
-        let catalog = self.source.catalog()?;
-        let Some(root) = catalog.as_dict().and_then(|c| c.get("StructTreeRoot")) else {
-            return Ok(out);
+    /// Strips the element that owns the annotation.
+    fn annotation(&mut self, annotation: &DroppedAnnotation) -> Result<()> {
+        let listed = self
+            .parent_entry(&annotation.dict, "StructParent")?
+            .as_ref()
+            .and_then(Object::as_reference);
+        let owner = match (listed, annotation.id) {
+            (Some(owner), _) => Some(owner),
+            (None, Some(id)) => self.owners()?.objects.get(&id).copied(),
+            (None, None) => None,
         };
-        let root = self.source.resolve_object(root)?;
-        let Some(tree) = root.as_dict().and_then(|r| r.get("ParentTree")) else {
-            return Ok(out);
-        };
-        let tree = tree.clone();
-        let mut pages: Vec<&usize> = self.redacted_pages.keys().collect();
-        pages.sort();
-        for src in pages {
+        match owner {
+            Some(owner) => self.upward(owner),
+            None => Ok(()),
+        }
+    }
+
+    /// Strips `element` and every element above it.
+    fn upward(&mut self, element: ObjectRef) -> Result<()> {
+        let mut at = Some(element);
+        while let Some(reference) = at {
+            if !self.visited.insert(reference.id) {
+                return Ok(());
+            }
+            let object = self.source.load_object(reference)?;
+            let Some(fields) = object.as_dict() else { return Ok(()) };
+            if fields.get("Type").and_then(Object::as_name) == Some("StructTreeRoot") {
+                return Ok(());
+            }
+            at = fields.get("P").and_then(Object::as_reference);
+            let mut fields = fields.clone();
+            let before = fields.len();
+            for key in ELEMENT_STRINGS {
+                fields.remove(key);
+            }
+            let mut changed = fields.len() != before;
+            if let Some(attributes) = fields.get("A").cloned() {
+                if let Some(attributes) = attributes_without(self.source, &attributes, 0)? {
+                    fields.insert("A".to_string(), attributes);
+                    changed = true;
+                }
+            }
+            if changed {
+                self.out.insert(reference.id, Object::Dictionary(fields));
+            }
+        }
+        Ok(())
+    }
+
+    /// Who owns the marks and annotations of the redacted pages, from a walk of
+    /// the whole tree.
+    fn owners(&mut self) -> Result<&Owners> {
+        if self.owners.is_none() {
+            self.owners = Some(self.read_owners()?);
+        }
+        Ok(self.owners.get_or_insert_with(Owners::default))
+    }
+
+    fn read_owners(&self) -> Result<Owners> {
+        let mut out = Owners::default();
+        let mut seen = HashSet::new();
+        // Each kid, the element it hangs under and the page that element is on.
+        let mut stack: Vec<(Object, Option<ObjectRef>, Option<u32>)> =
+            self.root.get("K").map(|kids| (kids.clone(), None, None)).into_iter().collect();
+        while let Some((kid, owner, page)) = stack.pop() {
             crate::cancel::poll()?;
-            let page = &self.redacted_pages[src];
-            let page_ref = self.source.get_page_ref(*src)?;
-            let page_dict = self.source.load_object(page_ref)?.as_dict().cloned().unwrap_or_default();
-            self.strip_structure_strings(&tree, &page_dict, &page.scope.mcids, &mut out)?;
-            self.strip_form_strings(&tree, &forms[src], &page.scope, &mut out)?;
+            let reference = kid.as_reference();
+            if reference.is_some_and(|r| !seen.insert(r.id)) {
+                continue;
+            }
+            match self.source.resolve_object(&kid)? {
+                Object::Array(kids) => {
+                    stack.extend(kids.into_iter().map(|kid| (kid, owner, page)));
+                },
+                Object::Integer(mcid) => {
+                    if let (Some(owner), Some(page), Ok(mcid)) = (owner, page, u32::try_from(mcid)) {
+                        if self.page_ids.contains(&page) {
+                            out.content.entry((page, None)).or_default().insert(mcid, owner);
+                        }
+                    }
+                },
+                Object::Dictionary(dict) => {
+                    let page =
+                        dict.get("Pg").and_then(Object::as_reference).map(|page| page.id).or(page);
+                    match (dict.get("Type").and_then(Object::as_name), owner) {
+                        (Some("MCR"), Some(owner)) => {
+                            let stream = dict.get("Stm").and_then(Object::as_reference).map(|r| r.id);
+                            let mcid = dict.get("MCID").and_then(Object::as_integer);
+                            if let (Some(page), Some(Ok(mcid))) = (page, mcid.map(u32::try_from)) {
+                                if self.page_ids.contains(&page) {
+                                    out.content.entry((page, stream)).or_default().insert(mcid, owner);
+                                }
+                            }
+                        },
+                        (Some("OBJR"), Some(owner)) => {
+                            if let Some(object) = dict.get("Obj").and_then(Object::as_reference) {
+                                out.objects.insert(object.id, owner);
+                            }
+                        },
+                        _ => {
+                            if let Some(kids) = dict.get("K") {
+                                stack.push((kids.clone(), reference.or(owner), page));
+                            }
+                        },
+                    }
+                },
+                _ => {},
+            }
         }
         Ok(out)
     }
+}
 
-    fn strip_form_strings(
-        &self,
-        tree: &Object,
+/// The attributes `value` without [`ATTRIBUTE_STRINGS`], or `None` when they
+/// hold none: a dictionary, a stream, or an array of them and their revisions.
+fn attributes_without(source: &PdfDocument, value: &Object, depth: usize) -> Result<Option<Object>> {
+    match source.resolve_object(value)? {
+        Object::Dictionary(mut dict) => {
+            let before = dict.len();
+            for key in ATTRIBUTE_STRINGS {
+                dict.remove(key);
+            }
+            Ok((dict.len() != before).then_some(Object::Dictionary(dict)))
+        },
+        Object::Array(mut items) if depth == 0 => {
+            let mut changed = false;
+            for item in &mut items {
+                if let Some(without) = attributes_without(source, item, depth + 1)? {
+                    *item = without;
+                    changed = true;
+                }
+            }
+            Ok(changed.then_some(Object::Array(items)))
+        },
+        _ => Ok(None),
+    }
+}
+
+impl DocumentEditor {
+    /// The structure elements that lose their strings, by object id: the owners
+    /// of the marked content and of the annotations the redacted pages lost, in
+    /// the pages and the form copies below them, and every element above one.
+    fn structure_overrides(&self, forms: &HashMap<usize, DocForms>) -> Result<HashMap<u32, Object>> {
+        let catalog = self.source.catalog()?;
+        let Some(root) = catalog.as_dict().and_then(|c| c.get("StructTreeRoot")) else {
+            return Ok(HashMap::new());
+        };
+        let root = self.source.resolve_object(root)?;
+        let Some(root) = root.as_dict() else { return Ok(HashMap::new()) };
+        let mut pages: Vec<usize> = self.redacted_pages.keys().copied().collect();
+        pages.sort();
+        let mut page_ids = HashSet::new();
+        for src in &pages {
+            page_ids.insert(self.source.get_page_ref(*src)?.id);
+        }
+        let mut strip = StructureStrip {
+            source: &self.source,
+            root,
+            page_ids,
+            owners: None,
+            visited: HashSet::new(),
+            out: HashMap::new(),
+        };
+        for src in pages {
+            crate::cancel::poll()?;
+            let page = &self.redacted_pages[&src];
+            let id = self.source.get_page_ref(src)?.id;
+            let dict = self.source.load_object(ObjectRef::new(id, 0))?.as_dict().cloned().unwrap_or_default();
+            strip.content(&dict, (id, None), &page.scope.mcids)?;
+            Self::strip_forms(&mut strip, id, &forms[&src], &page.scope)?;
+            for annotation in self.dropped_annotations_of(&dict, page)? {
+                strip.annotation(&annotation)?;
+            }
+        }
+        Ok(strip.out)
+    }
+
+    fn strip_forms(
+        strip: &mut StructureStrip,
+        page: u32,
         forms: &DocForms,
         scope: &Scope,
-        out: &mut HashMap<u32, Object>,
     ) -> Result<()> {
         for form in &scope.forms {
             let dict = forms.load(form.source)?.as_dict().cloned().unwrap_or_default();
-            self.strip_structure_strings(tree, &dict, &form.scope.mcids, out)?;
-            self.strip_form_strings(tree, forms, &form.scope, out)?;
+            strip.content(&dict, (page, Some(form.source.id)), &form.scope.mcids)?;
+            Self::strip_forms(strip, page, forms, &form.scope)?;
         }
         Ok(())
     }

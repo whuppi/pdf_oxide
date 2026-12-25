@@ -304,6 +304,18 @@ impl<'a> TextPass<'a> {
         }
     }
 
+    /// Sets the names of the patterns that fill and stroke; `None` leaves one
+    /// as it is.
+    pub fn set_tilings(&mut self, fill: Option<Option<String>>, stroke: Option<Option<String>>) {
+        let state = self.stack.current_mut();
+        if let Some(name) = fill {
+            state.fill_pattern_name = name;
+        }
+        if let Some(name) = stroke {
+            state.stroke_pattern_name = name;
+        }
+    }
+
     /// Selects the font `name` of the pass's metrics at `size`, as `Tf` and
     /// the `/Font` of an ExtGState do.
     pub fn select_font(&mut self, name: &str, size: f32) {

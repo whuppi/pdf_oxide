@@ -182,8 +182,15 @@ impl Blocks {
             }
             self.put(block, start, got.min(count));
             let n = self.copy(pos, out);
-            if n > 0 || got == 0 {
+            if n > 0 {
                 return Ok(n);
+            }
+            if got == 0 {
+                // Read as the end, it would cut the document short unseen.
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("the source answered nothing at byte {pos} of {length}"),
+                ));
             }
             start = pos;
         }

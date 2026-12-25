@@ -222,6 +222,7 @@ fn ext_gstate_line_width_sets_the_stroke_reach() {
         Some(StateEntries {
             line: LineStyle { lw: Some(4.0), lj: None, ml: None, lc: None },
             font: None,
+            mask: None,
         }),
     );
     let content = b"/GS1 gs 0 161 m 300 161 l S\n";

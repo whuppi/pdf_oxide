@@ -733,6 +733,9 @@ pub(crate) fn write_copy(
     out_dict.remove("Filter");
     out_dict.remove("DecodeParms");
     out_dict.remove("SMaskInData");
+    for key in crate::redaction::transform::BESIDE_CONTENT {
+        out_dict.remove(key);
+    }
     for (key, value) in dict_edits {
         out_dict.insert(key.clone(), value.clone());
     }

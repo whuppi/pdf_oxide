@@ -51,10 +51,16 @@ pub struct ImageResources {
     pub images: HashMap<String, ObjectRef>,
     /// Resource name → the XObject's reference, for Form XObjects.
     pub forms: HashMap<String, ObjectRef>,
+    /// The names of the XObjects that cannot be read or are of no known kind: a
+    /// `Do` of one refuses.
+    pub unread: HashSet<String>,
     /// Resource name → the mesh shading (types 4 to 7) a `sh` paints.
     pub meshes: HashMap<String, MeshSource>,
     /// Resource name → the shading pattern whose shading is a mesh.
     pub patterns: HashMap<String, MeshPattern>,
+    /// Resource name → the pattern's reference, for every other pattern that is
+    /// no shading: the tilings.
+    pub tilings: HashMap<String, ObjectRef>,
     /// Resource name → what the pass reads of an ExtGState the page names. A
     /// name whose dictionary cannot be read maps to `None`, and a `gs` of it
     /// refuses.
@@ -65,6 +71,12 @@ pub struct ImageResources {
     /// Resource name → the marked-content property list a `BDC` names.
     pub properties: HashMap<String, PropertyList>,
 }
+
+/// The entries of a page, a form or an image that hold its content a second
+/// time: associated files, alternate images, metadata, a prepress proxy, an
+/// application's private copy and a thumbnail. What a redaction rewrites is
+/// written without them.
+pub const BESIDE_CONTENT: [&str; 6] = ["AF", "Alternates", "Metadata", "OPI", "PieceInfo", "Thumb"];
 
 /// The keys of a marked-content property list that hold text of the content
 /// they mark.
@@ -120,8 +132,10 @@ impl ImageResources {
         Self {
             images: HashMap::new(),
             forms: HashMap::new(),
+            unread: HashSet::new(),
             meshes: HashMap::new(),
             patterns: HashMap::new(),
+            tilings: HashMap::new(),
             states: HashMap::new(),
             mcids: HashMap::new(),
             properties: HashMap::new(),
@@ -150,6 +164,13 @@ pub trait FormLoader {
     /// [`Error::Unsupported`] when the form cannot be read in full: a form
     /// that cannot be read cannot be shown to be outside a region.
     fn view(&self, form: ObjectRef) -> Result<FormView>;
+
+    /// The resources of a stream that need not be a form: a tiling pattern has
+    /// no matrix a pass reads.
+    ///
+    /// # Errors
+    /// When the resources cannot be read.
+    fn resources(&self, stream: ObjectRef) -> Result<ImageResources>;
 
     /// The form's content operators.
     ///
@@ -342,6 +363,8 @@ pub struct StateEntries {
     /// Its `/Font`: the name the pass's metrics hold the font under, and the
     /// size.
     pub font: Option<(String, f32)>,
+    /// The form of its soft mask, when it sets one.
+    pub mask: Option<ObjectRef>,
 }
 
 /// Rounds the u/v keys of a covered rect: two `Do`s of one source over the
@@ -430,6 +453,10 @@ pub struct RedactPass<'a> {
     mesh_copies: HashMap<CopyKey, usize>,
     /// The report totals of the forms below this stream.
     nested: RedactionReport,
+    /// The soft masks checked so far, by form and matrix.
+    masks_seen: HashSet<CopyKey>,
+    /// By object id, whether a pattern's cell or a mask's form shows text.
+    text_streams: HashMap<u32, bool>,
     /// The names handed out so far, so each copy's name is new.
     names_made: usize,
     imgs_removed: usize,
@@ -480,6 +507,8 @@ impl<'a> RedactPass<'a> {
             #[cfg(feature = "rendering")]
             mesh_copies: HashMap::new(),
             nested: RedactionReport::default(),
+            masks_seen: HashSet::new(),
+            text_streams: HashMap::new(),
             names_made: 0,
             imgs_removed: 0,
             imgs_modified: 0,
@@ -616,6 +645,7 @@ impl<'a> RedactPass<'a> {
                         self.emit(out, &op)?;
                     },
                     PathRedaction::Rewritten(written) => {
+                        self.check_tiling()?;
                         self.paths_pruned += 1;
                         self.touch_marked();
                         for written in &written {
@@ -668,6 +698,9 @@ impl<'a> RedactPass<'a> {
                         if let Some((font, size)) = &state.font {
                             self.text.select_font(font, *size);
                         }
+                        if let Some(mask) = state.mask {
+                            self.check_mask(mask)?;
+                        }
                     },
                     _ => {
                         return Err(Error::Unsupported(format!(
@@ -677,6 +710,7 @@ impl<'a> RedactPass<'a> {
                     },
                 }
             }
+            self.track_tiling(&op);
             // An image `Do` and an inline image are decided here: the
             // placement, the overlay fill it carries, and the mechanics of
             // the copy. A `Do` of whatever else — a form (T6c), a glyph's
@@ -689,6 +723,11 @@ impl<'a> RedactPass<'a> {
                         self.decide_do(source, name.as_str())?
                     } else if let Some(source) = self.images.forms.get(name.as_str()).copied() {
                         self.decide_form(source, name.as_str())?
+                    } else if self.images.unread.contains(name.as_str()) {
+                        return Err(Error::Unsupported(format!(
+                            "the XObject /{name} cannot be read; refusing to redact a page that \
+                             may draw it under a redaction box"
+                        )));
                     } else {
                         None
                     }
@@ -727,6 +766,7 @@ impl<'a> RedactPass<'a> {
             let glyphs_before = self.text.result().glyphs_removed;
             self.text.apply(&op, &mut self.ops);
             if self.text.result().glyphs_removed > glyphs_before {
+                self.check_tiling()?;
                 self.touch_marked();
             }
             for written in &self.ops {
@@ -991,6 +1031,7 @@ impl<'a> RedactPass<'a> {
                 Ok(Some(Decision::Dropped))
             },
             Classification::Straddle => {
+                self.check_tiling()?;
                 let gs = self.text.gstate();
                 let style = LineStyle {
                     lw: Some(gs.line_width),
@@ -1049,6 +1090,141 @@ impl<'a> RedactPass<'a> {
                 Ok(Some(Decision::UsedAs(Operator::Do { name: copy_name })))
             },
         }
+    }
+
+    /// Refuses a soft mask whose form shows text under a region: the mask is
+    /// drawn as the shape of whatever is painted through it, and its form is not
+    /// rewritten.
+    fn check_mask(&mut self, mask: ObjectRef) -> Result<()> {
+        let refusal = || {
+            Error::Unsupported(
+                "a soft mask shows text under a redaction box; refusing to redact a page whose \
+                 mask would keep it"
+                    .to_string(),
+            )
+        };
+        let loader = self.loader.ok_or_else(refusal)?;
+        let view = loader.view(mask)?;
+        let composed = view.matrix.multiply(&self.text.ctm());
+        if !self.masks_seen.insert(copy_key(mask, &composed)) {
+            return Ok(());
+        }
+        let affected = classify(&view.bbox, &composed, self.regions, self.opts.edge_padding).is_affected();
+        if !affected || !self.shows_text(mask, 0)? {
+            return Ok(());
+        }
+        if self.active.len() >= MAX_FORM_DEPTH {
+            return Err(refusal());
+        }
+        let mut active = self.active.clone();
+        active.push(mask);
+        let gs = self.text.gstate();
+        let style = LineStyle { lw: None, lj: None, ml: None, lc: None };
+        let inner = RedactPass::new(self.regions, self.opts, &*view.fonts, &view.resources)
+            .with_forms(loader)
+            .starting(composed, active, &style, &TextParameters::of(gs))
+            .run_form(loader.content(mask)?, &mut std::io::sink())?;
+        if inner.report.glyphs_removed > 0 {
+            return Err(refusal());
+        }
+        Ok(())
+    }
+
+    /// Follows which tiling pattern fills and which strokes, in the graphics
+    /// state `q` saves.
+    fn track_tiling(&mut self, op: &Operator) {
+        let tiling = |name: &Option<Box<String>>| {
+            name.as_ref().filter(|name| self.images.tilings.contains_key(name.as_str())).map(|name| (**name).clone())
+        };
+        match op {
+            Operator::SetFillColorN { name, .. } => {
+                let name = tiling(name);
+                self.text.set_tilings(Some(name), None);
+            },
+            Operator::SetStrokeColorN { name, .. } => {
+                let name = tiling(name);
+                self.text.set_tilings(None, Some(name));
+            },
+            Operator::SetFillRgb { .. }
+            | Operator::SetFillGray { .. }
+            | Operator::SetFillCmyk { .. }
+            | Operator::SetFillColor { .. }
+            | Operator::SetFillColorSpace { .. } => self.text.set_tilings(Some(None), None),
+            Operator::SetStrokeRgb { .. }
+            | Operator::SetStrokeGray { .. }
+            | Operator::SetStrokeCmyk { .. }
+            | Operator::SetStrokeColor { .. }
+            | Operator::SetStrokeColorSpace { .. } => self.text.set_tilings(None, Some(None)),
+            _ => {},
+        }
+    }
+
+    /// Refuses a mark that lost something to a region while a tiling pattern
+    /// that shows text paints it: the pattern's cell is not rewritten.
+    fn check_tiling(&mut self) -> Result<()> {
+        let gs = self.text.gstate();
+        let named: Vec<ObjectRef> = [&gs.fill_pattern_name, &gs.stroke_pattern_name]
+            .into_iter()
+            .flatten()
+            .filter_map(|name| self.images.tilings.get(name.as_str()).copied())
+            .collect();
+        for pattern in named {
+            if self.shows_text(pattern, 0)? {
+                return Err(Error::Unsupported(
+                    "a pattern that shows text is painted under a redaction box; refusing to \
+                     redact a page whose pattern would keep it"
+                        .to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the content of `stream` (a pattern's cell, a mask's form) shows
+    /// text, itself or in a form it draws. A stream that cannot be read is taken
+    /// to.
+    fn shows_text(&mut self, stream: ObjectRef, depth: usize) -> Result<bool> {
+        if let Some(known) = self.text_streams.get(&stream.id) {
+            return Ok(*known);
+        }
+        let Some(loader) = self.loader else { return Ok(true) };
+        if depth > MAX_FORM_DEPTH {
+            return Ok(true);
+        }
+        // A stream met again below itself adds nothing to its own answer.
+        self.text_streams.insert(stream.id, false);
+        let mut found = false;
+        let mut drawn = Vec::new();
+        let mut content = loader.content(stream)?;
+        for op in content.by_ref() {
+            crate::cancel::poll()?;
+            match op {
+                Ok(
+                    Operator::Tj { .. }
+                    | Operator::TJ { .. }
+                    | Operator::Quote { .. }
+                    | Operator::DoubleQuote { .. },
+                )
+                | Err(_) => {
+                    found = true;
+                    break;
+                },
+                Ok(Operator::Do { name }) => drawn.push(name),
+                Ok(_) => {},
+            }
+        }
+        if !found && !drawn.is_empty() {
+            let resources = loader.resources(stream)?;
+            for name in drawn {
+                if resources.unread.contains(&name) {
+                    found = true;
+                } else if let Some(form) = resources.forms.get(&name) {
+                    found |= self.shows_text(*form, depth + 1)?;
+                }
+            }
+        }
+        self.text_streams.insert(stream.id, found);
+        Ok(found)
     }
 
     /// Adds the counts of a form copy's pass to this stream's totals.

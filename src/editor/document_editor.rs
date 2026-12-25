@@ -546,6 +546,8 @@ struct RedactedPage {
     fonts: crate::redaction::FontInfoMetrics,
     report: crate::redaction::RedactionReport,
     dropped_annots: std::collections::HashSet<u32>,
+    /// How many annotations written into the page's array go with them.
+    dropped_direct: usize,
     /// What the pass queued: one image placement per overwritten copy (the
     /// save writes each as its own stream and its /SMask-or-/Mask copy,
     /// never the source's pixels redacted twice), the mesh, pattern and form
@@ -736,6 +738,20 @@ impl FlatPage {
 }
 // ── end pdf_manipulator patch ──
 
+/// The annotations of a page a redaction drops: those its array names, by
+/// object id, and how many of those written into the array.
+#[derive(Default)]
+struct DroppedAnnotations {
+    ids: std::collections::HashSet<u32>,
+    direct: usize,
+}
+
+/// One dropped annotation, with its object id when it has one.
+struct DroppedAnnotation {
+    id: Option<u32>,
+    dict: HashMap<String, Object>,
+}
+
 // ── pdf_manipulator patch: a page's destruction, planned before it is recorded ──
 /// What destroying regions on one page records in the editor, worked out
 /// without changing it.
@@ -876,6 +892,12 @@ impl crate::redaction::transform::FormLoader for DocForms<'_> {
             resources: DocumentEditor::image_resources_of(self.source, &resources, None)?,
             fonts: Box::new(DocumentEditor::font_metrics_of(self.source, &resources, self.flat, true)?),
         })
+    }
+
+    fn resources(&self, stream: ObjectRef) -> Result<crate::redaction::transform::ImageResources> {
+        let object = self.load(stream)?;
+        let dict = object.as_dict().cloned().unwrap_or_default();
+        DocumentEditor::image_resources_of(self.source, &self.resources_of(&dict)?, None)
     }
 
     fn content(
@@ -3903,7 +3925,10 @@ impl DocumentEditor {
                         .and_then(|o| o.as_dict())
                     {
                         for (key, value) in dict {
-                            if key.as_str() != "Resources" && key.as_str() != "Contents" {
+                            if key.as_str() != "Resources"
+                                && key.as_str() != "Contents"
+                                && !crate::redaction::transform::BESIDE_CONTENT.contains(&key.as_str())
+                            {
                                 push_refs(value, &mut refs_buf);
                             }
                         }
@@ -4783,8 +4808,10 @@ impl DocumentEditor {
         use crate::redaction::transform::{ImageResources, MeshPattern};
         let mut images = std::collections::HashMap::new();
         let mut forms = std::collections::HashMap::new();
+        let mut unread = std::collections::HashSet::new();
         let mut meshes = std::collections::HashMap::new();
         let mut patterns = std::collections::HashMap::new();
+        let mut tilings = std::collections::HashMap::new();
         let entries = |key: &str| -> Result<HashMap<String, Object>> {
             let Some(res_dict) = resources.as_dict() else { return Ok(HashMap::new()) };
             match res_dict.get(key) {
@@ -4793,20 +4820,29 @@ impl DocumentEditor {
             }
         };
         for (name, value) in &entries("XObject")? {
-            let Some(reference) = value.as_reference() else { continue };
-            let Some(obj) = flat
-                .and_then(|flat| flat.object(reference.id))
-                .or_else(|| source.load_object(reference).ok())
+            let obj = value.as_reference().and_then(|reference| {
+                flat.and_then(|flat| flat.object(reference.id))
+                    .or_else(|| source.load_object(reference).ok())
+                    .map(|obj| (reference, obj))
+            });
+            // A name of nothing draws nothing.
+            if matches!(obj, Some((_, Object::Null))) || matches!(value, Object::Null) {
+                continue;
+            }
+            let Some((reference, dict)) =
+                obj.as_ref().and_then(|(reference, obj)| Some((*reference, obj.as_dict()?)))
             else {
+                unread.insert(name.clone());
                 continue;
             };
-            let Some(dict) = obj.as_dict() else { continue };
             let is_image = dict.get("ImageMask").and_then(|o| o.as_bool()) == Some(true)
                 || dict.get("Subtype").and_then(|o| o.as_name()) == Some("Image");
             if is_image {
                 images.insert(name.clone(), reference);
             } else if dict.get("Subtype").and_then(|o| o.as_name()) == Some("Form") {
                 forms.insert(name.clone(), reference);
+            } else {
+                unread.insert(name.clone());
             }
         }
         for (name, value) in &entries("Shading")? {
@@ -4820,6 +4856,7 @@ impl DocumentEditor {
             let Ok(obj) = source.load_object(reference) else { continue };
             let Some(dict) = obj.as_dict() else { continue };
             if dict.get("PatternType").and_then(|o| o.as_integer()) != Some(2) {
+                tilings.insert(name.clone(), reference);
                 continue;
             }
             let Some(shading) = dict.get("Shading").and_then(|o| o.as_reference()) else { continue };
@@ -4880,8 +4917,10 @@ impl DocumentEditor {
         Ok(ImageResources {
             images,
             forms,
+            unread,
             meshes,
             patterns,
+            tilings,
             states,
             mcids,
             properties,
@@ -4943,9 +4982,17 @@ impl DocumentEditor {
     ) -> Option<crate::redaction::transform::StateEntries> {
         let state = source.resolve_object(value).ok()?;
         let font = crate::host::redact_fonts::state_font(source, state.as_dict()?).ok()?;
+        let mask = match state.as_dict()?.get("SMask") {
+            Some(mask) => match source.resolve_object(mask).ok()? {
+                Object::Dictionary(mask) => Some(mask.get("G")?.as_reference()?),
+                _ => None,
+            },
+            None => None,
+        };
         Some(crate::redaction::transform::StateEntries {
             line: Self::line_style_of(source, &state)?,
             font: font.map(|(_, size)| (crate::host::redact_fonts::state_font_key(name), size)),
+            mask,
         })
     }
 
@@ -5404,6 +5451,9 @@ impl DocumentEditor {
         for key in ["Length", "Filter", "DecodeParms", "DL", "F", "FFilter", "FDecodeParms"] {
             dict.remove(key);
         }
+        for key in crate::redaction::transform::BESIDE_CONTENT {
+            dict.remove(key);
+        }
         let resources = forms.resources_of(&dict)?;
         dict.insert(
             "Resources".to_string(),
@@ -5540,6 +5590,7 @@ impl DocumentEditor {
             &self.modified_objects,
             &self.page_order,
             &dropped_annots,
+            !self.redacted_pages.is_empty(),
             cancel,
         )?;
         // ── end pdf_manipulator patch ──
@@ -6942,7 +6993,7 @@ impl DocumentEditor {
                                     if let Some(page_dict) = final_page_obj.as_dict() {
                                         let mut new_dict = page_dict.clone();
                                         let mut annots = match self
-                                            .annots_without(&new_dict, &std::collections::HashSet::new())
+                                            .annots_without(&new_dict, &std::collections::HashSet::new(), None)
                                         {
                                             Some(Object::Array(list)) => list,
                                             _ => Vec::new(),
@@ -7007,12 +7058,15 @@ impl DocumentEditor {
                                         &redaction_ids,
                                     )?;
                                     new_dict.insert("Resources".to_string(), resources);
+                                    for key in crate::redaction::transform::BESIDE_CONTENT {
+                                        new_dict.remove(key);
+                                    }
                                     // ── end pdf_manipulator patch ──
                                     // ── pdf_manipulator patch: the redacted page's dropped annotations leave /Annots ──
                                     let dropped = self.redacted_pages[&source_page_index]
                                         .dropped_annots
                                         .clone();
-                                    match self.annots_without(&new_dict, &dropped) {
+                                    match self.annots_without(&new_dict, &dropped, Some(redacted)) {
                                         Some(annots) => new_dict.insert("Annots".to_string(), annots),
                                         None => new_dict.remove("Annots"),
                                     };
@@ -7108,7 +7162,7 @@ impl DocumentEditor {
                                 if !removed.is_empty() {
                                     if let Some(page_dict) = final_page_obj.as_dict() {
                                         let mut new_dict = page_dict.clone();
-                                        match self.annots_without(&new_dict, &removed) {
+                                        match self.annots_without(&new_dict, &removed, None) {
                                             Some(annots) => new_dict.insert("Annots".to_string(), annots),
                                             None => new_dict.remove("Annots"),
                                         };
@@ -12334,8 +12388,8 @@ impl DocumentEditor {
         src: usize,
         rs: &crate::redaction::RegionSet,
         opts: &crate::redaction::RedactionOptions,
-    ) -> Result<std::collections::HashSet<u32>> {
-        let mut dropped = std::collections::HashSet::new();
+    ) -> Result<DroppedAnnotations> {
+        let mut dropped = DroppedAnnotations::default();
         let page_ref = self.source.get_page_ref(src)?;
         let page = self.source.load_object(page_ref)?;
         let Some(annots) = page.as_dict().and_then(|d| d.get("Annots")) else {
@@ -12348,26 +12402,82 @@ impl DocumentEditor {
         let Some(list) = annots.as_array() else {
             return Ok(dropped);
         };
+        // Each annotation that stays so far, with the one it replies to.
+        let mut replies: Vec<(u32, u32)> = Vec::new();
         for entry in list {
-            let Some(r) = entry.as_reference() else {
-                continue;
+            let id = entry.as_reference().map(|r| r.id);
+            let annot = match entry.as_reference() {
+                Some(r) => self.source.load_object(r).ok(),
+                None => Some(entry.clone()),
             };
-            let annot = self.source.load_object(r).ok();
             let dict = annot.as_ref().and_then(|a| a.as_dict());
-            let rect = dict.and_then(|d| d.get("Rect")).and_then(Self::rect_of);
-            let meets = match rect {
-                Some(rect) => rs.regions.iter().any(|reg| reg.intersects_rect(&rect, opts.edge_padding)),
-                None => true,
-            };
-            if !meets {
+            if !dict.is_none_or(|dict| self.annotation_meets(dict, rs, opts)) {
+                let to = dict.and_then(|d| d.get("IRT")).and_then(|to| to.as_reference());
+                replies.extend(id.zip(to.map(|to| to.id)));
                 continue;
             }
-            dropped.insert(r.id);
+            match id {
+                Some(id) => {
+                    dropped.ids.insert(id);
+                },
+                None => dropped.direct += 1,
+            }
             if let Some(popup) = dict.and_then(|d| d.get("Popup")).and_then(|p| p.as_reference()) {
-                dropped.insert(popup.id);
+                dropped.ids.insert(popup.id);
             }
         }
-        Ok(dropped)
+        // A reply quotes or answers what it replies to, wherever it stands.
+        loop {
+            let before = dropped.ids.len();
+            for (id, to) in &replies {
+                if dropped.ids.contains(to) {
+                    dropped.ids.insert(*id);
+                }
+            }
+            if dropped.ids.len() == before {
+                return Ok(dropped);
+            }
+        }
+    }
+
+    /// Whether a redaction over `rs` drops the annotation `dict`: its /Rect
+    /// meets a padded region or cannot be read.
+    fn annotation_meets(
+        &self,
+        dict: &HashMap<String, Object>,
+        rs: &crate::redaction::RegionSet,
+        opts: &crate::redaction::RedactionOptions,
+    ) -> bool {
+        let rect = dict
+            .get("Rect")
+            .and_then(|rect| self.source.resolve_references(rect, 2).ok())
+            .and_then(|rect| Self::rect_of(&rect));
+        rect.is_none_or(|rect| {
+            rs.regions.iter().any(|region| region.intersects_rect(&rect, opts.edge_padding))
+        })
+    }
+
+    /// The annotations of the page dictionary `page` that its redaction drops.
+    fn dropped_annotations_of(
+        &self,
+        page: &HashMap<String, Object>,
+        redacted: &RedactedPage,
+    ) -> Result<Vec<DroppedAnnotation>> {
+        let Some(annots) = page.get("Annots") else { return Ok(Vec::new()) };
+        let annots = self.source.resolve_object(annots)?;
+        let mut out = Vec::new();
+        for entry in annots.as_array().into_iter().flatten() {
+            let id = entry.as_reference().map(|r| r.id);
+            if id.is_some_and(|id| !redacted.dropped_annots.contains(&id)) {
+                continue;
+            }
+            let Ok(annotation) = self.source.resolve_object(entry) else { continue };
+            let Some(dict) = annotation.as_dict() else { continue };
+            if id.is_some() || self.annotation_meets(dict, &redacted.regions, &redacted.opts) {
+                out.push(DroppedAnnotation { id, dict: dict.clone() });
+            }
+        }
+        Ok(out)
     }
 
     /// A PDF rectangle `[x0 y0 x1 y1]` in page space, or `None` when it is not
@@ -12385,12 +12495,14 @@ impl DocumentEditor {
         ))
     }
 
-    /// The page's `/Annots` with the annotations in `dropped` removed, or `None`
-    /// when none is left. An indirect array is read through the source.
+    /// The page's `/Annots` with the annotations in `dropped` removed, and with
+    /// `redacted` those written into the array that its redaction drops, or
+    /// `None` when none is left. An indirect array is read through the source.
     fn annots_without(
         &self,
         page: &HashMap<String, Object>,
         dropped: &std::collections::HashSet<u32>,
+        redacted: Option<&RedactedPage>,
     ) -> Option<Object> {
         let annots = match page.get("Annots")? {
             Object::Reference(r) => self.staged_object(*r).ok()?,
@@ -12399,7 +12511,13 @@ impl DocumentEditor {
         let kept: Vec<Object> = annots
             .as_array()?
             .iter()
-            .filter(|a| !a.as_reference().is_some_and(|r| dropped.contains(&r.id)))
+            .filter(|a| match (a.as_reference(), redacted) {
+                (Some(r), _) => !dropped.contains(&r.id),
+                (None, Some(page)) => a
+                    .as_dict()
+                    .is_some_and(|dict| !self.annotation_meets(dict, &page.regions, &page.opts)),
+                (None, None) => true,
+            })
             .cloned()
             .collect();
         (!kept.is_empty()).then_some(Object::Array(kept))
@@ -12587,10 +12705,6 @@ impl DocumentEditor {
         }
         let page_ref = self.source.get_page_ref(src)?;
         let page_obj = self.source.load_object(page_ref)?;
-        let has_contents = page_obj.as_dict().and_then(|d| d.get("Contents")).is_some();
-        if !has_contents {
-            return Ok(None);
-        }
         // The pass reads the source's content, so a page redacted before must
         // be redacted again over its earlier regions too, or the new record
         // replaces the old one and the earlier removals come back. The report
@@ -12598,7 +12712,7 @@ impl DocumentEditor {
         let earlier = self
             .redacted_pages
             .get(&src)
-            .map(|p| (p.regions.clone(), p.report, p.dropped_annots.len()));
+            .map(|p| (p.regions.clone(), p.report, p.dropped_annots.len() + p.dropped_direct));
         let combined;
         let rs = match &earlier {
             Some((regions, _, _)) => {
@@ -12645,7 +12759,7 @@ impl DocumentEditor {
         }
         let dropped_annots = self.redacted_annotations(src, rs, opts)?;
         let mut report = crate::redaction::RedactionReport {
-            annotations_removed: dropped_annots.len(),
+            annotations_removed: dropped_annots.ids.len() + dropped_annots.direct,
             ..outcome.report.clone()
         };
         if let Some((_, before, annotations_before)) = &earlier {
@@ -12668,7 +12782,8 @@ impl DocumentEditor {
                 opts: *opts,
                 fonts,
                 report: outcome.report,
-                dropped_annots,
+                dropped_annots: dropped_annots.ids,
+                dropped_direct: dropped_annots.direct,
                 scope: outcome.scope,
                 flat: None,
             },
@@ -12868,6 +12983,7 @@ impl DocumentEditor {
                 &self.modified_objects,
                 &self.page_order,
                 &dropped_annots,
+                !self.redacted_pages.is_empty(),
             ),
             None,
             &HashMap::new(),
