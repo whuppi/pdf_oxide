@@ -5,8 +5,10 @@ use std::sync::Arc;
 
 use super::redact_save::{obj, stream, write_pdf};
 use super::support::stream_object;
+use crate::fonts::FontInfo;
 use crate::host::engine_state::EngineState;
 use crate::host::font_env::{self, FontEnv, StandardFaces};
+use crate::object::ObjectRef;
 use crate::rendering::{render_page, RenderOptions};
 use crate::PdfDocument;
 
@@ -52,6 +54,23 @@ fn every_code_draws_a_shape_of_its_own() {
             panic!("codes {other:#04x} and {code:#04x} draw the same shape");
         }
     }
+}
+
+/// Without `/Widths`, a ZapfDingbats code advances by the font's standard
+/// metrics, which no Dart call reports glyph by glyph.
+#[test]
+fn test_zapf_dingbats_standard_widths() {
+    let file = write_pdf(&[
+        obj(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+        obj(2, "<< /Type /Pages /Kids [] /Count 0 >>"),
+        obj(3, "<< /Type /Font /Subtype /Type1 /BaseFont /ABCDEF+ZapfDingbats >>"),
+    ]);
+    let doc = PdfDocument::from_bytes(file).expect("opens");
+    let font = doc.load_object(ObjectRef::new(3, 0)).expect("the font loads");
+    let f = FontInfo::from_dict(&font, &doc).expect("the font parses");
+    assert_eq!(f.get_glyph_width(0x34), 846.0);
+    assert_eq!(f.get_glyph_width(0x6C), 791.0);
+    assert_eq!(f.get_glyph_width(0x20), 278.0);
 }
 
 /// A code the encoding leaves empty draws nothing, never another shape.
