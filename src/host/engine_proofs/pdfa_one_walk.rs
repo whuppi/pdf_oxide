@@ -40,6 +40,7 @@ fn walks(fonts: usize) -> usize {
     editor.source().content_walks.load(Ordering::Relaxed)
 }
 
+/// No battery can count the walks a conversion makes.
 #[test]
 fn a_conversion_walks_no_more_often_for_more_fonts() {
     let (one, four) = (walks(1), walks(4));

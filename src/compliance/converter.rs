@@ -44,6 +44,7 @@ use crate::object::{Object, ObjectRef};
 /// Not read yet, or the codes each font object is shown with, or `None` when a
 /// content could not be followed to its end.
 type DrawnCodes = Option<Option<std::collections::HashMap<u32, crate::host::font_subset::CodeSet>>>;
+// ── end pdf_manipulator patch ──
 
 // ── pdf_manipulator patch: one walk over the document serves the conversion ──
 /// The font objects of a document by their `/BaseFont`, each name's in the
@@ -59,7 +60,6 @@ struct Read {
     #[cfg(feature = "rendering")]
     fonts: Option<FontObjects>,
 }
-// ── end pdf_manipulator patch ──
 // ── end pdf_manipulator patch ──
 
 /// Configuration options for PDF/A conversion.

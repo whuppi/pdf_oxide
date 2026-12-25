@@ -59,6 +59,7 @@ fn catalog_reads(n: usize, filled: bool) -> usize {
     editor.source().catalog_reads.load(Ordering::Relaxed) - before
 }
 
+/// No battery can count how often a flatten reads the catalog.
 #[test]
 fn a_flatten_reads_the_catalog_no_more_often_for_more_widgets() {
     for filled in [false, true] {

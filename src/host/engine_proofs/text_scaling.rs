@@ -35,6 +35,7 @@ fn text(body: &str) -> String {
     format!("BT /F 20 Tf 5 40 Td {body} ET")
 }
 
+/// No battery measures the ink width of a stretched glyph.
 #[test]
 fn the_glyph_is_stretched() {
     let width = |content: &str| {

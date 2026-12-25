@@ -63,6 +63,7 @@ fn a_cut_that_blanks_a_shown_code_is_refused() {
     assert!(!keeps_outlines(&info, Kind::TrueTypeSimple, &[0xE9], &program, &cut(&[0])));
 }
 
+/// No battery reads the outlines of a subsetted program.
 #[test]
 fn the_glyph_the_renderer_draws_for_a_shown_code_is_kept() {
     let (program, acute) = program();

@@ -32,6 +32,7 @@ fn checks(lines: usize) -> usize {
     ZAPF_CHECKS.with(std::cell::Cell::get) - before
 }
 
+/// No battery can count how often the engine compares a font name.
 #[test]
 fn a_font_is_compared_with_zapf_dingbats_no_more_often_for_more_text() {
     assert_eq!(checks(10), checks(200));

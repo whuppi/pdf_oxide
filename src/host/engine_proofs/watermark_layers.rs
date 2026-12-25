@@ -144,6 +144,7 @@ fn a_flatten_keeps_the_mark_under_the_page() {
     }
 }
 
+/// No battery reads the page text a background mark and the page leave together.
 #[test]
 fn a_background_watermark_holds_the_characters_asked_and_keeps_the_page() {
     let _lane = EngineState::new();
@@ -181,6 +182,7 @@ fn a_turned_watermark_wider_than_its_box_is_not_cut() {
     }
 }
 
+/// A battery sees saved bytes or a lane render, not the pixel this asserts.
 #[test]
 fn both_layers_blend_the_colour_with_the_alpha_over_white() {
     let _lane = EngineState::new();
@@ -195,6 +197,7 @@ fn both_layers_blend_the_colour_with_the_alpha_over_white() {
     }
 }
 
+/// No battery compares the two layers glyph for glyph.
 #[test]
 fn the_two_layers_draw_the_same_glyphs() {
     let _lane = EngineState::new();
@@ -205,6 +208,7 @@ fn the_two_layers_draw_the_same_glyphs() {
     assert_eq!(differs, 0, "pixels differ between the layers");
 }
 
+/// No battery can prove a refused mark left the page as it was.
 #[test]
 fn a_character_no_face_draws_is_refused_and_the_page_is_not_changed() {
     let _lane = EngineState::new();
@@ -218,6 +222,7 @@ fn a_character_no_face_draws_is_refused_and_the_page_is_not_changed() {
     }
 }
 
+/// No battery can install the fallback face this draws with.
 #[test]
 fn a_fallback_face_draws_the_text_in_both_layers() {
     let _lane = EngineState::new();

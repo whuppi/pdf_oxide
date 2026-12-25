@@ -11,6 +11,7 @@ fn drawn(dash: &str) -> Vec<bool> {
     [5, 15, 25, 35].iter().map(|&x| colour_at(&img, x, 50)[0] < 128).collect()
 }
 
+/// No battery reads which pieces of a dashed line are painted.
 #[test]
 fn an_odd_dash_array_alternates_on_and_off() {
     assert_eq!(drawn("[10] 0"), [true, false, true, false]);

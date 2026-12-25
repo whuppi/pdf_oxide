@@ -43,11 +43,13 @@ fn a_clip_is_not_copied_for_each_glyph() {
     assert!(clipped < plain + 200_000, "the clip costs {} bytes", clipped as i64 - plain as i64);
 }
 
+/// A battery sees saved bytes or a lane render, not the pixel this asserts.
 #[test]
 fn a_glyph_takes_the_colour_of_the_show() {
     assert_eq!(at("", 50, 50), [255, 0, 0]);
 }
 
+/// A battery sees saved bytes or a lane render, not the pixel this asserts.
 #[test]
 fn a_glyph_is_cut_by_the_clip() {
     let clip = "10 10 30 30 re W n";
@@ -55,6 +57,7 @@ fn a_glyph_is_cut_by_the_clip() {
     assert_eq!(at(clip, 70, 70), [0, 0, 255], "outside");
 }
 
+/// A battery sees saved bytes or a lane render, not the pixel this asserts.
 #[test]
 fn a_glyph_takes_the_alpha_of_the_show() {
     let got = at("/Half gs", 50, 50);

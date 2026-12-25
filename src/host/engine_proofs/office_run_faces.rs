@@ -35,6 +35,7 @@ fn convert(text: &str) -> crate::error::Result<String> {
     PdfDocument::from_bytes(pdf)?.extract_text(0)
 }
 
+/// No battery sees which face drew a character of an imported run.
 #[test]
 fn a_character_the_carried_face_lacks_is_drawn_by_a_face_that_has_it() {
     let _lane = EngineState::new();
@@ -43,6 +44,7 @@ fn a_character_the_carried_face_lacks_is_drawn_by_a_face_that_has_it() {
     assert!(text.contains('✓') && text.contains('Ω'), "{text:?}");
 }
 
+/// No battery can install a face set without the character for an import.
 #[test]
 fn a_character_no_face_has_fails_the_import_and_names_it() {
     let _lane = EngineState::new();

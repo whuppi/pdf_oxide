@@ -42,6 +42,7 @@ fn parses(squares: usize) -> usize {
     editor.source().annotation_parses.load(Ordering::Relaxed) - before
 }
 
+/// No battery can count how often an annotation is parsed.
 #[test]
 fn a_flattened_annotation_is_parsed_once() {
     // The squares, and the one widget of the page: the call reads each once.
@@ -69,6 +70,7 @@ const EDITS: [(&str, Edit); 9] = [
     }),
 ];
 
+/// No battery sees what the editor read and kept after an edit.
 #[test]
 fn every_edit_after_a_flatten_drops_what_it_read() {
     let mut kept = Vec::new();
@@ -84,6 +86,7 @@ fn every_edit_after_a_flatten_drops_what_it_read() {
     assert!(kept.is_empty(), "the reading survived: {kept:?}");
 }
 
+/// No battery sees what the editor read and kept after an undo or a save.
 #[test]
 fn an_undone_edit_and_a_save_drop_what_was_read() {
     let mut editor = open_editor_from_bytes(&document(3), "flatten_reading");
