@@ -26,31 +26,28 @@ fn inverse(m: M) -> Option<M> {
     Some([a, b, c, d, -(m[4] * a + m[5] * c), -(m[4] * b + m[5] * d)])
 }
 
-/// The matrix that places an image where `modification` wants it: the
-/// modification is made on `composed`, the matrix in force at its `Do`.
+/// The box of what `m` draws: the unit square's corners on the page, as x, y,
+/// width and height.
+pub(super) fn drawn_box([a, b, c, d, e, f]: M) -> [f32; 4] {
+    [e + a.min(0.0) + c.min(0.0), f + b.min(0.0) + d.min(0.0), a.abs() + c.abs(), b.abs() + d.abs()]
+}
+
+/// The matrix that draws an image where `modification` wants its box:
+/// `composed`, the matrix in force at its `Do`, scaled and moved in page space
+/// so that the box of what it draws is the one asked for. Its turn and flips
+/// stay.
 fn wanted(composed: M, modification: &ImageModification) -> M {
-    let mut wanted = composed;
-    if let Some(width) = modification.width {
-        let len = (composed[0] * composed[0] + composed[1] * composed[1]).sqrt();
-        if len > f32::EPSILON {
-            wanted[0] = composed[0] / len * width;
-            wanted[1] = composed[1] / len * width;
-        }
-    }
-    if let Some(height) = modification.height {
-        let len = (composed[2] * composed[2] + composed[3] * composed[3]).sqrt();
-        if len > f32::EPSILON {
-            wanted[2] = composed[2] / len * height;
-            wanted[3] = composed[3] / len * height;
-        }
-    }
-    if let Some(x) = modification.x {
-        wanted[4] = x;
-    }
-    if let Some(y) = modification.y {
-        wanted[5] = y;
-    }
-    wanted
+    let [x, y, width, height] = drawn_box(composed);
+    let to_x = modification.x.unwrap_or(x);
+    let to_y = modification.y.unwrap_or(y);
+    let to_width = modification.width.unwrap_or(width);
+    let to_height = modification.height.unwrap_or(height);
+    // Divided before multiplied, so an upright image lands on exactly the
+    // numbers asked for. A box with no extent on an axis is only moved.
+    let across = |v: f32| if width > f32::EPSILON { v / width * to_width } else { v };
+    let up = |v: f32| if height > f32::EPSILON { v / height * to_height } else { v };
+    let [a, b, c, d, e, f] = composed;
+    [across(a), up(b), across(c), up(d), to_x + across(e - x), to_y + up(f - y)]
 }
 
 /// What the stage does to one operator after another: the matrix in force, and

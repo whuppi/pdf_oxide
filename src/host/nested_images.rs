@@ -12,7 +12,7 @@
 //! A form drawn more than once on the page, or reached by one path from
 //! several `Do`s, is one form: the edit shows in every draw of it on that page.
 
-use super::image_mods::{damaged, ImageModStage, Moved, Stage};
+use super::image_mods::{damaged, drawn_box, ImageModStage, Moved, Stage};
 use super::{DocumentEditor, ImageModification};
 use crate::document::PdfDocument;
 use crate::error::{Error, Result};
@@ -218,7 +218,7 @@ pub struct ImagePlacement {
     pub form_path: Vec<String>,
     /// The image's resource name in the content that draws it.
     pub name: String,
-    /// Position and size in page space: x, y, width, height.
+    /// The box of what is drawn, in page space: x, y, width, height.
     pub bounds: [f32; 4],
     /// The transform the image is drawn with, in page space.
     pub matrix: [f32; 6],
@@ -254,12 +254,7 @@ impl DocumentEditor {
             .map(|p| ImagePlacement {
                 form_path: p.path,
                 name: p.name,
-                bounds: [
-                    p.matrix[4],
-                    p.matrix[5],
-                    (p.matrix[0] * p.matrix[0] + p.matrix[1] * p.matrix[1]).sqrt(),
-                    (p.matrix[2] * p.matrix[2] + p.matrix[3] * p.matrix[3]).sqrt(),
-                ],
+                bounds: drawn_box(p.matrix),
                 matrix: p.matrix,
             })
             .collect())
