@@ -422,6 +422,26 @@ struct RunningArtifactSignature {
     occurrences: Vec<(usize, crate::geometry::Rect)>,
 }
 
+// ── pdf_manipulator patch: the spacing accents, for composing and for placing their letters ──
+/// The combining mark a spacing accent stands for.
+fn combining_for(spacing: char) -> Option<char> {
+    Some(match spacing {
+        '\u{00B4}' => '\u{0301}', // acute
+        '\u{0060}' => '\u{0300}', // grave
+        '\u{005E}' => '\u{0302}', // circumflex
+        '\u{02C6}' => '\u{0302}', // modifier-letter circumflex
+        '\u{007E}' => '\u{0303}', // tilde
+        '\u{02DC}' => '\u{0303}', // small tilde
+        '\u{00A8}' => '\u{0308}', // diaeresis
+        '\u{00AF}' => '\u{0304}', // macron
+        '\u{02C9}' => '\u{0304}', // modifier-letter macron
+        '\u{00B8}' => '\u{0327}', // cedilla
+        '\u{02DA}' => '\u{030A}', // ring above
+        _ => return None,
+    })
+}
+// ── end pdf_manipulator patch ──
+
 /// PDF document.
 ///
 /// This structure represents an open PDF document, providing access to:
@@ -13767,18 +13787,7 @@ impl PdfDocument {
             return Ok(std::sync::Arc::clone(cached));
         }
         // ── pdf_manipulator patch: the page's operators poll the cancel check ──
-        // A hit is cut where its glyphs stand, so these spans are not the ones
-        // the page's text is made from.
-        let raw = self.extract_spans_with_widths(
-            page_index,
-            crate::extractors::TextExtractionConfig::default(),
-            HashSet::new(),
-            HashSet::new(),
-            true,
-            cancel,
-        )?;
-        let mut spans = self.postprocess_spans(page_index, raw, cancel)?;
-        cancel.check()?;
+        let mut spans = self.extract_spans_cancellable(page_index, cancel)?;
         // ── end pdf_manipulator patch ──
         // ── pdf_manipulator patch: the widgets' values are on the page, so a search reads them as the page's text does ──
         if !self.is_encrypted_unreadable() {
@@ -14639,7 +14648,35 @@ impl PdfDocument {
             for (k, &g) in glyphs.iter().enumerate() {
                 let mut j = li;
                 let mut steps = 0;
-                while j < line_len && steps < 6 {
+                // ── pdf_manipulator patch: a space no glyph drew takes no later word's space ──
+                // The merger puts a space between two shows that no glyph
+                // drew; looking ahead for it would take the space after the
+                // next word and put every letter from there a word to the
+                // right.
+                let reach = if g.is_whitespace() { 1 } else { 6 };
+                // ── end pdf_manipulator patch ──
+                // ── pdf_manipulator patch: the letter under an accent may start before it ──
+                // An accent is drawn over its letter, so a letter wider than
+                // the accent starts first, and the walk that matched the
+                // accent has passed it. The letter whose middle stands in the
+                // accent's box is still this glyph's.
+                if li >= 2
+                    && k > 0
+                    && combining_for(glyphs[k - 1]).is_some()
+                    && assigned[k - 1] == Some(at(li - 1).origin_x)
+                {
+                    let (accent, letter) = (at(li - 1), at(li - 2));
+                    let middle = letter.origin_x + letter.advance_width / 2.0;
+                    if letter.char == g
+                        && (accent.origin_x..=accent.origin_x + accent.advance_width)
+                            .contains(&middle)
+                    {
+                        assigned[k] = Some(letter.origin_x);
+                        continue;
+                    }
+                }
+                // ── end pdf_manipulator patch ──
+                while j < line_len && steps < reach {
                     if at(j).char == g {
                         assigned[k] = Some(at(j).origin_x);
                         li = j + 1;
@@ -14705,23 +14742,6 @@ impl PdfDocument {
     /// downstream rendering skips it.
     fn apply_combining_mark_composition(spans: &mut Vec<crate::layout::TextSpan>) {
         use unicode_normalization::UnicodeNormalization;
-
-        fn combining_for(spacing: char) -> Option<char> {
-            Some(match spacing {
-                '\u{00B4}' => '\u{0301}', // acute
-                '\u{0060}' => '\u{0300}', // grave
-                '\u{005E}' => '\u{0302}', // circumflex
-                '\u{02C6}' => '\u{0302}', // modifier-letter circumflex
-                '\u{007E}' => '\u{0303}', // tilde
-                '\u{02DC}' => '\u{0303}', // small tilde
-                '\u{00A8}' => '\u{0308}', // diaeresis
-                '\u{00AF}' => '\u{0304}', // macron
-                '\u{02C9}' => '\u{0304}', // modifier-letter macron
-                '\u{00B8}' => '\u{0327}', // cedilla
-                '\u{02DA}' => '\u{030A}', // ring above
-                _ => return None,
-            })
-        }
 
         // First pass: spans that already got merged at the extractor
         // (when the LaTeX `(´)(Ecole)` pair both sit at the same
@@ -18505,30 +18525,6 @@ impl PdfDocument {
         cancel: &crate::cancel::CancelCheck,
         // ── end pdf_manipulator patch ──
     ) -> Result<Vec<crate::layout::TextSpan>> {
-        // ── pdf_manipulator patch: search reads the same spans with other space widths ──
-        self.extract_spans_with_widths(
-            page_index,
-            config,
-            excluded_layers,
-            excluded_inks,
-            false,
-            cancel,
-        )
-    }
-
-    /// [`extract_spans_impl`](Self::extract_spans_impl) where, with
-    /// `true_space_widths`, the space a run ends on takes the gap up to the run
-    /// merged after it, so each glyph stands at its own origin.
-    fn extract_spans_with_widths(
-        &self,
-        page_index: usize,
-        config: crate::extractors::TextExtractionConfig,
-        excluded_layers: HashSet<String>,
-        excluded_inks: HashSet<String>,
-        true_space_widths: bool,
-        cancel: &crate::cancel::CancelCheck,
-    ) -> Result<Vec<crate::layout::TextSpan>> {
-        // ── end pdf_manipulator patch ──
         if self.is_encrypted_unreadable() {
             log::warn!("PDF is encrypted and could not be decrypted; returning no spans");
             return Ok(Vec::new());
@@ -18562,7 +18558,6 @@ impl PdfDocument {
         let mut extractor = TextExtractor::with_config(config);
         // ── pdf_manipulator patch: the forms of the page are read under the job's cancel ──
         extractor.set_cancel(cancel);
-        extractor.set_true_space_widths(true_space_widths);
         // ── end pdf_manipulator patch ──
         // Stamp the page index so spans carry McidScope::Page(page_index)
         // by default; Form XObject Do invocations push their own scope
