@@ -63,6 +63,11 @@ const AC_VALUES: [[u8; 162]; 2] = [
 
 const EOI: u8 = 0xD9;
 
+/// The most scans a progressive frame may hold. A decoder is opened for each
+/// and reads the stream up to it, so a file of many scans costs their number
+/// times its size; an encoder writes about ten.
+const MAX_PROGRESSIVE_SCANS: usize = 256;
+
 fn refuse(why: &str) -> Error {
     Error::Unsupported(format!(
         "the JPEG under this redaction cannot be copied in the DCT domain: {why}; refusing to \
@@ -151,6 +156,8 @@ struct Frame {
     vmax: u32,
     mcus_x: u32,
     mcus_y: u32,
+    /// SOF2: a component is coded by several scans.
+    progressive: bool,
 }
 
 impl Frame {
@@ -343,7 +350,7 @@ impl Jpeg {
                     if frame.is_some() {
                         return Err(refuse("the stream has two frame headers"));
                     }
-                    frame = Some(parse_frame(&walk.segment()?)?);
+                    frame = Some(parse_frame(&walk.segment()?, m == 0xC2)?);
                 },
                 0xC3 | 0xC5..=0xC7 | 0xC8 | 0xC9..=0xCB | 0xCC | 0xCD..=0xCF => {
                     return Err(refuse("the frame is lossless, hierarchical or arithmetic-coded"));
@@ -408,6 +415,16 @@ impl Jpeg {
                 0xDA => {
                     let frame = frame.as_ref().ok_or_else(|| corrupt("a scan precedes the frame header"))?;
                     let payload = walk.segment()?;
+                    let most = if frame.progressive {
+                        MAX_PROGRESSIVE_SCANS
+                    } else {
+                        frame.components.len()
+                    };
+                    if scans.len() == most {
+                        return Err(crate::host::images::limit(format!(
+                            "a JPEG holds more than {most} scans"
+                        )));
+                    }
                     scans.push(parse_scan(&payload, frame, &dc_tables, &ac_tables, restart, walk.pos)?);
                     walk.skip_entropy()?;
                 },
@@ -503,7 +520,7 @@ impl Jpeg {
     }
 }
 
-fn parse_frame(payload: &[u8]) -> Result<Frame> {
+fn parse_frame(payload: &[u8], progressive: bool) -> Result<Frame> {
     if payload.len() < 6 || payload[0] != 8 {
         return Err(refuse("the frame is not 8-bit"));
     }
@@ -547,6 +564,7 @@ fn parse_frame(payload: &[u8]) -> Result<Frame> {
         vmax,
         mcus_x: width.div_ceil(8 * hmax),
         mcus_y: height.div_ceil(8 * vmax),
+        progressive,
     })
 }
 
@@ -1218,6 +1236,7 @@ impl<'a> Rows<'a> {
     fn open_with(open: &dyn Fn() -> Result<Box<dyn Read + 'a>>, jpeg: &'a Jpeg) -> Result<Self> {
         let mut decoders = Vec::with_capacity(jpeg.scans.len());
         for scan in &jpeg.scans {
+            crate::cancel::poll()?;
             let mut raw = open()?;
             io::copy(&mut raw.by_ref().take(scan.offset), &mut io::sink()).map_err(from_io)?;
             decoders.push(ScanDecoder {

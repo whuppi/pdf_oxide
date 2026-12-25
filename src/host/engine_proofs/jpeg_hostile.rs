@@ -216,3 +216,25 @@ fn no_change_of_a_jpeg_header_byte_panics() {
         }
     }
 }
+
+/// A file of many scans opens one decoder each, so past the scans a real file
+/// has the image is refused before any of them is opened.
+#[test]
+fn a_jpeg_of_thousands_of_scans_is_a_limit_before_a_decoder_is_opened() {
+    let gray = encode(1, false);
+    let (_, scan) = segments(&gray);
+    let mut many = gray[..scan].to_vec();
+    for _ in 0..10_000 {
+        many.extend_from_slice(&[0xFF, 0xDA, 0, 8, 1, 0, 0, 0, 63, 0]);
+    }
+    let opened = std::cell::Cell::new(0);
+    let open = || {
+        opened.set(opened.get() + 1);
+        Ok(Box::new(Cursor::new(many.clone())) as Box<dyn Read>)
+    };
+    let refused = Jpeg::read_with(&open).err().expect("refused");
+    assert!(matches!(refused, crate::error::Error::ResourceLimit(_)), "{refused:?}");
+    assert_eq!(opened.get(), 1);
+    let got = extracted(&image_document(&many, "/DeviceGray", ""));
+    assert!(matches!(got, Err(crate::error::Error::ResourceLimit(_))), "{got:?}");
+}

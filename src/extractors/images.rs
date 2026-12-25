@@ -2872,7 +2872,8 @@ fn decode_dct_stream(
 /// A gray or RGB JPEG's samples read by MCU rows at the inverse DCT size that
 /// reaches `want`, or `None` for a frame the row reader does not take (the
 /// caller decodes it whole). An I/O error, which is a cancel or a failed
-/// source, is the caller's error.
+/// source, and a resource limit are the caller's error: neither is something a
+/// second decoder may be tried for.
 #[cfg(feature = "rendering")]
 fn decode_dct_rows(
     xobject: &crate::object::Object,
@@ -2883,12 +2884,12 @@ fn decode_dct_rows(
     let open = || crate::decoders::stream::decoded_reader(xobject);
     let jpeg = match Jpeg::read_with(&open) {
         Ok(jpeg) if jpeg.has_pixels() => jpeg.with_color_transform(color_transform),
-        Err(e @ Error::Io(_)) => return Err(e),
+        Err(e @ (Error::Io(_) | Error::ResourceLimit(_))) => return Err(e),
         _ => return Ok(None),
     };
     match jpeg.samples(&open, want) {
         Ok(samples) => Ok(Some((samples.bytes, samples.width, samples.height))),
-        Err(e @ Error::Io(_)) => Err(e),
+        Err(e @ (Error::Io(_) | Error::ResourceLimit(_))) => Err(e),
         Err(_) => Ok(None),
     }
 }
