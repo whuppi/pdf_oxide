@@ -15,6 +15,10 @@
 // maintainers that these are raw-pointer FFI calls that downstream C /
 // C# / Go / Node bindings will use in the same ("unsafe") context.
 
+// ── pdf_manipulator patch: the C FFI is behind public-api ──
+#![cfg(feature = "public-api")]
+// ── end pdf_manipulator patch ──
+
 use std::ffi::CString;
 use std::path::Path;
 use std::ptr;

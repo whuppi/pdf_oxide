@@ -1,7 +1,7 @@
 //! A line set in two shows that space their words by `TJ` offsets, as TeX
 //! sets a justified line, reads as its words at the places they are drawn.
 
-use super::redact_save::{obj, stream, write_pdf};
+use super::support::{obj, stream, write_pdf};
 use crate::document::PdfDocument;
 
 const FIRST: &[&str] =

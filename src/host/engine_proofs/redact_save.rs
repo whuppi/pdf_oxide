@@ -3,7 +3,7 @@
 //! content; an applied mark removes its content and draws its box.
 
 use super::support::{contains, open_editor_from_bytes, stream_object};
-pub(super) use super::support::{obj, write_pdf};
+pub(super) use super::support::{obj, stream, write_pdf};
 use crate::editor::{DocumentEditor, SaveOptions};
 use crate::object::{Object, ObjectRef};
 use crate::rendering::{render_page, RenderOptions};
@@ -15,10 +15,6 @@ pub(super) const DPI: u32 = 150;
 /// widget and the note of the page, and nothing of the public line.
 const BOX: [f32; 4] = [15.0, 135.0, 130.0, 170.0];
 const RED: [f32; 3] = [1.0, 0.0, 0.0];
-
-pub(super) fn stream(id: u32, data: &[u8]) -> (u32, Vec<u8>) {
-    (id, stream_object(id, "", data))
-}
 
 /// Widths for the 95 codes of a Helvetica-like font: every glyph 600/1000 em.
 fn widths() -> String {

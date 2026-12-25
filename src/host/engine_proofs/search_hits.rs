@@ -3,9 +3,11 @@
 //! upright or rotated content. Beside them: the pages a search reads and how it
 //! reads a whole word.
 
+#[cfg(feature = "rendering")]
 use super::redact_path_save::{assert_absent_everywhere, save};
-use super::redact_save::{obj, stream, write_pdf};
+#[cfg(feature = "rendering")]
 use super::support::open_editor_from_bytes;
+use super::support::{obj, stream, write_pdf};
 use crate::cancel::CancelCheck;
 use crate::document::PdfDocument;
 use crate::error::Error;
@@ -49,6 +51,7 @@ fn corners(rect: &Rect) -> [f32; 4] {
 }
 
 /// Redacts each box of page 0 and returns the saved file.
+#[cfg(feature = "rendering")]
 fn redact(source: &[u8], boxes: &[[f32; 4]], tag: &str) -> Vec<u8> {
     let mut editor = open_editor_from_bytes(source, tag);
     for b in boxes {
@@ -58,6 +61,7 @@ fn redact(source: &[u8], boxes: &[[f32; 4]], tag: &str) -> Vec<u8> {
     save(&mut editor, true)
 }
 
+#[cfg(feature = "rendering")]
 fn words_of(out: &[u8]) -> Vec<String> {
     let doc = PdfDocument::from_bytes(out.to_vec()).unwrap();
     doc.extract_text(0).unwrap().split_whitespace().map(String::from).collect()
@@ -78,6 +82,7 @@ fn a_hit_is_as_wide_as_its_match_not_as_its_run() {
     assert_eq!(hit.rects, [hit.bbox]);
 }
 
+#[cfg(feature = "rendering")]
 /// A Dart battery cannot read the saved bytes for the redacted word on every
 /// rotation with rotated content.
 #[test]
@@ -103,6 +108,7 @@ fn a_hit_redacts_its_match_on_every_page_rotation() {
     }
 }
 
+#[cfg(feature = "rendering")]
 /// A redaction of the hit takes nothing of the lines around it; a Dart
 /// battery cannot set a leading this exactly.
 #[test]
@@ -122,6 +128,7 @@ fn a_hit_leaves_the_lines_around_it_at_ordinary_leading() {
     }
 }
 
+#[cfg(feature = "rendering")]
 /// The same round trip at each leading from 1.0 to 1.5 em, on every page
 /// rotation.
 #[test]
@@ -170,11 +177,14 @@ fn a_match_over_two_lines_has_one_box_for_each_line() {
     assert!(rects[0].x > 230.0 && rects[0].width < 30.0, "{rects:?}");
     assert!((rects[1].x - 60.0).abs() < 0.1 && rects[1].width < 30.0, "{rects:?}");
     assert_eq!(found[0].bbox, rects[0].union(&rects[1]));
-    let boxes: Vec<_> = rects.iter().map(corners).collect();
-    let out = redact(&source, &boxes, "search_hits_two_lines");
-    let words = words_of(&out);
-    assert_eq!(words.iter().filter(|w| *w == "public").count(), 2, "{words:?}");
-    assert!(!words.iter().any(|w| w.contains("SEC") || w.contains("RET")), "{words:?}");
+    #[cfg(feature = "rendering")]
+    {
+        let boxes: Vec<_> = rects.iter().map(corners).collect();
+        let out = redact(&source, &boxes, "search_hits_two_lines");
+        let words = words_of(&out);
+        assert_eq!(words.iter().filter(|w| *w == "public").count(), 2, "{words:?}");
+        assert!(!words.iter().any(|w| w.contains("SEC") || w.contains("RET")), "{words:?}");
+    }
 }
 
 /// A run with a kern in it and a word space is cut where its glyphs are.

@@ -28,6 +28,11 @@ pub(super) fn obj(id: u32, body: &str) -> (u32, Vec<u8>) {
     (id, format!("{id} 0 obj\n{body}\nendobj\n").into_bytes())
 }
 
+/// A stream object with an empty dictionary, as `write_pdf` takes it.
+pub(super) fn stream(id: u32, data: &[u8]) -> (u32, Vec<u8>) {
+    (id, stream_object(id, "", data))
+}
+
 /// Writes objects by their ids in order. The ids need not be consecutive.
 pub(super) fn write_pdf(objs: &[(u32, Vec<u8>)]) -> Vec<u8> {
     let mut sorted: Vec<&(u32, Vec<u8>)> = objs.iter().collect();

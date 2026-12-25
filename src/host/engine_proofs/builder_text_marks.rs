@@ -3,6 +3,7 @@
 
 use crate::error::Error;
 use crate::host::builder_fonts::{check_text, text_width, Router};
+#[cfg(feature = "rendering")]
 use crate::host::font_embed::decodes_by_this_thread;
 use crate::writer::ContentStreamOp;
 
@@ -21,6 +22,7 @@ fn shown(text: &str) -> Vec<String> {
         .collect()
 }
 
+#[cfg(feature = "rendering")]
 /// Measuring plain text decodes no bundled face: on the web that would be a
 /// fetch for a page of English.
 #[test]
@@ -30,6 +32,7 @@ fn measuring_plain_text_decodes_no_face() {
     assert_eq!(decodes_by_this_thread(), 0);
 }
 
+#[cfg(feature = "rendering")]
 /// A variation selector, a joiner, a zero-width space and a byte-order mark
 /// draw nothing, so no font has to hold them, and they leave the text.
 #[test]

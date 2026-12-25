@@ -7,6 +7,7 @@
 use crate::document::PdfDocument;
 use crate::extractors::images::extract_image_from_xobject_at;
 use crate::extractors::ImageData;
+#[cfg(feature = "rendering")]
 use crate::host::images::dct::Jpeg;
 use crate::object::ObjectRef;
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
@@ -193,6 +194,7 @@ fn the_colour_of_a_jpeg_matches_djpeg() {
     }
 }
 
+#[cfg(feature = "rendering")]
 /// A scan header naming five components, or one component twice, is refused:
 /// the decoder keeps a predictor per component.
 #[test]
@@ -213,6 +215,7 @@ fn a_scan_header_that_lies_about_its_components_is_refused() {
     }
 }
 
+#[cfg(feature = "rendering")]
 /// Every single-byte change of a small JPEG's headers ends in pixels or an
 /// error.
 #[test]
@@ -238,6 +241,7 @@ fn no_change_of_a_jpeg_header_byte_panics() {
     }
 }
 
+#[cfg(feature = "rendering")]
 /// A truncated JPEG draws what it holds and leaves the rest flat, as libjpeg
 /// does (`jdhuff.c`: an MCU past the end of the data is left zeroed), not
 /// noise decoded out of zero bits. With restart intervals the cut file is read
@@ -275,6 +279,7 @@ fn a_reduced_decode_covers_the_target_both_ways() {
     assert!(image.width() >= 40 && image.height() >= 6, "{}x{}", image.width(), image.height());
 }
 
+#[cfg(feature = "rendering")]
 /// A four-component file goes to the other decoder, which counts no scans: the
 /// limit holds before it.
 #[test]
@@ -351,6 +356,7 @@ fn no_target_decodes_smaller_than_the_one_side_rule_gave() {
     }
 }
 
+#[cfg(feature = "rendering")]
 /// A file of many scans opens one decoder each, so past the scans a real file
 /// has the image is refused before any of them is opened.
 #[test]

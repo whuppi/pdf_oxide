@@ -72,6 +72,7 @@ mod jbig2_rows;
 #[cfg(feature = "rendering")]
 mod image_placement;
 mod jpeg_hostile;
+#[cfg(feature = "rendering")]
 mod jpeg_rows;
 #[cfg(feature = "rendering")]
 mod extract_jpeg_window;
@@ -182,6 +183,7 @@ mod render_resampling;
 #[cfg(feature = "rendering")]
 mod render_stream;
 mod scan_proof;
+#[cfg(feature = "extract")]
 mod search_hits;
 #[cfg(feature = "rendering")]
 mod stencil_proof;
