@@ -59,6 +59,8 @@ fn catalog_reads(n: usize, filled: bool) -> usize {
     editor.source().catalog_reads.load(Ordering::Relaxed) - before
 }
 
+/// A Dart battery sees the flattened file, not how often the catalog was
+/// copied to write it, and a clock would not tell the two apart on a small form.
 #[test]
 fn a_flatten_reads_the_catalog_no_more_often_for_more_widgets() {
     for filled in [false, true] {

@@ -43,6 +43,8 @@ fn parses(squares: usize) -> usize {
     editor.source().annotation_parses.load(Ordering::Relaxed) - before
 }
 
+/// A Dart battery sees the flattened file, not how often an annotation was
+/// parsed for it.
 #[test]
 fn a_flattened_annotation_is_parsed_once() {
     // The squares, and the one widget of the page: the call reads each once.
@@ -223,6 +225,10 @@ fn wire_ops() -> Vec<&'static str> {
 /// Every op of the wire is listed, so an op that is added is proven with the
 /// others: it drops what a flatten read, unless it is one of the two flattens,
 /// which keep it.
+///
+/// The reading is state inside the editor. A Dart battery would see a stale
+/// one only for an edit that changes what an annotation draws, and most of
+/// these change none today.
 #[test]
 fn every_edit_after_a_flatten_drops_what_it_read() {
     let mut listed: Vec<&str> = OPS.iter().map(|(name, ..)| *name).collect();
@@ -289,11 +295,24 @@ fn saved_after(flattens: &[(bool, &[usize])]) -> Vec<u8> {
     save(&mut editor)
 }
 
+/// The file of `document(3)` after `flattens` of its annotations, with no edit
+/// between them, and the annotations the calls and the save parsed.
+fn parsed_after(flattens: &[&[usize]]) -> (Vec<u8>, usize) {
+    let mut editor = open_editor_from_bytes(&document(3), "flatten_reading");
+    let before = editor.source().annotation_parses.load(Ordering::Relaxed);
+    for pages in flattens {
+        dispatch::edit_flatten_annotations(&mut editor, Some(pages)).expect("flattens");
+    }
+    let bytes = save(&mut editor);
+    (bytes, editor.source().annotation_parses.load(Ordering::Relaxed) - before)
+}
+
 /// The readings of two calls merge: with no edit between them, the save draws
-/// from both and writes what one call for both pages writes.
+/// from both, so it parses no annotation again and writes what one call for
+/// both pages writes.
 #[test]
 fn flattens_with_no_edit_between_save_what_one_flatten_saves() {
-    assert_eq!(saved_after(&[(true, &[0]), (true, &[1])]), saved_after(&[(true, &[0, 1])]));
+    assert_eq!(parsed_after(&[&[0], &[1]]), parsed_after(&[&[0, 1]]));
 }
 
 /// An annotation flatten draws the widgets of its pages too, so a form flatten
@@ -398,6 +417,7 @@ fn a_flatten_asks_to_stop_for_every_annotation_of_a_page() {
     assert!(polls(100) - polls(10) >= 90, "{} and {} polls", polls(10), polls(100));
 }
 
+/// The same state, after an undo and after a save: no Dart call shows it.
 #[test]
 fn an_undone_edit_and_a_save_drop_what_was_read() {
     let mut editor = open_editor_from_bytes(&document(3), "flatten_reading");

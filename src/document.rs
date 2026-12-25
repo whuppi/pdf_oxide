@@ -137,9 +137,21 @@ impl PageFacts {
 /// into `nodes`). A page dictionary is rebuilt from these on demand.
 #[derive(Debug, Default)]
 pub(crate) struct PageTreeIndex {
-    nodes: Vec<(ObjectRef, Option<usize>)>,
+    nodes: Vec<PageNode>,
     pages: Vec<(ObjectRef, Option<usize>)>,
 }
+
+/// One `/Pages` node: its parent in `nodes`, and the inheritable attributes it
+/// has, kept so that building a page loads no node. A flat root lists every
+/// page in `/Kids`, so loading it for each page would cost the square of them.
+#[derive(Debug)]
+struct PageNode {
+    parent: Option<usize>,
+    inheritable: Vec<(&'static str, Object)>,
+}
+
+/// What a page takes from its ancestors when it has none of its own (§7.7.3.4).
+const INHERITABLE: [&str; 4] = ["Resources", "MediaBox", "CropBox", "Rotate"];
 // ── end pdf_manipulator patch ──
 
 // ── pdf_manipulator patch: the engine proofs compare the object cache's size estimate ──
@@ -569,6 +581,9 @@ pub struct PdfDocument {
     /// Leaf and ancestor refs of every page, built by the bulk walk. Eight
     /// bytes per page and per tree node; no page dictionary is held.
     page_tree_index: Mutex<Option<Arc<PageTreeIndex>>>,
+    /// Every page's ref in order, kept after the first walk that asked: eight
+    /// bytes a page, against parsing every page again each time.
+    page_refs: Mutex<Option<Arc<[ObjectRef]>>>,
     /// Pages found by single-page traversal; the bulk walk starts at a threshold.
     page_walks: AtomicUsize,
     /// Catalogs read, for the proofs: each read copies the whole catalog.
@@ -580,6 +595,9 @@ pub struct PdfDocument {
     /// Annotations parsed, for the proofs.
     #[cfg(test)]
     pub(crate) annotation_parses: AtomicUsize,
+    /// Objects asked for, for the proofs.
+    #[cfg(test)]
+    pub(crate) object_loads: AtomicUsize,
     // ── end pdf_manipulator patch ──
     /// Whether the bulk page tree walk has been attempted (successful or not).
     /// Prevents re-walking the tree on every cache miss for malformed PDFs.
@@ -1207,6 +1225,8 @@ impl PdfDocument {
                 content_walks: _,
             #[cfg(test)]
                 annotation_parses: _,
+            #[cfg(test)]
+                object_loads: _,
             objstm_inflations: _,
             erase_regions: _,
             accumulated_warnings: _,
@@ -1230,6 +1250,7 @@ impl PdfDocument {
             mc_actualtext_mcids,
             page_cache,
             page_tree_index,
+            page_refs,
             page_cache_populated,
             image_xobject_cache,
             xobject_text_free_cache,
@@ -1257,6 +1278,7 @@ impl PdfDocument {
         mc_actualtext_mcids.lock_or_recover().clear();
         page_cache.lock_or_recover().clear();
         *page_tree_index.lock_or_recover() = None;
+        *page_refs.lock_or_recover() = None;
         page_cache_populated.store(false, Ordering::SeqCst);
         image_xobject_cache.lock_or_recover().clear();
         xobject_text_free_cache.lock_or_recover().clear();
@@ -1514,6 +1536,7 @@ impl PdfDocument {
             page_cache: Mutex::new(ByteCache::lru(PAGE_OBJECT_BYTES)),
             // ── end pdf_manipulator patch ──
             page_tree_index: Mutex::new(None),
+            page_refs: Mutex::new(None),
             page_walks: AtomicUsize::new(0),
             #[cfg(test)]
             catalog_reads: AtomicUsize::new(0),
@@ -1521,6 +1544,8 @@ impl PdfDocument {
             content_walks: AtomicUsize::new(0),
             #[cfg(test)]
             annotation_parses: AtomicUsize::new(0),
+            #[cfg(test)]
+            object_loads: AtomicUsize::new(0),
             page_cache_populated: AtomicBool::new(false),
             scanned_object_offsets: Mutex::new(prepopulated_scan),
             objstm_recovery_done: Mutex::new(false),
@@ -2682,6 +2707,11 @@ impl PdfDocument {
         &self,
         cancel: &crate::cancel::CancelCheck,
     ) -> Result<Vec<ObjectRef>> {
+        let kept = self.page_refs.lock_or_recover().clone();
+        if let Some(kept) = kept {
+            cancel.check()?;
+            return Ok(kept.to_vec());
+        }
         let catalog = self.catalog()?;
         let catalog_dict = catalog.as_dict().ok_or_else(|| Error::InvalidObjectType {
             expected: "Dictionary".to_string(),
@@ -2695,6 +2725,7 @@ impl PdfDocument {
         let mut out: Vec<ObjectRef> = Vec::new();
         let mut visited: HashSet<ObjectRef> = HashSet::new();
         self.collect_page_refs(pages_ref, &mut out, &mut visited, cancel)?;
+        *self.page_refs.lock_or_recover() = Some(out.as_slice().into());
         Ok(out)
     }
 
@@ -2921,6 +2952,8 @@ impl PdfDocument {
     /// ```
     pub fn load_object(&self, obj_ref: ObjectRef) -> Result<Object> {
         log::debug!("Loading object {} gen {}", obj_ref.id, obj_ref.gen);
+        #[cfg(test)]
+        self.object_loads.fetch_add(1, Ordering::Relaxed);
 
         // Check recursion depth (per-thread counter; no lock needed)
         {
@@ -5834,19 +5867,18 @@ impl PdfDocument {
         let &(leaf_ref, parent) = index.pages.get(page_index)?;
         let leaf = self.load_object(leaf_ref).ok()?;
         let mut page_dict = leaf.as_dict()?.clone();
-        for attr_name in &["Resources", "MediaBox", "CropBox", "Rotate"] {
-            if page_dict.contains_key(*attr_name) {
+        for attr_name in INHERITABLE {
+            if page_dict.contains_key(attr_name) {
                 continue;
             }
             let mut ancestor = parent;
-            while let Some(node) = ancestor {
-                let (node_ref, next) = index.nodes[node];
-                let node_obj = self.load_object(node_ref).ok()?;
-                if let Some(value) = node_obj.as_dict().and_then(|d| d.get(*attr_name)) {
+            while let Some(at) = ancestor {
+                let node = &index.nodes[at];
+                if let Some((_, value)) = node.inheritable.iter().find(|(name, _)| *name == attr_name) {
                     page_dict.insert(attr_name.to_string(), value.clone());
                     break;
                 }
-                ancestor = next;
+                ancestor = node.parent;
             }
         }
         Some(Object::Dictionary(page_dict))
@@ -5986,7 +6018,11 @@ impl PdfDocument {
                 // Nearest ancestor's attributes override more distant ones (PDF spec §7.7.3.4):
                 // `page_from_index` walks the parents from the nearest.
                 let this = index.nodes.len();
-                index.nodes.push((node_ref, parent));
+                let inheritable = INHERITABLE
+                    .into_iter()
+                    .filter_map(|name| node_dict.get(name).map(|value| (name, value.clone())))
+                    .collect();
+                index.nodes.push(PageNode { parent, inheritable });
 
                 if let Some(kids) = node_dict.get("Kids").and_then(|obj| obj.as_array()) {
                     for kid in kids {
