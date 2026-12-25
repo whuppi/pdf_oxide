@@ -2128,53 +2128,53 @@ pub fn edit_watermark(
         },
     };
 
-    let mut marks: Vec<(usize, Vec<WatermarkAnnotation>)> = targets
-        .into_iter()
-        .map(|(page, mb)| {
-            let marks = position
-                .rects(mb[2], mb[3])
-                .into_iter()
-                .map(|rect| {
-                    WatermarkAnnotation::new(text)
-                        .with_rect(rect)
-                        .with_rotation(rotation)
-                        .with_opacity(opacity)
-                        .with_color(r, g, b)
-                        .with_font("Helvetica", font_size)
-                })
-                .collect();
-            (page, marks)
-        })
-        .collect();
+    // One mark for each size of rectangle, moved to each place it is drawn, so
+    // what a call keeps does not grow with its pages.
+    let size = |rect: &crate::geometry::Rect| (rect.width.to_bits(), rect.height.to_bits());
+    let mut made = std::collections::BTreeMap::new();
+    for (_, mb) in &targets {
+        for rect in position.rects(mb[2], mb[3]) {
+            made.entry(size(&rect)).or_insert_with(|| {
+                WatermarkAnnotation::new(text)
+                    .with_rect(rect)
+                    .with_rotation(rotation)
+                    .with_opacity(opacity)
+                    .with_color(r, g, b)
+                    .with_font("Helvetica", font_size)
+            });
+        }
+    }
 
     editor.undoable(|editor| {
         if routed {
-            route_marks(editor, &mut marks)?;
+            route_marks(editor, &mut made.values_mut().collect::<Vec<_>>())?;
         }
-        // One form for each size of rectangle: every page shares it.
+        // One form for each size, and one /XObject dictionary for the pages
+        // that have none of their own: every page shares them.
         let mut forms: std::collections::HashMap<(u32, u32), u32> = Default::default();
-        for (page, marks) in marks {
+        let mut dictionaries = std::collections::HashMap::new();
+        for (page, mb) in targets {
             crate::cancel::poll()?;
+            let rects = position.rects(mb[2], mb[3]);
             if !background {
-                for mark in marks {
+                for rect in rects {
+                    let mark = made[&size(&rect)].clone().with_rect(rect);
                     editor.add_page_annotation(page, mark)?;
                 }
                 continue;
             }
-            let placed = marks
+            let placed = rects
                 .iter()
-                .map(|mark| {
-                    let rect = mark.rect();
-                    let size = (rect.width.to_bits(), rect.height.to_bits());
-                    let form = *forms.entry(size).or_insert_with(|| {
+                .map(|rect| {
+                    let form = *forms.entry(size(rect)).or_insert_with(|| {
                         let id = editor.alloc_id();
-                        editor.insert_modified(id, mark.appearance_form());
+                        editor.insert_modified(id, made[&size(rect)].appearance_form());
                         id
                     });
                     (form, rect.x, rect.y)
                 })
                 .collect::<Vec<_>>();
-            place_under(editor, page, &placed)?;
+            place_under(editor, page, &placed, &mut dictionaries)?;
         }
         Ok(())
     })
@@ -2184,7 +2184,7 @@ pub fn edit_watermark(
 /// call, and writes every mark's appearance with them.
 fn route_marks(
     editor: &mut DocumentEditor,
-    marks: &mut [(usize, Vec<crate::writer::WatermarkAnnotation>)],
+    marks: &mut [&mut crate::writer::WatermarkAnnotation],
 ) -> Result<()> {
     use crate::object::{Object, ObjectRef};
     use crate::writer::EmbeddedFont;
@@ -2207,10 +2207,8 @@ fn route_marks(
         let ids = fonts[at].1.encode_string(run);
         Ok((format!("EF{}", at + 1), ids))
     };
-    for (_, marks) in marks.iter_mut() {
-        for mark in marks {
-            mark.route(&router, &mut register)?;
-        }
+    for mark in marks.iter_mut() {
+        mark.route(&router, &mut register)?;
     }
 
     let mut remappers = std::collections::HashMap::new();
@@ -2227,10 +2225,8 @@ fn route_marks(
         resources.insert(name.clone(), Object::Reference(ObjectRef::new(ids.type0, 0)));
         remappers.insert(name, remapper);
     }
-    for (_, marks) in marks.iter_mut() {
-        for mark in marks {
-            mark.finalize(&remappers, &resources)?;
-        }
+    for mark in marks.iter_mut() {
+        mark.finalize(&remappers, &resources)?;
     }
     Ok(())
 }
@@ -2289,10 +2285,18 @@ fn plan_under(editor: &mut DocumentEditor, page: usize) -> Result<UnderPlan> {
     Ok(UnderPlan { page_ref, page_dict, resources, xobjects })
 }
 
-/// Draws the `forms` under the page's content, each at its corner.
-fn place_under(editor: &mut DocumentEditor, page: usize, forms: &[(u32, f32, f32)]) -> Result<()> {
+/// Draws the `forms` under the page's content, each at its corner. A page with
+/// no `/XObject` dictionary of its own takes one of `dictionaries`, by the forms
+/// it names, so the pages of a call share it.
+fn place_under(
+    editor: &mut DocumentEditor,
+    page: usize,
+    forms: &[(u32, f32, f32)],
+    dictionaries: &mut std::collections::HashMap<Vec<u32>, u32>,
+) -> Result<()> {
     use crate::object::{Object, ObjectRef};
     let UnderPlan { page_ref, mut page_dict, mut resources, mut xobjects } = plan_under(editor, page)?;
+    let own = resources.contains_key("XObject");
 
     let mut names: std::collections::HashMap<u32, String> = Default::default();
     let mut content = String::new();
@@ -2313,7 +2317,18 @@ fn place_under(editor: &mut DocumentEditor, page: usize, forms: &[(u32, f32, f32
     }
     // Inline the merged dicts on the page: a shared Resources object would
     // carry the form into every page that shares it.
-    resources.insert("XObject".into(), Object::Dictionary(xobjects));
+    let xobjects = if own {
+        Object::Dictionary(xobjects)
+    } else {
+        let named: Vec<u32> = forms.iter().map(|&(form, _, _)| form).collect();
+        let id = *dictionaries.entry(named).or_insert_with(|| {
+            let id = editor.alloc_id();
+            editor.insert_modified(id, Object::Dictionary(xobjects));
+            id
+        });
+        Object::Reference(ObjectRef::new(id, 0))
+    };
+    resources.insert("XObject".into(), xobjects);
     page_dict.insert("Resources".into(), Object::Dictionary(resources));
     editor.insert_modified(page_ref.id, Object::Dictionary(page_dict));
     prepend_to_page_content(editor, page, content.as_bytes())

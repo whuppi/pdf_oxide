@@ -306,6 +306,9 @@ impl WatermarkAnnotation {
     ) -> crate::error::Result<()> {
         let Some(routed) = self.routed.as_mut() else { return Ok(()) };
         routed.finalize(remappers, font_resources)?;
+        // The content is written: the operations it was written from are not
+        // read again, and a mark copied to every page would keep them.
+        routed.operations = Vec::new();
         Ok(())
     }
     // ── end pdf_manipulator patch ──
