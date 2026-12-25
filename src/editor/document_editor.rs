@@ -3,7 +3,7 @@
 //! Provides the DocumentEditor type for modifying PDF documents.
 
 use crate::document::PdfDocument;
-use crate::editor::edit_state::{EditState, FlattenReading, Seen};
+use crate::editor::edit_state::{EditState, FlattenReading, FlattenedAnnotations, Seen};
 use crate::editor::form_fields::FormFieldWrapper;
 use crate::editor::resource_manager::ResourceManager;
 use crate::elements::{ContentElement, StructureElement};
@@ -944,8 +944,6 @@ pub struct DocumentEditor {
     modified_page_props: JournalMap<usize, ModifiedPageProps>,
     /// Erase regions per page (whiteout overlays)
     erase_regions: JournalMap<usize, Vec<[f32; 4]>>,
-    /// Pages where annotations should be flattened
-    flatten_annotations_pages: JournalMap<usize, FlattenedAnnotations>,
     /// Pages where redactions should be applied
     apply_redactions_pages: JournalSet<usize>,
     /// Programmatic redaction regions queued per source page index
@@ -979,8 +977,6 @@ pub struct DocumentEditor {
     /// edited paths and the moves of the images in them.
     nested_image_edits: JournalMap<usize, nested_images::NestedEdits>,
     // ── end pdf_manipulator patch ──
-    /// Pages where form fields should be flattened
-    flatten_forms_pages: JournalSet<usize>,
     /// Flag to remove AcroForm from catalog after form flattening
     remove_acroform: bool,
     // ── pdf_manipulator patch: a save that keeps the source's bytes cannot carry the edits ──
@@ -1110,7 +1106,6 @@ impl DocumentEditor {
             modified_annotations: _,
             modified_page_props: _,
             erase_regions: _,
-            flatten_annotations_pages: _,
             apply_redactions_pages: _,
             redaction_regions: _,
             redacted_pages: _,
@@ -1118,7 +1113,6 @@ impl DocumentEditor {
             redacted_image_originals: _,
             image_modifications: _,
             nested_image_edits: _,
-            flatten_forms_pages: _,
             remove_acroform: _,
             rewrite_required: _,
             classic_layout: _,
@@ -1329,18 +1323,6 @@ pub struct ModifiedPageProps {
     // ── end pdf_manipulator patch ──
 }
 
-// ── pdf_manipulator patch: flattening covers the annotations of the moment it is asked for ──
-/// What flattening annotations covers on one source page: the annotations
-/// the page had at the call. What is added later stays an annotation.
-#[derive(Debug, Clone, Default)]
-struct FlattenedAnnotations {
-    /// The object ids of the page's `/Annots` entries
-    ids: std::collections::HashSet<u32>,
-    /// How many annotations the session had added that are not objects yet,
-    /// the first ones of the page's new annotations
-    pending: usize,
-}
-
 /// The dictionary of an added annotation. Types whose build emits no `/AP`
 /// (stamp) get one from the appearance generator, as an inline stream: without
 /// it the annotation is viewer-synthesized at best and flattening finds
@@ -1500,7 +1482,6 @@ impl DocumentEditor {
             modified_annotations: JournalMap::new(),
             modified_page_props: JournalMap::new(),
             erase_regions: JournalMap::new(),
-            flatten_annotations_pages: JournalMap::new(),
             apply_redactions_pages: JournalSet::new(),
             redaction_regions: JournalMap::new(),
             // ── pdf_manipulator patch: the redacted pages, recorded at apply ──
@@ -1512,7 +1493,6 @@ impl DocumentEditor {
             // ── end pdf_manipulator patch ──
             image_modifications: JournalMap::new(),
             nested_image_edits: JournalMap::new(),
-            flatten_forms_pages: JournalSet::new(),
             remove_acroform: false,
             // ── pdf_manipulator patch: a save that keeps the source's bytes cannot carry the edits ──
             rewrite_required: None,
@@ -1563,7 +1543,6 @@ impl DocumentEditor {
             modified_annotations: JournalMap::new(),
             modified_page_props: JournalMap::new(),
             erase_regions: JournalMap::new(),
-            flatten_annotations_pages: JournalMap::new(),
             apply_redactions_pages: JournalSet::new(),
             redaction_regions: JournalMap::new(),
             // ── pdf_manipulator patch: the redacted pages, recorded at apply ──
@@ -1575,7 +1554,6 @@ impl DocumentEditor {
             // ── end pdf_manipulator patch ──
             image_modifications: JournalMap::new(),
             nested_image_edits: JournalMap::new(),
-            flatten_forms_pages: JournalSet::new(),
             remove_acroform: false,
             // ── pdf_manipulator patch: a save that keeps the source's bytes cannot carry the edits ──
             rewrite_required: None,
@@ -1630,7 +1608,6 @@ impl DocumentEditor {
             modified_annotations: JournalMap::new(),
             modified_page_props: JournalMap::new(),
             erase_regions: JournalMap::new(),
-            flatten_annotations_pages: JournalMap::new(),
             apply_redactions_pages: JournalSet::new(),
             redaction_regions: JournalMap::new(),
             // ── pdf_manipulator patch: the redacted pages, recorded at apply ──
@@ -1642,7 +1619,6 @@ impl DocumentEditor {
             // ── end pdf_manipulator patch ──
             image_modifications: JournalMap::new(),
             nested_image_edits: JournalMap::new(),
-            flatten_forms_pages: JournalSet::new(),
             remove_acroform: false,
             // ── pdf_manipulator patch: a save that keeps the source's bytes cannot carry the edits ──
             rewrite_required: None,
@@ -1831,7 +1807,6 @@ impl DocumentEditor {
             modified_annotations,
             modified_page_props,
             erase_regions,
-            flatten_annotations_pages,
             apply_redactions_pages,
             redaction_regions,
             redacted_pages,
@@ -1839,7 +1814,6 @@ impl DocumentEditor {
             redacted_image_originals,
             image_modifications,
             nested_image_edits,
-            flatten_forms_pages,
             remove_acroform,
             rewrite_required,
             classic_layout,
@@ -1867,11 +1841,10 @@ impl DocumentEditor {
         nested_image_edits.step(step);
         modified_form_fields.step(step);
         merged_page_props.step(step);
-        flatten_annotations_pages.step(step);
+        edit.step_marks(step);
         apply_redactions_pages.step(step);
         redacted_orphan_ids.step(step);
         redacted_image_originals.step(step);
-        flatten_forms_pages.step(step);
         deleted_form_fields.step(step);
         (step == Step::Begin).then(|| Checkpoint {
             new_objects: new_objects.clone(),
@@ -3122,8 +3095,8 @@ impl DocumentEditor {
         {
             "page content was drawn, erased or rebuilt"
         } else if !self.modified_annotations.is_empty()
-            || !self.flatten_annotations_pages.is_empty()
-            || !self.flatten_forms_pages.is_empty()
+            || !self.edit.annotation_marks().is_empty()
+            || !self.edit.form_marks().is_empty()
         {
             "annotations were changed or flattened"
         } else if !self.embedded_files.is_empty() {
@@ -4025,8 +3998,8 @@ impl DocumentEditor {
         indices.extend(self.image_modifications.keys());
         indices.extend(self.nested_image_edits.keys());
         indices.extend(self.modified_annotations.keys());
-        indices.extend(self.flatten_annotations_pages.keys());
-        indices.extend(&self.flatten_forms_pages);
+        indices.extend(self.edit.annotation_marks().keys());
+        indices.extend(self.edit.form_marks());
         indices.extend(&self.apply_redactions_pages);
         indices.extend(self.redaction_regions.keys());
         indices.extend(self.redacted_pages.keys());
@@ -5501,7 +5474,7 @@ impl DocumentEditor {
         // ── end pdf_manipulator patch ──
 
         // ── pdf_manipulator patch: the AcroForm is read once for every widget this save draws ──
-        let acro_form = if self.flatten_forms_pages.is_empty() && self.flatten_annotations_pages.is_empty() {
+        let acro_form = if self.edit.form_marks().is_empty() && self.edit.annotation_marks().is_empty() {
             AcroForm::default()
         } else {
             self.source.acro_form()
@@ -5890,7 +5863,7 @@ impl DocumentEditor {
             // catalog's AcroForm in-place (and must not be clobbered), and the
             // new-fields branch below emits an AcroForm with NeedAppearances via
             // AcroFormBuilder.
-            if !self.remove_acroform && self.flatten_forms_pages.is_empty() {
+            if !self.remove_acroform && self.edit.form_marks().is_empty() {
                 if let Some(patched) = self.modified_objects.get(&catalog_ref.id) {
                     catalog_obj = patched.clone();
                 }
@@ -6410,7 +6383,7 @@ impl DocumentEditor {
                                     self.get_annotation_appearances(source_page_index, &acro_form, &reading)?
                                 };
                                 let form_flat = if !flat_redacted
-                                    && self.flatten_forms_pages.contains(&source_page_index)
+                                    && self.edit.form_marks().contains(&source_page_index)
                                 {
                                     self.get_widget_appearances(source_page_index, &acro_form)?
                                 } else {
@@ -9588,7 +9561,6 @@ impl DocumentEditor {
 
         let (source_page, page_ref) = self.source_page(page, "flattening annotations")?;
         self.mark_annotations_for_flatten(source_page, page_ref)?;
-        self.edit.record_edit();
         Ok(())
     }
 
@@ -9613,7 +9585,6 @@ impl DocumentEditor {
             }
         }
         // ── end pdf_manipulator patch ──
-        self.edit.record_edit();
         Ok(())
     }
 
@@ -9630,8 +9601,7 @@ impl DocumentEditor {
             .modified_annotations
             .get(&source_page)
             .map_or(0, |added| added.iter().filter(|a| a.is_new()).count());
-        self.flatten_annotations_pages
-            .insert(source_page, FlattenedAnnotations { ids, pending });
+        self.edit.mark_annotations(source_page, FlattenedAnnotations { ids, pending });
         Ok(())
     }
 
@@ -9705,13 +9675,13 @@ impl DocumentEditor {
     /// Check if a page has annotations marked for flattening.
     pub fn is_page_marked_for_flatten(&self, page: usize) -> bool {
         matches!(self.page_key(page), PageKey::Source(source_page)
-            if self.flatten_annotations_pages.contains_key(&source_page))
+            if self.edit.annotation_marks().contains_key(&source_page))
     }
 
     /// Clear the flatten annotation flag for a page.
     pub fn unmark_page_for_flatten(&mut self, page: usize) {
         if let PageKey::Source(source_page) = self.page_key(page) {
-            self.flatten_annotations_pages.remove(&source_page);
+            self.edit.unmark_annotations(source_page);
         }
     }
 
@@ -9741,8 +9711,7 @@ impl DocumentEditor {
         }
 
         let source_page = self.source_page_for(page, "flattening forms")?;
-        self.flatten_forms_pages.insert(source_page);
-        self.edit.record_edit();
+        self.edit.mark_forms([source_page]);
         Ok(())
     }
 
@@ -9763,22 +9732,21 @@ impl DocumentEditor {
         let mut keys = Vec::with_capacity(page_count);
         for page in 0..page_count {
             crate::cancel::poll()?;
-            keys.push(match self.page_key(page) {
-                PageKey::Source(source_page) => source_page,
-                PageKey::Merged(_) => page,
-            });
+            // A merged page has no source page and keeps its fields.
+            if let PageKey::Source(source_page) = self.page_key(page) {
+                keys.push(source_page);
+            }
         }
-        self.flatten_forms_pages.extend(keys);
+        self.edit.mark_forms(keys);
         // ── end pdf_manipulator patch ──
         self.remove_acroform = true;
-        self.edit.record_edit();
         Ok(())
     }
 
     /// Check if a page has form fields marked for flattening.
     pub fn is_page_marked_for_form_flatten(&self, page: usize) -> bool {
         matches!(self.page_key(page), PageKey::Source(source_page)
-            if self.flatten_forms_pages.contains(&source_page))
+            if self.edit.form_marks().contains(&source_page))
     }
 
     /// Check if AcroForm will be removed on save.
@@ -9797,12 +9765,12 @@ impl DocumentEditor {
     // ── pdf_manipulator patch: the AcroForm keeps the fields a flatten leaves ──
     /// The widgets the pending flattens take off their pages.
     fn flattened_widgets(&self, reading: &FlattenReading) -> Result<HashSet<u32>> {
-        let mut pages: HashSet<usize> = self.flatten_forms_pages.iter().copied().collect();
-        pages.extend(self.flatten_annotations_pages.keys().copied());
+        let mut pages: HashSet<usize> = self.edit.form_marks().clone();
+        pages.extend(self.edit.annotation_marks().keys().copied());
         // What the flatten calls read serves when it covers every page: a
         // form flatten's widgets for a page it covers, else an annotation's.
         let read = |page: &usize| {
-            if self.flatten_forms_pages.contains(page) {
+            if self.edit.form_marks().contains(page) {
                 reading.form_pages.contains(page)
             } else {
                 reading.annotation_pages.contains(page)
@@ -9822,8 +9790,8 @@ impl DocumentEditor {
             else {
                 continue;
             };
-            let scope = (!self.flatten_forms_pages.contains(&page))
-                .then(|| self.flatten_annotations_pages.get(&page))
+            let scope = (!self.edit.form_marks().contains(&page))
+                .then(|| self.edit.annotation_marks().get(&page))
                 .flatten();
             for annotation_ref in refs {
                 if scope.is_some_and(|scope| !scope.ids.contains(&annotation_ref.id)) {
@@ -9855,7 +9823,7 @@ impl DocumentEditor {
         catalog_dict: &HashMap<String, Object>,
         reading: &FlattenReading,
     ) -> Result<Option<Option<Object>>> {
-        if self.flatten_forms_pages.is_empty() && self.flatten_annotations_pages.is_empty() {
+        if self.edit.form_marks().is_empty() && self.edit.annotation_marks().is_empty() {
             return Ok(None);
         }
         // Without a form no field list changes, whatever leaves the pages.
@@ -11364,17 +11332,25 @@ impl DocumentEditor {
 
     /// Fails as the save would when a widget that a pending flatten must
     /// rebuild cannot be drawn: with `op` in the error, and nothing kept of the
-    /// look. `forms` checks the form flatten's pages, else the annotation
-    /// flatten's. A widget whose own appearance is used is not looked at.
-    pub(crate) fn check_flatten_fonts(&mut self, forms: bool, op: &str) -> Result<()> {
-        let mut pages: Vec<usize> = if forms {
-            self.flatten_forms_pages.iter().copied().collect()
-        } else {
-            self.flatten_annotations_pages.keys().copied().collect()
+    /// look. `forms` checks the form flatten, else the annotation flatten, and
+    /// `marked` names the pages this call marked, as they are numbered now, or
+    /// `None` for every page. A widget whose own appearance is used is not
+    /// looked at.
+    pub(crate) fn check_flatten_fonts(&mut self, forms: bool, marked: Option<&[usize]>, op: &str) -> Result<()> {
+        let mut pages: Vec<usize> = match marked {
+            Some(marked) => marked
+                .iter()
+                .map(|&page| self.source_page_for(page, "flattening"))
+                .collect::<Result<_>>()?,
+            None if forms => self.edit.form_marks().iter().copied().collect(),
+            None => self.edit.annotation_marks().keys().copied().collect(),
         };
         pages.sort_unstable();
+        pages.dedup();
         let form = self.source.acro_form();
         let warnings = self.flatten_warnings.len();
+        // What a rebuilt appearance takes an id for is not kept.
+        let next_object_id = self.next_object_id;
         // What is read here the save draws from, so it is read as the save
         // reads it: the staged object where one is staged.
         let mut reading = FlattenReading::default();
@@ -11396,9 +11372,11 @@ impl DocumentEditor {
                 continue;
             };
             for annotation_ref in refs {
+                crate::cancel::poll()?;
                 if !forms
                     && !self
-                        .flatten_annotations_pages
+                        .edit
+                        .annotation_marks()
                         .get(&page)
                         .is_some_and(|scope| scope.ids.contains(&annotation_ref.id))
                 {
@@ -11443,6 +11421,7 @@ impl DocumentEditor {
             }
         }
         self.flatten_warnings.truncate(warnings);
+        self.next_object_id = next_object_id;
         self.edit.keep_reading(reading);
         Ok(())
     }
@@ -12030,7 +12009,7 @@ impl DocumentEditor {
         reading: &FlattenReading,
     ) -> Result<Flattened> {
         // ── pdf_manipulator patch: one annotation is held at a time ──
-        let Some(scope) = self.flatten_annotations_pages.get(&page).cloned() else {
+        let Some(scope) = self.edit.annotation_marks().get(&page).cloned() else {
             return Ok(Flattened::default());
         };
         let page_ref = self.source.get_page_ref(page)?;
@@ -12765,7 +12744,10 @@ impl DocumentEditor {
     /// `/Redact` annotation the document carries is not a queued mark and
     /// stays.
     pub fn clear_redactions(&mut self) {
-        self.redaction_regions.clear();
+        if !self.redaction_regions.is_empty() {
+            self.redaction_regions.clear();
+            self.edit.record_edit();
+        }
     }
     // ── end pdf_manipulator patch ──
 
