@@ -22,6 +22,12 @@ thread_local! {
     static LOST_CHARS: std::cell::RefCell<Vec<(String, char)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Records that no face draws `c` of a text set in `font`, for the host to
+/// fail the build with.
+pub(crate) fn record_lost(font: &str, c: char) {
+    LOST_CHARS.with(|lost| lost.borrow_mut().push((font.to_string(), c)));
+}
+
 /// Takes the characters the content streams written since the last call could
 /// not encode in their font, with the font of each. The standard fonts' encoding
 /// has no glyph for them and the stream holds a `?` in their place.

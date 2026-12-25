@@ -212,6 +212,89 @@ impl<'a> PageBuilder<'a> {
         self
     }
 
+    // ── pdf_manipulator patch: a character the face lacks is never its missing glyph ──
+    /// Shows `t` in the face of `own` for the characters it has, and each other
+    /// character in the first of the document's other faces that has it, else
+    /// the first of the env's candidates. A character none has is recorded as
+    /// lost in `t`'s face, which fails the build; one that needs shaping goes to
+    /// the standard font, where the host's router refuses it by script.
+    fn add_text_in_runs(&mut self, t: &crate::elements::TextContent, own: &str) {
+        use super::content_stream::ContentStreamOp;
+        /// What shows a run: an embedded face by resource, or a standard font.
+        #[derive(PartialEq, Clone)]
+        enum Shows {
+            Face(String),
+            Standard,
+        }
+        let standard =
+            super::content_stream::map_base14_font_name(&t.font.name, t.style.weight.is_bold());
+        let router = crate::host::builder_fonts::Router::new();
+        let chars: Vec<char> = t.text.chars().collect();
+        let candidates = router.covering(&chars);
+
+        let mut runs: Vec<(Shows, String)> = Vec::new();
+        for (&c, candidate) in chars.iter().zip(candidates) {
+            let writer = &self.writer;
+            let has = |resource: &String| writer.embedded_fonts.get(resource).is_some_and(|f| f.covers(c));
+            let own_has = c.is_control() || has(&own.to_string());
+            let other = || {
+                writer
+                    .embedded_font_order
+                    .iter()
+                    .filter(|r| !writer.candidate_resources.values().any(|v| v == *r))
+                    .find(|r| has(r))
+                    .cloned()
+            };
+            let shows = if own_has {
+                Shows::Face(own.to_string())
+            } else if let Some(resource) = other() {
+                Shows::Face(resource)
+            } else if crate::host::builder_fonts::script_needing_shaping(c).is_some() {
+                Shows::Standard
+            } else if let Some(resource) = candidate.and_then(|i| self.candidate_resource(&router, i)) {
+                Shows::Face(resource)
+            } else {
+                super::content_stream::record_lost(&t.font.name, c);
+                continue;
+            };
+            match runs.last_mut() {
+                Some((last, run)) if *last == shows => run.push(c),
+                _ => runs.push((shows, c.to_string())),
+            }
+        }
+
+        let mut ops = Vec::with_capacity(runs.len() * 2);
+        for (shows, run) in runs {
+            match shows {
+                Shows::Face(resource) => {
+                    let Some(face) = self.writer.embedded_fonts.get_mut(&resource) else { continue };
+                    let glyph_ids = face.encode_string(&run);
+                    ops.push((resource.clone(), ContentStreamOp::ShowEmbeddedText { font_name: resource, glyph_ids }));
+                },
+                Shows::Standard => ops.push((standard.clone(), ContentStreamOp::ShowText(run))),
+            }
+        }
+        let stream = &mut self.writer.pages[self.page_index].content_builder;
+        stream.begin_text();
+        stream.op(ContentStreamOp::SetTextMatrix(1.0, 0.0, 0.0, 1.0, t.bbox.x, t.bbox.y));
+        for (font, op) in ops {
+            stream.set_font(&font, t.font.size);
+            stream.op(op);
+        }
+    }
+
+    /// The resource of candidate `i`, embedded the first time it is used.
+    fn candidate_resource(&mut self, router: &crate::host::builder_fonts::Router, i: usize) -> Option<String> {
+        if let Some(resource) = self.writer.candidate_resources.get(&i) {
+            return Some(resource.clone());
+        }
+        let face = super::font_manager::EmbeddedFont::from_data(router.name_of(i), router.face(i).to_vec()).ok()?;
+        let resource = self.writer.register_embedded_font(face);
+        self.writer.candidate_resources.insert(i, resource.clone());
+        Some(resource)
+    }
+    // ── end pdf_manipulator patch ──
+
     /// Add Unicode text on a page using the harfrust shaper. Required
     /// for any complex script (Arabic, Hebrew, Devanagari) where
     /// `add_embedded_text`'s naive char→glyph cmap lookup produces
@@ -291,6 +374,16 @@ impl<'a> PageBuilder<'a> {
                 self.writer.pages[self.page_index]
                     .content_builder
                     .fill_color(color);
+                // ── pdf_manipulator patch: a character the face lacks is never its missing glyph ──
+                let lacking = self.writer.whole_text
+                    && self.writer.embedded_fonts.get(&resource_name).is_some_and(|face| {
+                        t.text.chars().any(|c| !c.is_control() && !face.covers(c))
+                    });
+                if lacking {
+                    self.add_text_in_runs(t, &resource_name);
+                    return self;
+                }
+                // ── end pdf_manipulator patch ──
                 self.add_embedded_text(&t.text, t.bbox.x, t.bbox.y, &resource_name, t.font.size);
                 return self;
             }
@@ -1091,6 +1184,14 @@ pub struct PdfWriter {
     /// when the `FontSpec.name` matches a registered embedded font
     /// instead of silently falling back to Helvetica.
     user_font_to_resource: HashMap<String, String>,
+    // ── pdf_manipulator patch: the builder asks for no missing glyph ──
+    /// Whether a text element whose embedded face lacks a character shows that
+    /// character from a standard font instead of the face's missing glyph.
+    pub(crate) whole_text: bool,
+    /// The faces of the executor's env this document has embedded for such
+    /// characters, by candidate.
+    candidate_resources: HashMap<usize, String>,
+    // ── end pdf_manipulator patch ──
     /// Counter for allocating `EFn` resource names.
     next_embedded_font_id: u32,
     /// AcroForm builder for interactive forms
@@ -1125,6 +1226,8 @@ impl PdfWriter {
             embedded_fonts: HashMap::new(),
             embedded_font_order: Vec::new(),
             user_font_to_resource: HashMap::new(),
+            whole_text: false,
+            candidate_resources: HashMap::new(),
             next_embedded_font_id: 1,
             acroform: None,
             has_signature_fields: false,
@@ -1283,8 +1386,18 @@ impl PdfWriter {
         // Before the fonts are subset: each fallback run records the glyphs it uses.
         {
             let router = crate::host::builder_fonts::Router::new();
-            let mut resources: HashMap<(usize, bool), String> = HashMap::new();
-            let PdfWriter { pages, embedded_fonts, embedded_font_order, next_embedded_font_id, .. } = &mut self;
+            let PdfWriter {
+                pages,
+                embedded_fonts,
+                embedded_font_order,
+                next_embedded_font_id,
+                candidate_resources,
+                ..
+            } = &mut self;
+            let mut resources: HashMap<(usize, bool), String> = candidate_resources
+                .iter()
+                .map(|(&candidate, resource)| ((candidate, false), resource.clone()))
+                .collect();
             let mut register = |candidate: usize, run: &str| -> Result<(String, Vec<u16>)> {
                 let whole = run == crate::host::builder_fonts::WHOLE_FACE;
                 let resource = match resources.get(&(candidate, whole)) {

@@ -1036,6 +1036,14 @@ impl EmbeddedFont {
         fallback.and_then(|cp| self.glyph_lookup.get(&cp).copied())
     }
 
+    // ── pdf_manipulator patch: whether the face itself draws a character ──
+    /// Whether the face's own character map has a glyph for `c`, with none of
+    /// the substitutions [`Self::glyph_id`] makes.
+    pub(crate) fn covers(&self, c: char) -> bool {
+        self.glyph_lookup.get(&(c as u32)).is_some_and(|&gid| gid != 0)
+    }
+    // ── end pdf_manipulator patch ──
+
     /// Get the width of a glyph in 1/1000 em units.
     pub fn glyph_width(&self, gid: u16) -> u16 {
         self.glyph_widths.get(&gid).copied().unwrap_or(500)

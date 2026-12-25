@@ -368,7 +368,7 @@ fn render_positional_ir_core<R>(
 ) -> Result<R> {
     use crate::writer::{DocumentBuilder, EmbeddedFont, PageSize};
 
-    let mut builder = DocumentBuilder::new().compress_streams(true);
+    let mut builder = DocumentBuilder::new().compress_streams(true).require_whole_text();
     let mut registered: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     // Register embedded fonts so positioned text can resolve them by
@@ -665,7 +665,7 @@ fn ir_to_pdf_core<R>(
     finalize: impl FnOnce(DocumentBuilder) -> Result<R>,
 ) -> Result<R> {
     use crate::writer::EmbeddedFont;
-    let mut doc = DocumentBuilder::new().compress_streams(true);
+    let mut doc = DocumentBuilder::new().compress_streams(true).require_whole_text();
     let mut registered: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for (name, data) in extra_fonts {
@@ -2012,7 +2012,7 @@ fn render_pptx_positional_core<R>(
 ) -> Result<R> {
     use crate::writer::EmbeddedFont;
 
-    let mut builder = DocumentBuilder::new().compress_streams(true);
+    let mut builder = DocumentBuilder::new().compress_streams(true).require_whole_text();
 
     if let Some(ref t) = ir.metadata.title {
         builder = builder.title(t);

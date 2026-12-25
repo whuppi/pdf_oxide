@@ -3723,6 +3723,9 @@ pub struct DocumentBuilder {
     /// Page opened by [`DocumentBuilder::begin_page`] and not yet ended.
     current_page: Option<usize>,
     // ── end pdf_manipulator patch ──
+    // ── pdf_manipulator patch: an import never writes the missing glyph ──
+    whole_text: bool,
+    // ── end pdf_manipulator patch ──
 }
 
 impl DocumentBuilder {
@@ -3738,6 +3741,7 @@ impl DocumentBuilder {
             page_labels: None,
             open_action_script: None,
             compress_streams: false,
+            whole_text: false,
         }
     }
 
@@ -3935,6 +3939,15 @@ impl DocumentBuilder {
     ///         .done()
     ///     .build()?;
     /// ```
+    // ── pdf_manipulator patch: an import never writes the missing glyph ──
+    /// A character an embedded face lacks is then drawn by a face that has it,
+    /// or the build fails with it.
+    pub(crate) fn require_whole_text(mut self) -> Self {
+        self.whole_text = true;
+        self
+    }
+    // ── end pdf_manipulator patch ──
+
     pub fn register_embedded_font(mut self, name: impl Into<String>, font: EmbeddedFont) -> Self {
         self.embedded_fonts.push((name.into(), font));
         self
@@ -4161,6 +4174,7 @@ impl DocumentBuilder {
         let tagged = config.tagged;
 
         let mut writer = PdfWriter::with_config(config);
+        writer.whole_text = self.whole_text;
 
         for (user_name, font) in self.embedded_fonts {
             writer.register_embedded_font_as(user_name, font);

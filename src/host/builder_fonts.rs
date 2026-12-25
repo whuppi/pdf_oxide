@@ -417,6 +417,13 @@ impl Router {
         Ok(routed)
     }
 
+    /// For each of `chars`, the first candidate that may be embedded and has a
+    /// glyph for it, in the order [`Self::route`] takes them.
+    pub(crate) fn covering(&self, chars: &[char]) -> Vec<Option<usize>> {
+        let faces = Faces::new(self.candidates());
+        chars.iter().map(|&c| faces.covering(c)).collect()
+    }
+
     /// The first candidate that may be embedded and has a glyph for every
     /// character of `text`, for a text one font must draw whole (a form field's
     /// value, which a viewer redraws from its `/DA` font). Fails with the font

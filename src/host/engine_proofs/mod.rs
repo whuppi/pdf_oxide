@@ -211,3 +211,5 @@ mod zapf_dingbats;
 mod editor_redact_overlay;
 #[cfg(all(feature = "rendering", feature = "pdfa"))]
 mod pdfa_widths_kept;
+#[cfg(all(feature = "rendering", feature = "office"))]
+mod office_run_faces;
