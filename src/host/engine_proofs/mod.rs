@@ -16,6 +16,8 @@ mod cancel_polls;
 mod content_inline;
 mod content_stream;
 mod depth_limits;
+#[cfg(feature = "signatures")]
+mod signature_attacks;
 mod fuzz_finds;
 mod packed_limits;
 mod image_limits;

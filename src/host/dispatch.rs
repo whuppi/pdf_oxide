@@ -107,20 +107,26 @@ pub struct SearchResult {
 
 /// Metadata for one digital signature in the document.
 pub struct SignatureInfo {
-    /// Name of the signer.
-    pub signer_name: String,
-    /// Stated reason for signing.
-    pub reason: String,
-    /// Stated signing location.
-    pub location: String,
-    /// Whether the digest of the covered bytes matches and the signer's
-    /// key verifies it.
-    pub is_valid: bool,
-    /// Whether the signed byte ranges reach the last byte of the file.
+    /// `valid`, `invalid` or `notChecked`.
+    pub status: &'static str,
+    /// Whether the signed ranges are the whole file but the `/Contents` string.
     pub covers_whole_document: bool,
+    /// The digest algorithm, `None` when the signature cannot be read.
+    pub digest: Option<&'static str>,
+    /// The certificate's common name, only for a valid signature.
+    pub signer_name: Option<String>,
+    /// The name the file states.
+    pub stated_name: Option<String>,
+    /// Stated reason for signing.
+    pub reason: Option<String>,
+    /// Stated signing location.
+    pub location: Option<String>,
     /// Signing time as printed in the signature, in seconds since the
     /// epoch; `None` when absent or unparsable.
     pub signing_time: Option<i64>,
+    /// The certificate whose key was checked.
+    #[cfg(feature = "signatures")]
+    pub(crate) certificate: Option<super::verify::CertificateFacts>,
 }
 
 /// Result of enumerating digital signatures.
@@ -453,13 +459,24 @@ pub fn get_signatures(_doc: &mut PdfDocument) -> Result<SignaturesResult> {
         let signatures = sigs
             .iter()
             .zip(statuses)
-            .map(|(s, status)| SignatureInfo {
-                signer_name: s.signer_name.clone().unwrap_or_default(),
-                reason: s.reason.clone().unwrap_or_default(),
-                location: s.location.clone().unwrap_or_default(),
-                is_valid: matches!(status.check, super::verify::SigCheck::Valid),
-                covers_whole_document: status.covers_whole_document,
-                signing_time: s.signing_time.as_deref().and_then(crate::signatures::parse_pdf_date_to_epoch),
+            .map(|(s, status)| {
+                use super::verify::SigCheck;
+                let valid = status.check == SigCheck::Valid;
+                SignatureInfo {
+                    status: match status.check {
+                        SigCheck::Valid => "valid",
+                        SigCheck::Invalid => "invalid",
+                        SigCheck::Unsupported => "notChecked",
+                    },
+                    covers_whole_document: status.covers_whole_document,
+                    digest: status.digest,
+                    signer_name: status.certificate.as_ref().filter(|_| valid).and_then(|c| c.common_name.clone()),
+                    stated_name: s.signer_name.clone(),
+                    reason: s.reason.clone(),
+                    location: s.location.clone(),
+                    signing_time: s.signing_time.as_deref().and_then(crate::signatures::parse_pdf_date_to_epoch),
+                    certificate: status.certificate,
+                }
             })
             .collect();
         Ok(SignaturesResult { signatures })
@@ -471,18 +488,14 @@ pub fn get_signatures(_doc: &mut PdfDocument) -> Result<SignaturesResult> {
     }
 }
 
-/// Whether the document has at least one signature and every signature
-/// verifies: each digest matches the bytes it covers and the signer's
-/// key verifies it. Certificate trust and revocation are not checked.
-pub fn verify_signatures(doc: &mut PdfDocument) -> Result<bool> {
+/// What the document's signatures say about it, `None` when it has none.
+/// Certificate trust and revocation are not checked.
+pub fn verify_signatures(doc: &mut PdfDocument) -> Result<Option<&'static str>> {
     #[cfg(feature = "signatures")]
     {
         let sigs = crate::signatures::enumerate_signatures(doc)?;
-        if sigs.is_empty() {
-            return Ok(false);
-        }
         let statuses = super::verify::verify_all(doc, &sigs)?;
-        Ok(statuses.iter().all(|s| matches!(s.check, super::verify::SigCheck::Valid)))
+        Ok(super::verify::document_status(&statuses))
     }
     #[cfg(not(feature = "signatures"))]
     {
