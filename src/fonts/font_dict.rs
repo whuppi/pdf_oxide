@@ -24,6 +24,7 @@ pub struct Std14Flags {
     pub is_courier: bool,
     /// Font is ZapfDingbats.
     pub is_zapf: bool,
+    /// Font is Symbol.
     pub is_symbol: bool,
     /// Font name carries a Bold marker.
     pub is_bold: bool,
@@ -3082,28 +3083,31 @@ impl FontInfo {
     }
     // ── end pdf_manipulator patch ──
 
-    /// The mark a `/Differences` glyph name of ZapfDingbats puts at `char_code`.
-    /// Whether this font is ZapfDingbats: asked for every glyph, so it is
-    /// answered from the memoized classification.
+    // ── pdf_manipulator patch: the glyph names of the two symbol fonts ──
+    /// Whether this font is ZapfDingbats, from the memoized classification.
     fn is_zapf(&self) -> bool {
         self.std14_memo.get_or_init(|| self.classify_std14()).is_some_and(|font| font.is_zapf)
     }
 
-    /// The character a `/Differences` glyph name of Symbol puts at `char_code`.
-    fn symbol_named_char(&self, char_code: u32) -> Option<char> {
-        if !self.std14_memo.get_or_init(|| self.classify_std14()).is_some_and(|font| font.is_symbol) {
+    /// The character a `/Differences` glyph name puts at `char_code` in
+    /// ZapfDingbats or Symbol. Asked for every glyph of every font, so a font
+    /// without `/Differences` is answered first.
+    fn symbol_font_named_char(&self, char_code: u32) -> Option<char> {
+        if self.diff_glyph_names.is_empty() {
             return None;
         }
-        symbol_glyph_name_to_char(self.diff_glyph_names.get(&u8::try_from(char_code).ok()?)?)
-    }
-
-    fn zapf_named_char(&self, char_code: u32) -> Option<char> {
-        if !self.is_zapf() {
+        let font = (*self.std14_memo.get_or_init(|| self.classify_std14()))?;
+        if !font.is_zapf && !font.is_symbol {
             return None;
         }
         let name = self.diff_glyph_names.get(&u8::try_from(char_code).ok()?)?;
-        crate::fonts::zapf_names::zapf_glyph_name_to_char(name)
+        if font.is_zapf {
+            crate::fonts::zapf_names::zapf_glyph_name_to_char(name)
+        } else {
+            symbol_glyph_name_to_char(name)
+        }
     }
+    // ── end pdf_manipulator patch ──
 
     /// Look up width from standard 14 font metrics when /Widths array is absent
     /// or the char code falls outside the [FirstChar, LastChar] range.
@@ -3123,7 +3127,7 @@ impl FontInfo {
         if self.is_zapf() {
             // A glyph name of the font in `/Differences` moves its mark, and
             // its width with it, to this code.
-            let code = match self.zapf_named_char(u32::from(char_code)) {
+            let code = match self.symbol_font_named_char(u32::from(char_code)) {
                 Some(named) => (0x20..=0xFF).find(|&c| zapf_dingbats_encoding_lookup(c) == Some(named))?,
                 None => u8::try_from(char_code).ok()?,
             };
@@ -3135,7 +3139,7 @@ impl FontInfo {
         let std14 = (*self.std14_memo.get_or_init(|| self.classify_std14()))?;
         // ── pdf_manipulator patch: the metrics of Symbol ──
         if std14.is_symbol {
-            let code = match self.symbol_named_char(u32::from(char_code)) {
+            let code = match self.symbol_font_named_char(u32::from(char_code)) {
                 Some(named) => (0x20..=0xFF).find(|&c| symbol_encoding_lookup(c) == Some(named))?,
                 None => u8::try_from(char_code).ok()?,
             };
@@ -4556,7 +4560,7 @@ impl FontInfo {
         // using their character codes to glyphs in the font."
         //
         // Common symbolic fonts: Symbol (Greek/math), ZapfDingbats (decorative)
-        if let Some(named) = self.zapf_named_char(char_code).or_else(|| self.symbol_named_char(char_code)) {
+        if let Some(named) = self.symbol_font_named_char(char_code) {
             return Some(named.to_string());
         }
 
