@@ -9024,7 +9024,7 @@ impl PageRenderer {
             .and_then(|resolved| parse_transfer_function(doc, &resolved));
 
         // One value a pixel, from the group's alpha or luminosity, through /TR.
-        let alpha: Vec<u16> = mask_pixmap
+        let alpha: Vec<f32> = mask_pixmap
             .data()
             .chunks_exact(4)
             .map(|px| {
@@ -9039,7 +9039,7 @@ impl PageRenderer {
                 if let Some(ref tf) = transfer {
                     m = tf.eval(m).clamp(0.0, 1.0);
                 }
-                (m * f32::from(u16::MAX)).round().clamp(0.0, f32::from(u16::MAX)) as u16
+                m
             })
             .collect();
         self.apply_mask(pixmap, snapshot, spot_snapshot, &alpha);
@@ -9055,13 +9055,12 @@ impl PageRenderer {
         pixmap: &mut Pixmap,
         snapshot: &[u8],
         spot_snapshot: Option<&[u8]>,
-        alpha: &[u16],
+        alpha: &[f32],
     ) {
         let dest = pixmap.data_mut();
         debug_assert_eq!(alpha.len() * 4, dest.len());
         debug_assert_eq!(snapshot.len(), dest.len());
-        let mix = |mask: u16, painted: u8, before: u8| {
-            let m = f32::from(mask) / f32::from(u16::MAX);
+        let mix = |m: f32, painted: u8, before: u8| {
             (m * f32::from(painted) + (1.0 - m) * f32::from(before)).clamp(0.0, 255.0).round() as u8
         };
         for (px, &m) in alpha.iter().enumerate() {
@@ -11326,7 +11325,7 @@ struct KeptMask {
     key: MaskKey,
     /// The caller's resources, when the group has none of its own.
     inherited: Option<Object>,
-    alpha: Option<Vec<u16>>,
+    alpha: Option<Vec<f32>>,
 }
 // ── end pdf_manipulator patch ──
 
