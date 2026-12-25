@@ -32,7 +32,7 @@ use std::collections::BTreeMap;
 // ── end pdf_manipulator patch ──
 use crate::content::graphics_state::{GraphicsState, GraphicsStateStack, Matrix};
 use crate::content::operators::{Operator, TextElement};
-use crate::fonts::ink::InkExtent;
+use crate::fonts::ink::GlyphInk;
 use crate::geometry::Rect;
 
 /// Glyph metrics + encoding for the fonts referenced by a content stream.
@@ -55,7 +55,7 @@ pub trait FontMetrics {
     /// `advance` ems. `None` when nothing bounds it. A superset is safe, a box
     /// too small under-redacts. It may not depend on what else a show shows.
     fn glyph_box(&self, _font: &str, _code: u32, advance: f32) -> Option<Rect> {
-        Some(ink_box(InkExtent::EM, advance))
+        Some(GlyphInk::EM.placed(advance))
     }
 
     /// Split a show string into `(code, source_bytes)` pairs in order.
@@ -75,14 +75,14 @@ pub trait FontMetrics {
         code == 32
     }
 
-    /// The width and the vertical ink of each code of `codes` in `font`, given
-    /// to `each` in order: what [`Self::width`] and [`Self::glyph_box`] say, and
-    /// `None` for the ink where the box of a glyph is not its advance across.
+    /// The width and the ink of each code of `codes` in `font`, given to `each`
+    /// in order: what [`Self::width`] and [`Self::glyph_box`] say, and `None`
+    /// for the ink where only the latter knows the box.
     fn measure(
         &self,
         font: &str,
         codes: &[(u32, Vec<u8>)],
-        each: &mut dyn FnMut(Option<f32>, Option<InkExtent>),
+        each: &mut dyn FnMut(Option<f32>, Option<GlyphInk>),
     ) {
         for (code, _) in codes {
             each(self.width(font, *code), None);
@@ -166,11 +166,6 @@ fn font_id(name: &str) -> u32 {
         h = h.wrapping_mul(0x0100_0193);
     }
     h
-}
-
-/// The box of a glyph whose ink reaches `ink`, in ems: its advance across.
-pub fn ink_box(ink: InkExtent, advance: f32) -> Rect {
-    Rect::from_points(advance.min(0.0), ink.bottom, advance.max(0.0), ink.top)
 }
 
 /// The most ems a glyph of no stated width is taken to advance. Readers give
@@ -536,7 +531,7 @@ impl<'a> TextPass<'a> {
         let mut glyphs: Vec<Glyph> = Vec::with_capacity(decoded.len());
         let state = self.stack.current_mut();
         let advance = state.show_advance(glyph_to_text);
-        let mut measured: Vec<(Option<f32>, Option<InkExtent>)> = Vec::with_capacity(decoded.len());
+        let mut measured: Vec<(Option<f32>, Option<GlyphInk>)> = Vec::with_capacity(decoded.len());
         if deciding {
             fonts.measure(font, &decoded, &mut |width, ink| measured.push((width, ink)));
         } else {
@@ -555,7 +550,7 @@ impl<'a> TextPass<'a> {
                     &state.ctm,
                 );
                 let ink = match ink {
-                    Some(ink) => ink_box(ink, width * glyph_to_text),
+                    Some(ink) => ink.placed(width * glyph_to_text),
                     None => fonts.glyph_box(font, code, width * glyph_to_text)?,
                 };
                 let placed = super::classify::transform_bbox(&ink, &rendering);

@@ -1,5 +1,6 @@
-//! How far a glyph's ink reaches above and below the baseline: the vertical box
-//! a redaction tests a glyph by, and the one a search hit is drawn with.
+//! Where a glyph inks: how far above and below the baseline, the box a search hit
+//! is drawn with, and with how far left and right the box a redaction tests a
+//! glyph by.
 //!
 //! The extent is the outline's, never the font's stated metrics. An ascent is
 //! the height of `d` or `H` and accented capitals ink a fifth of an em above
@@ -10,8 +11,10 @@
 //! redaction uses, joins it with the ink of the font's basic letters, so a box
 //! over the top of a line takes `m` with `h`. It depends on the font and the
 //! code alone: however a producer cuts a line into shows, the same glyphs go.
+//! Along the line the box is the glyph's own ink joined with its advance, so the
+//! hook of an italic `f` counts and no other letter's does.
 //!
-//! The outline cannot be read, and the extent is [`InkExtent::EM`], for
+//! The outline cannot be read, and the box is [`InkExtent::EM`] by the advance, for
 //! - a font with no embedded program that is not one of the standard 14: what a
 //!   reader draws it with is not known;
 //! - an embedded Type 1 program (`/FontFile`), which no reader here outlines,
@@ -21,6 +24,8 @@
 
 use super::font_dict::{glyph_name_to_unicode, standard_encoding_lookup, CIDToGIDMap, Encoding, FontInfo};
 use crate::fonts::unicode_decode::TextCharIter;
+use crate::geometry::Rect;
+use super::standard_overhang::overhang;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use ttf_parser::{Face, GlyphId};
@@ -65,6 +70,48 @@ impl InkExtent {
 impl Default for InkExtent {
     fn default() -> Self {
         Self::EM
+    }
+}
+
+/// The ink of one glyph, in ems from its origin.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlyphInk {
+    /// How low and how high it reaches.
+    pub across: InkExtent,
+    /// Its left edge: below zero where a tail reaches under the glyph before.
+    pub left: f32,
+    /// Its right edge, past the advance where a hook reaches over the next.
+    pub right: f32,
+}
+
+impl GlyphInk {
+    /// What is taken where no outline can be read; [`Self::placed`] adds the
+    /// advance.
+    pub const EM: Self = Self::inside(InkExtent::EM);
+
+    /// Ink that reaches `across` the line and stays inside the advance.
+    const fn inside(across: InkExtent) -> Self {
+        Self { across, left: 0.0, right: 0.0 }
+    }
+
+    /// The ink that covers both.
+    fn join(self, other: Self) -> Self {
+        Self {
+            across: self.across.join(other.across),
+            left: self.left.min(other.left),
+            right: self.right.max(other.right),
+        }
+    }
+
+    /// The box of the glyph when it advances `advance` ems: its ink and its
+    /// advance.
+    pub(crate) fn placed(self, advance: f32) -> Rect {
+        Rect::from_points(
+            self.left.min(advance).min(0.0),
+            self.across.bottom,
+            self.right.max(advance).max(0.0),
+            self.across.top,
+        )
     }
 }
 
@@ -131,9 +178,9 @@ pub(crate) fn standard_vertical(base_font: &str) -> Option<&'static StandardVert
 #[derive(Debug, Default)]
 pub struct InkMemo {
     /// By single-byte code.
-    simple: OnceLock<Box<[OnceLock<Option<InkExtent>>; 256]>>,
+    simple: OnceLock<Box<[OnceLock<Option<GlyphInk>>; 256]>>,
     /// By CID.
-    composite: Mutex<HashMap<u16, Option<InkExtent>>>,
+    composite: Mutex<HashMap<u16, Option<GlyphInk>>>,
     band: OnceLock<InkExtent>,
     /// The file embeds a program that could not be loaded, so a standard name
     /// says nothing of the outlines.
@@ -157,7 +204,7 @@ impl Clone for InkMemo {
 impl FontInfo {
     /// The ink of the glyph `code` shows, or `None` when it inks nothing, as a
     /// space does.
-    pub(crate) fn ink_of(&self, code: u16) -> Option<InkExtent> {
+    pub(crate) fn ink_of(&self, code: u16) -> Option<GlyphInk> {
         match u8::try_from(code) {
             Ok(byte) if self.subtype != "Type0" => {
                 let codes = self
@@ -178,10 +225,10 @@ impl FontInfo {
         }
     }
 
-    /// The vertical box a redaction tests the glyph `code` by: its own ink and
-    /// the band of the font's basic letters.
-    pub(crate) fn glyph_band(&self, code: u16) -> InkExtent {
-        let band = *self.ink.band.get_or_init(|| self.read_band());
+    /// The ink a redaction tests the glyph `code` by: its own and, across the
+    /// line, the band of the font's basic letters.
+    pub(crate) fn glyph_band(&self, code: u16) -> GlyphInk {
+        let band = GlyphInk::inside(*self.ink.band.get_or_init(|| self.read_band()));
         self.ink_of(code).map_or(band, |ink| ink.join(band))
     }
 
@@ -201,22 +248,30 @@ impl FontInfo {
         chars.next().filter(|_| chars.next().is_none())
     }
 
-    fn read_ink(&self, code: u16) -> Option<InkExtent> {
+    fn read_ink(&self, code: u16) -> Option<GlyphInk> {
         if self.subtype == "Type3" {
-            return Some(InkExtent::EM);
+            return Some(GlyphInk::EM);
         }
         if let Some(data) = &self.embedded_font_data {
-            return self.outlines(data, code).unwrap_or(Some(InkExtent::EM));
+            return self.outlines(data, code).unwrap_or(Some(GlyphInk::EM));
         }
         if self.ink.unread_program {
-            return Some(InkExtent::EM);
+            return Some(GlyphInk::EM);
         }
-        let Some(font) = standard_vertical(&self.base_font) else { return Some(InkExtent::EM) };
-        match self.one_char(code) {
-            Some(' ') => None,
-            Some(c) if c.is_ascii_graphic() => Some(font.ascii),
-            _ => Some(font.all),
+        let Some(font) = standard_vertical(&self.base_font) else { return Some(GlyphInk::EM) };
+        let shown = self.one_char(code);
+        if shown == Some(' ') {
+            return None;
         }
+        let across = match shown {
+            Some(c) if c.is_ascii_graphic() => font.ascii,
+            _ => font.all,
+        };
+        let built_in = u8::try_from(code).ok().filter(|byte| {
+            font.name == "Symbol" && !self.diff_glyph_names.contains_key(byte)
+        });
+        let (left, right) = built_in.map(char::from).or(shown).map_or((0.0, 0.0), |c| overhang(font.name, c));
+        Some(GlyphInk { across, left, right })
     }
 
     /// The ink of the ASCII letters the font has or, with none, of every glyph
@@ -238,7 +293,7 @@ impl FontInfo {
         };
         let Some(data) = &self.embedded_font_data else { return InkExtent::EM };
         let joined = |codes: &mut dyn Iterator<Item = u16>| {
-            codes.filter_map(|code| self.outlines(data, code).flatten()).reduce(InkExtent::join)
+            codes.filter_map(|code| Some(self.outlines(data, code)??.across)).reduce(InkExtent::join)
         };
         let is_letter =
             |code: &u16| self.one_char(*code).is_some_and(|c| c.is_ascii_alphabetic());
@@ -257,10 +312,10 @@ impl FontInfo {
     /// `code`: readers follow different rules to the glyph, and the extent holds
     /// whichever this one follows. `Some(None)` when those glyphs ink nothing,
     /// `None` when no rule leads to a glyph.
-    fn outlines(&self, data: &[u8], code: u16) -> Option<Option<InkExtent>> {
+    fn outlines(&self, data: &[u8], code: u16) -> Option<Option<GlyphInk>> {
         let face = Face::parse(data, 0).ok()?;
         let em = f32::from(face.units_per_em()).max(1.0);
-        let mut ink: Option<InkExtent> = None;
+        let mut ink: Option<GlyphInk> = None;
         let mut found = false;
         let mut seen: smallvec::SmallVec<[u16; 8]> = smallvec::SmallVec::new();
         let mut draw = |glyph: Option<u16>| {
@@ -271,7 +326,12 @@ impl FontInfo {
             }
             found = true;
             if let Some(bounds) = face.glyph_bounding_box(GlyphId(glyph)) {
-                let own = InkExtent::new(f32::from(bounds.y_min) / em, f32::from(bounds.y_max) / em);
+                let ems = |units: i16| f32::from(units) / em;
+                let own = GlyphInk {
+                    across: InkExtent::new(ems(bounds.y_min), ems(bounds.y_max)),
+                    left: ems(bounds.x_min),
+                    right: ems(bounds.x_max),
+                };
                 ink = Some(ink.map_or(own, |ink| ink.join(own)));
             }
         };
@@ -315,7 +375,7 @@ impl FontInfo {
 /// The lowest and highest ink of the glyphs `codes` show in `font`, or `None`
 /// when they ink nothing.
 pub(crate) fn ink_extent(font: &FontInfo, codes: impl Iterator<Item = u16>) -> Option<InkExtent> {
-    codes.filter_map(|code| font.ink_of(code)).reduce(InkExtent::join)
+    codes.filter_map(|code| Some(font.ink_of(code)?.across)).reduce(InkExtent::join)
 }
 
 #[cfg(test)]
@@ -383,5 +443,80 @@ mod tests {
             }
         }
         assert!(outside.is_empty(), "{outside:?}");
+    }
+
+    /// Glyphs of each kind from the AFM files, by face: the first and third
+    /// numbers of `B`. The table holds at least that, and not much more.
+    #[test]
+    fn the_standard_overhangs_are_those_of_the_afm_files() {
+        for (name, c, (left, right)) in [
+            ("Times-Italic", 'f', (-147.0, 424.0)),
+            ("Times-Italic", 'j', (-124.0, 276.0)),
+            ("Times-Italic", 'n', (0.0, 0.0)),
+            ("Times-Roman", 'f', (0.0, 383.0)),
+            ("Times-BoldItalic", 'f', (-169.0, 446.0)),
+            ("Helvetica-Oblique", 'f', (0.0, 416.0)),
+            ("Helvetica-BoldOblique", 'f', (0.0, 469.0)),
+            ("Helvetica", 'n', (0.0, 0.0)),
+            ("Helvetica", '\u{2044}', (-166.0, 333.0)),
+            ("Courier-Oblique", 'f', (0.0, 662.0)),
+            ("Symbol", '\u{2044}', (-180.0, 340.0)),
+            ("ZapfDingbats", '\u{2701}', (0.0, 0.0)),
+        ] {
+            let (got_left, got_right) = overhang(name, c);
+            let (got_left, got_right) = (got_left * 1000.0, got_right * 1000.0);
+            assert!(got_left <= left + 0.01 && got_left > left - 40.0, "{name} {c}: left {got_left}");
+            assert!(got_right >= right - 0.01 && got_right < right + 40.0, "{name} {c}: right {got_right}");
+        }
+    }
+
+    /// Along the line too, the bundled face inks inside the table or inside its
+    /// advance, to a unit of rounding.
+    #[cfg(feature = "rendering")]
+    #[test]
+    fn the_bundled_faces_ink_inside_the_standard_overhangs() {
+        let mut outside = Vec::new();
+        for font in STANDARD.iter().filter(|font| !matches!(font.name, "Symbol" | "ZapfDingbats")) {
+            let program = crate::host::font_embed::standard_text_face(font.name).unwrap();
+            let face = Face::parse(&program, 0).unwrap();
+            let em = f32::from(face.units_per_em());
+            for c in ('!'..='\u{17F}').chain('\u{2010}'..='\u{2044}') {
+                let Some(glyph) = face.glyph_index(c) else { continue };
+                let Some(ink) = face.glyph_bounding_box(glyph) else { continue };
+                // The characters no standard font has take no glyph of it.
+                if super::super::standard_widths::above_ascii("Helvetica", c).is_none() && !c.is_ascii() {
+                    continue;
+                }
+                let advance = f32::from(face.glyph_hor_advance(glyph).unwrap()) / em;
+                let (left, right) = overhang(font.name, c);
+                let inked = (f32::from(ink.x_min) / em, f32::from(ink.x_max) / em);
+                if inked.0 < left - 0.002 || inked.1 > right.max(advance) + 0.002 {
+                    outside.push((font.name, c, inked, (left, right), advance));
+                }
+            }
+        }
+        assert!(outside.is_empty(), "{outside:?}");
+    }
+
+    /// Every glyph of Symbol that passes its advance, by its code: the first and
+    /// third numbers of `B`.
+    #[test]
+    fn the_codes_of_symbol_find_their_overhang() {
+        #[rustfmt::skip]
+        let afm: [(u8, i16, i16); 23] = [
+            (67, -9, 704), (69, 0, 617), (71, 0, 609), (72, 0, 729), (82, 0, 563),
+            (85, -8, 694), (90, 0, 636), (95, -2, 502), (96, 0, 1090), (103, 0, 484),
+            (107, 0, 558), (110, -9, 475), (121, 0, 701), (161, -2, 610), (164, -180, 340),
+            (178, 0, 413), (190, -60, 1050), (230, 0, 436), (232, 0, 436), (242, 0, 291),
+            (246, 0, 466), (247, 0, 466), (248, 0, 466),
+        ];
+        let lost: Vec<_> = afm
+            .iter()
+            .filter(|(code, left, right)| {
+                let want = (f32::from(*left) / 1000.0, f32::from(*right) / 1000.0);
+                overhang("Symbol", char::from(*code)) != want
+            })
+            .collect();
+        assert!(lost.is_empty(), "{lost:?}");
     }
 }

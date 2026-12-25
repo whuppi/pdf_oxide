@@ -166,6 +166,8 @@ mod redact_glyph_names;
 #[cfg(feature = "rendering")]
 mod redact_line_boxes;
 #[cfg(feature = "rendering")]
+mod redact_overhang;
+#[cfg(feature = "rendering")]
 mod redact_shared_content;
 #[cfg(feature = "rendering")]
 mod redact_text_random;
