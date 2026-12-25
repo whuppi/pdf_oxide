@@ -45,6 +45,8 @@ mod image_mods;
 mod nested_images;
 use nested_images::PageOperators;
 pub use nested_images::ImagePlacement;
+#[cfg(test)]
+pub(crate) use nested_images::FORM_READS;
 // ── end pdf_manipulator patch ──
 
 /// Document metadata (Info dictionary).

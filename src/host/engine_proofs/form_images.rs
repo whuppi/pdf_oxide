@@ -335,6 +335,55 @@ fn a_move_on_the_page_keeps_an_under_watermark() {
     }
 }
 
+/// A page that draws `levels` forms nested, each drawing the next `draws`
+/// times, the last one drawing an image.
+fn fanned_forms(levels: usize, draws: usize) -> Vec<u8> {
+    let mut objects = vec![
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec(),
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_vec(),
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] \
+          /Resources << /XObject << /F 6 0 R >> >> /Contents 4 0 R >>\nendobj\n"
+            .to_vec(),
+        stream_object(4, "", b"/F Do"),
+        stream_object(5, "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", &[128]),
+    ];
+    for level in 0..levels {
+        let id = 6 + level as u32;
+        let (child, content) = if level + 1 == levels {
+            (5, "/C Do".to_string())
+        } else {
+            (id + 1, "/C Do ".repeat(draws))
+        };
+        objects.push(stream_object(
+            id,
+            &format!("/Type /XObject /Subtype /Form /BBox [0 0 600 800] /Resources << /XObject << /C {child} 0 R >> >>"),
+            content.as_bytes(),
+        ));
+    }
+    pdf_from_objects(&objects)
+}
+
+/// Each form is read once however often it is drawn, and a page whose forms
+/// multiply into more images than any page holds is a limit, not a walk
+/// without end.
+#[test]
+fn a_form_drawn_many_times_is_read_once_and_the_walk_is_bounded() {
+    let mut editor = open_editor_from_bytes(&fanned_forms(6, 6), "form_images");
+    crate::editor::FORM_READS.with(|reads| reads.set(0));
+    assert_eq!(editor.get_page_image_placements(0).unwrap().len(), 6 * 6 * 6 * 6 * 6);
+    assert_eq!(crate::editor::FORM_READS.with(|reads| reads.get()), 6);
+
+    let mut editor = open_editor_from_bytes(&fanned_forms(8, 10), "form_images");
+    let refused = editor.get_page_image_placements(0);
+    assert!(matches!(refused, Err(crate::error::Error::ResourceLimit(_))), "{:?}", refused.map(|p| p.len()));
+    let reduced = crate::host::images::inventory::document_images(
+        editor.source(),
+        &[0],
+        &crate::cancel::CancelCheck::none(),
+    );
+    assert!(matches!(reduced, Err(crate::error::Error::ResourceLimit(_))), "{:?}", reduced.map(|e| e.len()));
+}
+
 /// A redaction that rewrote the form leaves nothing to copy it from: the save
 /// refuses, and never draws the source's form again.
 #[test]

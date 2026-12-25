@@ -15,6 +15,10 @@ use crate::document::PdfDocument;
 use crate::error::Result;
 use crate::object::{Object, ObjectRef};
 
+/// The most images, or forms entered, a walk of one page takes: forms that
+/// draw each other many times over multiply past any real page.
+pub(crate) const MAX_PLACEMENTS: usize = 100_000;
+
 /// One painted image XObject and every place it is drawn.
 pub struct Entry {
     /// The image XObject.

@@ -18,9 +18,16 @@ use crate::content::operators::Operator;
 use crate::document::PdfDocument;
 use crate::error::{Error, Result};
 use crate::host::content::{InlineImages, Mode, Operators};
-use crate::host::images::inventory::{inherited_resources, xobject_dict};
+use crate::host::images::inventory::{inherited_resources, xobject_dict, MAX_PLACEMENTS};
 use crate::object::{Object, ObjectRef};
 use std::collections::HashMap;
+use std::rc::Rc;
+
+#[cfg(test)]
+thread_local! {
+    /// The forms the walk has read on this thread.
+    pub(crate) static FORM_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// The deepest chain of forms a page's images are looked for in.
 const MAX_DEPTH: usize = 8;
@@ -79,22 +86,29 @@ fn walk_edited(source: &PdfDocument, page_index: usize, staged: Staged<'_>) -> R
         Some(editor) => editor.page_resources_staged(&editor.staged_page(page_index)?, page_ref)?,
         None => inherited_resources(source, page_ref)?.unwrap_or_default(),
     };
-    let mut out = Walk::default();
-    let (mut path, mut open) = (Vec::new(), Vec::new());
+    let resources = Rc::new(resources);
     let operators = match staged.editor {
         Some(editor) => editor.staged_page_operators(page_index)?,
         None => source.page_operators(page_index)?,
     };
-    match staged.page {
+    let page = match staged.page {
         Some(mods) => {
             let mut content = Vec::new();
             DocumentEditor::write_image_mods_content(operators, mods, &mut content)?;
-            let operators = Operators::new(content.as_slice(), Mode::Full);
-            walk_content(source, operators, IDENTITY, &resources, staged, &mut path, &mut open, &mut out)?;
+            draws(source, Operators::new(content.as_slice(), Mode::Full), &resources, None)?
         },
-        None => walk_content(source, operators, IDENTITY, &resources, staged, &mut path, &mut open, &mut out)?,
-    }
-    Ok(out)
+        None => draws(source, operators, &resources, None)?,
+    };
+    let mut walker = Walker {
+        source,
+        staged,
+        read: HashMap::new(),
+        imaged: HashMap::new(),
+        looked: 0,
+        out: Walk::default(),
+    };
+    walker.enter(&page, IDENTITY, &mut Vec::new(), &mut Vec::new())?;
+    Ok(walker.out)
 }
 
 /// The content of the form `form`, whose space sits at `ctm` in page space,
@@ -155,19 +169,38 @@ fn form_matrix(source: &PdfDocument, dict: &HashMap<String, Object>) -> M {
     }
 }
 
-fn walk_content(
+/// A form and whose `/Resources` its content is read with: its own, or an
+/// ancestor's (`None` for the page's).
+type FormKey = (ObjectRef, Option<ObjectRef>);
+
+/// One `Do` of a content that draws an image or a form, with the transform in
+/// force at it in the content's own space.
+enum Draw {
+    Image {
+        name: String,
+        matrix: M,
+    },
+    Form {
+        name: String,
+        key: FormKey,
+        /// The form's `/Matrix` composed with the transform at its `Do`.
+        matrix: M,
+        resources: Rc<HashMap<String, Object>>,
+    },
+}
+
+/// The `Do`s of a content that draw an image or a form.
+fn draws(
     source: &PdfDocument,
     operators: impl Iterator<Item = Result<Operator>>,
-    outer: M,
-    resources: &HashMap<String, Object>,
-    staged: Staged<'_>,
-    path: &mut Vec<String>,
-    open: &mut Vec<ObjectRef>,
-    out: &mut Walk,
-) -> Result<()> {
+    resources: &Rc<HashMap<String, Object>>,
+    owner: Option<ObjectRef>,
+) -> Result<Vec<Draw>> {
+    let xobjects = resources.get("XObject").and_then(|x| xobject_dict(source, x)).unwrap_or_default();
     let mut stride = crate::cancel::Stride::job();
-    let mut ctm = outer;
+    let mut ctm = IDENTITY;
     let mut saved: Vec<M> = Vec::new();
+    let mut out = Vec::new();
     for op in operators {
         stride.tick()?;
         match op? {
@@ -179,10 +212,7 @@ fn walk_content(
             },
             Operator::Cm { a, b, c, d, e, f } => ctm = mul([a, b, c, d, e, f], ctm),
             Operator::Do { name } => {
-                let Some(entry) = resources.get("XObject").and_then(|x| xobject_dict(source, x)) else {
-                    continue;
-                };
-                let Some(target) = entry.get(&name) else {
+                let Some(target) = xobjects.get(&name) else {
                     continue;
                 };
                 let Ok(object) = source.resolve_object(target) else {
@@ -192,51 +222,21 @@ fn walk_content(
                     continue;
                 };
                 match dict.get("Subtype").and_then(Object::as_name) {
-                    Some("Image") => {
-                        out.placements.push(Placement { path: path.clone(), name, matrix: ctm });
-                    },
+                    Some("Image") => out.push(Draw::Image { name, matrix: ctm }),
                     Some("Form") => {
                         let Some(form) = target.as_reference() else {
                             continue;
                         };
-                        if path.len() >= MAX_DEPTH || open.contains(&form) {
-                            continue;
-                        }
-                        let form_ctm = mul(form_matrix(source, dict), ctm);
                         let own = dict
                             .get("Resources")
                             .and_then(|r| source.resolve_object(r).ok())
-                            .and_then(|r| r.as_dict().cloned())
-                            .unwrap_or_else(|| resources.clone());
-                        let mut at = path.clone();
-                        at.push(name.clone());
-                        // A copy is written once, against the transform
-                        // of the first draw of its path.
-                        let first = out
-                            .forms
-                            .entry(at.clone())
-                            .or_insert_with(|| FormEntry {
-                                form,
-                                ctm: form_ctm,
-                                resources: own.clone(),
-                            })
-                            .ctm;
-                        path.push(name);
-                        open.push(form);
-                        let walked = match staged.forms.and_then(|forms| forms.get(&at)) {
-                            Some(mods) => {
-                                let content = moved_form_content(source, form, first, mods, &at)?;
-                                let inner = Operators::new(content.as_slice(), Mode::Full);
-                                walk_content(source, inner, form_ctm, &own, staged, path, open, out)
-                            },
-                            None => {
-                                let inner = source.form_operators(form)?;
-                                walk_content(source, inner, form_ctm, &own, staged, path, open, out)
-                            },
+                            .and_then(|r| r.as_dict().cloned());
+                        let (owner, resources) = match own {
+                            Some(own) => (Some(form), Rc::new(own)),
+                            None => (owner, Rc::clone(resources)),
                         };
-                        open.pop();
-                        path.pop();
-                        walked?;
+                        let matrix = mul(form_matrix(source, dict), ctm);
+                        out.push(Draw::Form { name, key: (form, owner), matrix, resources });
                     },
                     _ => {},
                 }
@@ -244,7 +244,136 @@ fn walk_content(
             _ => {},
         }
     }
-    Ok(())
+    Ok(out)
+}
+
+/// The walk of one page's forms: each form's content is read once, however
+/// often it is drawn, and only forms that lead to an image are entered.
+struct Walker<'a, 's> {
+    source: &'a PdfDocument,
+    staged: Staged<'s>,
+    read: HashMap<FormKey, Rc<Vec<Draw>>>,
+    /// Whether a form, entered at a depth, leads to an image.
+    imaged: HashMap<(FormKey, usize), bool>,
+    looked: usize,
+    out: Walk,
+}
+
+impl Walker<'_, '_> {
+    fn read(&mut self, key: FormKey, resources: &Rc<HashMap<String, Object>>) -> Result<Rc<Vec<Draw>>> {
+        if let Some(draws) = self.read.get(&key) {
+            return Ok(Rc::clone(draws));
+        }
+        #[cfg(test)]
+        FORM_READS.with(|reads| reads.set(reads.get() + 1));
+        let operators = self.source.form_operators(key.0)?;
+        let draws = Rc::new(draws(self.source, operators, resources, key.1)?);
+        self.read.insert(key, Rc::clone(&draws));
+        Ok(draws)
+    }
+
+    /// Whether the form `key`, entered below the forms in `open`, leads to an
+    /// image; the second value says that a cycle cut the look short.
+    fn leads_to_image(
+        &mut self,
+        key: FormKey,
+        resources: &Rc<HashMap<String, Object>>,
+        open: &mut Vec<ObjectRef>,
+    ) -> Result<(bool, bool)> {
+        if let Some(&known) = self.imaged.get(&(key, open.len())) {
+            return Ok((known, false));
+        }
+        self.looked += 1;
+        if self.looked > MAX_PLACEMENTS {
+            return Err(too_many());
+        }
+        let mut cut = false;
+        let mut found = false;
+        let draws = self.read(key, resources)?;
+        open.push(key.0);
+        for draw in draws.iter() {
+            match draw {
+                Draw::Image { .. } => found = true,
+                Draw::Form { key, resources, .. } => {
+                    if open.contains(&key.0) {
+                        cut = true;
+                    } else if open.len() < MAX_DEPTH {
+                        let (below, short) = self.leads_to_image(*key, resources, open)?;
+                        found |= below;
+                        cut |= short;
+                    }
+                },
+            }
+            if found {
+                break;
+            }
+        }
+        open.pop();
+        if found || !cut {
+            self.imaged.insert((key, open.len()), found);
+        }
+        Ok((found, cut))
+    }
+
+    fn enter(&mut self, list: &[Draw], ctm: M, path: &mut Vec<String>, open: &mut Vec<ObjectRef>) -> Result<()> {
+        let mut stride = crate::cancel::Stride::job();
+        for draw in list {
+            stride.tick()?;
+            match draw {
+                Draw::Image { name, matrix } => {
+                    if self.out.placements.len() >= MAX_PLACEMENTS {
+                        return Err(too_many());
+                    }
+                    let matrix = mul(*matrix, ctm);
+                    self.out.placements.push(Placement { path: path.clone(), name: name.clone(), matrix });
+                },
+                Draw::Form { name, key, matrix, resources } => {
+                    let form = key.0;
+                    if path.len() >= MAX_DEPTH || open.contains(&form) {
+                        continue;
+                    }
+                    let form_ctm = mul(*matrix, ctm);
+                    let mut at = path.clone();
+                    at.push(name.clone());
+                    let moved = self.staged.forms.and_then(|forms| forms.get(&at));
+                    if moved.is_none() && !self.leads_to_image(*key, resources, open)?.0 {
+                        continue;
+                    }
+                    // A copy is written once, against the transform of the
+                    // first draw of its path.
+                    let first = self
+                        .out
+                        .forms
+                        .entry(at.clone())
+                        .or_insert_with(|| FormEntry {
+                            form,
+                            ctm: form_ctm,
+                            resources: (**resources).clone(),
+                        })
+                        .ctm;
+                    let inner = match moved {
+                        Some(mods) => {
+                            let content = moved_form_content(self.source, form, first, mods, &at)?;
+                            let operators = Operators::new(content.as_slice(), Mode::Full);
+                            Rc::new(draws(self.source, operators, resources, key.1)?)
+                        },
+                        None => self.read(*key, resources)?,
+                    };
+                    path.push(name.clone());
+                    open.push(form);
+                    let entered = self.enter(&inner, form_ctm, path, open);
+                    open.pop();
+                    path.pop();
+                    entered?;
+                },
+            }
+        }
+        Ok(())
+    }
+}
+
+fn too_many() -> Error {
+    crate::host::images::limit(format!("a page draws more than {MAX_PLACEMENTS} images through its forms"))
 }
 
 /// An image a page draws, with the forms it is drawn through.
