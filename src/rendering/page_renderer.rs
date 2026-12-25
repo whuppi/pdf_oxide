@@ -2727,6 +2727,7 @@ impl PageRenderer {
                                     doc,
                                     page_num,
                                     resources,
+                                    clip_stack.last().and_then(|c| c.as_ref()),
                                 )?
                             } else {
                                 self.text_rasterizer.measure_text(
@@ -2920,6 +2921,7 @@ impl PageRenderer {
                                     doc,
                                     page_num,
                                     resources,
+                                    clip_stack.last().and_then(|c| c.as_ref()),
                                 )?
                             } else {
                                 self.text_rasterizer.measure_text(
@@ -3100,6 +3102,7 @@ impl PageRenderer {
                                     doc,
                                     page_num,
                                     resources,
+                                    clip_stack.last().and_then(|c| c.as_ref()),
                                 )?
                             } else {
                                 self.text_rasterizer.measure_tj_array(
@@ -3296,6 +3299,7 @@ impl PageRenderer {
                                     doc,
                                     page_num,
                                     resources,
+                                    clip_stack.last().and_then(|c| c.as_ref()),
                                 )?
                             } else {
                                 self.text_rasterizer.measure_text(
@@ -3911,6 +3915,7 @@ impl PageRenderer {
         doc: &PdfDocument,
         page_num: usize,
         resources: &Object,
+        clip: Option<&tiny_skia::Mask>,
     ) -> Result<f32> {
         use crate::content::operators::TextElement;
         // A local graphics-state copy tracks the cursor across elements; the
@@ -3928,6 +3933,7 @@ impl PageRenderer {
                         doc,
                         page_num,
                         resources,
+                        clip,
                     )?;
                     gs_local.advance_text_matrix(adv);
                     total += adv;
@@ -3956,6 +3962,7 @@ impl PageRenderer {
         doc: &PdfDocument,
         page_num: usize,
         resources: &Object,
+        clip: Option<&tiny_skia::Mask>,
     ) -> Result<f32> {
         let font_name = match gs.font_name.as_deref() {
             Some(n) => n,
@@ -4019,6 +4026,10 @@ impl PageRenderer {
         let saved_color_spaces = self.color_spaces.clone();
         let _ = self.load_resources(doc, &font_resources);
 
+        // The state's soft mask applies to what the show paints.
+        let smask_snap = self.smask_snapshot(pixmap, gs);
+        let smask_spot_snap = self.smask_spot_snapshot(gs);
+
         let mut x_cursor = 0.0f32;
         for &code in text {
             // ── pdf_manipulator patch: a Type 3 width is in glyph space ──
@@ -4045,7 +4056,8 @@ impl PageRenderer {
                                 doc,
                                 page_num,
                                 &font_resources,
-                                gs.fill_color_rgb,
+                                clip,
+                                gs,
                             );
                         }
                     }
@@ -4060,6 +4072,18 @@ impl PageRenderer {
 
         self.fonts = saved_fonts;
         self.color_spaces = saved_color_spaces;
+        if let Some(snap) = smask_snap {
+            self.apply_smask_after_paint(
+                pixmap,
+                &snap,
+                smask_spot_snap.as_deref(),
+                gs,
+                doc,
+                page_num,
+                resources,
+                base_transform,
+            )?;
+        }
         Ok(string_advance)
     }
 
@@ -4078,7 +4102,10 @@ impl PageRenderer {
         doc: &PdfDocument,
         page_num: usize,
         resources: &Object,
-        fill_rgb: (f32, f32, f32),
+        // ── pdf_manipulator patch: a glyph procedure runs in the state of the show ──
+        clip: Option<&tiny_skia::Mask>,
+        shown: &GraphicsState,
+        // ── end pdf_manipulator patch ──
     ) -> Result<()> {
         if self.type3_depth >= MAX_TYPE3_DEPTH {
             return Ok(());
@@ -4121,7 +4148,7 @@ impl PageRenderer {
         self.type3_depth += 1;
         let prev_lock = self.type3_fill_lock.take();
         if is_d1 {
-            self.type3_fill_lock = Some(fill_rgb);
+            self.type3_fill_lock = Some(shown.fill_color_rgb);
         }
         let result = self.execute_operator_stream(
             pixmap,
@@ -4130,8 +4157,10 @@ impl PageRenderer {
             doc,
             page_num,
             resources,
-            None,
-            None,
+            // ── pdf_manipulator patch: a glyph procedure runs in the state of the show ──
+            clip.cloned(),
+            Some(shown),
+            // ── end pdf_manipulator patch ──
         );
         self.type3_fill_lock = prev_lock;
         self.type3_depth -= 1;

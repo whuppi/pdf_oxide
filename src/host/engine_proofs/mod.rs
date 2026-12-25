@@ -221,5 +221,7 @@ mod odd_dash;
 mod group_composite;
 #[cfg(feature = "rendering")]
 mod type3_advance;
+#[cfg(feature = "rendering")]
+mod type3_state;
 #[cfg(all(feature = "rendering", feature = "pdfa"))]
 mod text_scaling;
