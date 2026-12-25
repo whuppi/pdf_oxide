@@ -217,3 +217,5 @@ mod office_run_faces;
 mod stamp_opacity;
 #[cfg(feature = "rendering")]
 mod odd_dash;
+#[cfg(feature = "rendering")]
+mod group_composite;

@@ -5604,6 +5604,16 @@ impl PageRenderer {
                 is_knockout
             );
 
+            // ── pdf_manipulator patch: the group is painted with the state at its Do ──
+            // The opacity and the blend mode in force here apply to the group's
+            // result (§11.4.5). A group that is not isolated and is painted
+            // with a blend mode is drawn on its own: with no blend mode inside
+            // it that is the same result.
+            let (opacity, blend) = inherited
+                .map_or((1.0, "Normal".to_string()), |g| (g.fill_alpha, g.blend_mode.clone()));
+            let is_isolated = is_isolated || blend != "Normal";
+            // ── end pdf_manipulator patch ──
+
             // Create a separate pixmap for the group
             let mut group_pixmap =
                 // ── pdf_manipulator patch: a pixmap made like the band shows the same part of the page ──
@@ -5704,20 +5714,9 @@ impl PageRenderer {
                 )?;
             }
 
-            if is_isolated {
-                // Composite the isolated group onto the parent using over blending
-                pixmap.draw_pixmap(
-                    0,
-                    0,
-                    group_pixmap.as_ref(),
-                    &tiny_skia::PixmapPaint::default(),
-                    Transform::identity(),
-                    None,
-                );
-            } else {
-                // Non-isolated: the group pixmap IS the result (it started with parent content)
-                pixmap.data_mut().copy_from_slice(group_pixmap.data());
-            }
+            // ── pdf_manipulator patch: the group is painted with the state at its Do ──
+            paint_group(pixmap, group_pixmap, is_isolated, opacity, &blend);
+            // ── end pdf_manipulator patch ──
         } else {
             // Non-group form XObject: render directly, clipped to its /BBox.
             let bbox_clip = intersect_clips(
@@ -11250,6 +11249,41 @@ fn encode_png(pixmap: &Pixmap) -> Result<Vec<u8>> {
         .map_err(|e| Error::InvalidPdf(format!("PNG encoding failed: {}", e)))?;
     Ok(output)
 }
+
+// ── pdf_manipulator patch: a group's result is painted with the state at its Do ──
+/// Paints `group`, a transparency group's result, into its parent `pixmap` at
+/// `opacity` and in `blend`. `group` of an isolated group holds only what the
+/// group drew; of one that is not, the parent under it too, which is then drawn
+/// with the Normal blend mode only.
+fn paint_group(pixmap: &mut Pixmap, mut group: Pixmap, isolated: bool, opacity: f32, blend: &str) {
+    if !isolated {
+        if opacity >= 1.0 {
+            pixmap.data_mut().copy_from_slice(group.data());
+        } else {
+            // The parent and the group with the parent under it, mixed by the
+            // opacity: what the group added, at that strength.
+            for (under, with) in pixmap.data_mut().iter_mut().zip(group.data()) {
+                let mixed = f32::from(*under) + opacity.max(0.0) * (f32::from(*with) - f32::from(*under));
+                *under = mixed.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        return;
+    }
+    if let Some(mode) = crate::rendering::pdf_blend_mode_is_nonseparable(blend) {
+        for byte in group.data_mut() {
+            *byte = (f32::from(*byte) * opacity.clamp(0.0, 1.0)).round() as u8;
+        }
+        crate::rendering::blend_nonsep::compose_in_place(pixmap.data_mut(), group.data(), mode);
+        return;
+    }
+    let paint = tiny_skia::PixmapPaint {
+        opacity: opacity.clamp(0.0, 1.0),
+        blend_mode: crate::rendering::pdf_blend_mode_to_skia(blend),
+        ..tiny_skia::PixmapPaint::default()
+    };
+    pixmap.draw_pixmap(0, 0, group.as_ref(), &paint, Transform::identity(), None);
+}
+// ── end pdf_manipulator patch ──
 
 /// Combine two transformations.
 fn combine_transforms(base: Transform, ctm: &Matrix) -> Transform {
