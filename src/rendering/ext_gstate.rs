@@ -5,7 +5,7 @@
 //! parser in a single module avoids drift between the two renderers and
 //! removes the `pub(crate)` leak that previously crossed module boundaries.
 
-use crate::content::graphics_state::{GraphicsState, SoftMaskForm, SoftMaskSubtype};
+use crate::content::graphics_state::{GraphicsState, Matrix, SoftMaskForm, SoftMaskSubtype};
 use crate::document::PdfDocument;
 use crate::error::Result;
 use crate::object::Object;
@@ -101,7 +101,7 @@ impl ParsedExtGState {
                     gs.smask = None;
                 },
                 SoftMaskValue::Form(f) => {
-                    gs.smask = Some(f.clone());
+                    gs.smask = Some(SoftMaskForm { ctm: gs.ctm, ..f.clone() });
                 },
             }
         }
@@ -290,6 +290,8 @@ pub(crate) fn parse_ext_g_state_inner(
                         subtype,
                         backdrop,
                         transfer,
+                        // Taken from the state when the mask is set.
+                        ctm: Matrix::identity(),
                     }));
                 }
             },

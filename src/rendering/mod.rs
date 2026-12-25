@@ -57,6 +57,8 @@ pub(crate) use text_rasterizer::TextRasterizer;
 // ── pdf_manipulator patch: pages are rastered in bands ──
 pub use band::{render_page_rows, BandPlan, RowSink};
 pub use page_renderer::{ImageFormat, PageRenderer, RenderOptions, RenderedImage};
+#[cfg(test)]
+pub(crate) use page_renderer::mask_group_renders;
 // ── end pdf_manipulator patch ──
 pub use separation_renderer::{render_separation, render_separations, SeparationPlate};
 

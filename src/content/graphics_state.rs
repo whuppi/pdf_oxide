@@ -389,6 +389,9 @@ pub struct SoftMaskForm {
     pub backdrop: Option<Vec<f32>>,
     /// Optional `/TR` transfer function (PDF Function object).
     pub transfer: Option<crate::object::Object>,
+    /// The current transformation matrix at the `gs` that set the mask, which
+    /// places the group on top of its own `/Matrix` (§11.6.5.2).
+    pub ctm: Matrix,
 }
 
 impl GraphicsState {

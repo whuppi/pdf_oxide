@@ -21,6 +21,7 @@ use crate::error::{Error, Result};
 use crate::object::{Object, ObjectRef};
 use crate::rendering::ext_gstate::{parse_ext_g_state_inner, ParsedExtGState};
 // ── pdf_manipulator patch: pages are rastered in bands ──
+use crate::rendering::band;
 use crate::rendering::band::{
     demultiply_in_place, fills_counted, group_depth, BandContext, BandPlan, Window,
 };
@@ -330,6 +331,9 @@ pub struct PageRenderer {
     /// band cannot say of itself, by the mask group and the transform it is
     /// drawn under. Dropped with the page.
     smask_blank: HashMap<(ObjectRef, [u32; 6]), bool>,
+    /// The last soft mask drawn, which every paint under the same mask in the
+    /// same band reads. Dropped with the page.
+    smask_kept: Option<KeptMask>,
     // ── end pdf_manipulator patch ──
 }
 
@@ -389,6 +393,7 @@ impl PageRenderer {
             image_cursors: CursorTable::<ImageCursor>::default(),
             stencil_cursors: CursorTable::<StencilCursor>::default(),
             smask_blank: HashMap::new(),
+            smask_kept: None,
             // ── end pdf_manipulator patch ──
         }
     }
@@ -587,6 +592,7 @@ impl PageRenderer {
         self.image_cursors.clear();
         self.stencil_cursors.clear();
         self.smask_blank.clear();
+        self.smask_kept = None;
         // Reset the H3b silent-K=0 warning latch so a new page's first
         // RGB-to-CMYK fallback under a declared-but-unparseable
         // /OutputIntents profile logs once on the new page (instead
@@ -8774,6 +8780,9 @@ impl PageRenderer {
             );
             return Ok(());
         }
+        // ── pdf_manipulator patch: the mask is placed by the matrix at its gs ──
+        let base_transform = combine_transforms(base_transform, &smask.ctm);
+        // ── end pdf_manipulator patch ──
         self.smask_depth += 1;
         let result = self.apply_smask_after_paint_inner(
             pixmap,
@@ -8806,6 +8815,20 @@ impl PageRenderer {
         // For /S /Luminosity the optional /BC backdrop pre-fills with
         // the declared colour; absent /BC the spec default is the
         // colour space's black point (also fills with zeros).
+        // ── pdf_manipulator patch: the paints under one mask draw it once a band ──
+        let key = MaskKey::new(smask, base_transform, band::Window::of(pixmap));
+        if let Some(kept) = self.smask_kept.take() {
+            // A group with no resources of its own reads the caller's, so its
+            // mask holds for those alone.
+            if kept.key == key && kept.inherited.as_ref().map_or(true, |r| r == resources) {
+                if let Some(alpha) = &kept.alpha {
+                    self.apply_mask(pixmap, snapshot, spot_snapshot, alpha);
+                }
+                self.smask_kept = Some(kept);
+                return Ok(());
+            }
+        }
+        // ── end pdf_manipulator patch ──
         let w = pixmap.width();
         let h = pixmap.height();
         // ── pdf_manipulator patch: a pixmap made like the band shows the same part of the page ──
@@ -8901,6 +8924,7 @@ impl PageRenderer {
             .get("Resources")
             .and_then(|r| doc.resolve_object(r).ok())
             .unwrap_or_else(|| resources.clone());
+        let inherited = (!form_dict.contains_key("Resources")).then(|| resources.clone());
 
         // Render the form using the page's base transform: §11.6.5.2
         // mandates the mask be evaluated in the device space in effect
@@ -8935,6 +8959,8 @@ impl PageRenderer {
         // paints something genuinely dark still masks — that is the feature
         // working, and this deliberately does not touch it.
         let backdrop = mask_pixmap.data().to_vec();
+        #[cfg(test)]
+        MASK_GROUP_RENDERS.with(|n| n.set(n.get() + 1));
         let _ = self.render_form_xobject(
             &mut mask_pixmap,
             &form_dict,
@@ -8977,6 +9003,7 @@ impl PageRenderer {
             };
         if blank {
             // ── end pdf_manipulator patch ──
+            self.smask_kept = Some(KeptMask { key, inherited, alpha: None });
             log::debug!(
                 "luminosity soft-mask group painted nothing; discarding the mask \
                  (matches MuPDF/pdfium/poppler/Ghostscript, departs from a literal \
@@ -8996,81 +9023,63 @@ impl PageRenderer {
             .and_then(|tr_obj| doc.resolve_object(tr_obj).ok())
             .and_then(|resolved| parse_transfer_function(doc, &resolved));
 
-        // Apply the mask: pixmap = mask * pixmap + (1 - mask) * snapshot.
-        let mask_data = mask_pixmap.data();
+        // One value a pixel, from the group's alpha or luminosity, through /TR.
+        let alpha: Vec<u16> = mask_pixmap
+            .data()
+            .chunks_exact(4)
+            .map(|px| {
+                let mut m = match smask.subtype {
+                    crate::content::graphics_state::SoftMaskSubtype::Alpha => px[3] as f32 / 255.0,
+                    crate::content::graphics_state::SoftMaskSubtype::Luminosity => {
+                        let (r, g, b) =
+                            (px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0);
+                        0.30 * r + 0.59 * g + 0.11 * b
+                    },
+                };
+                if let Some(ref tf) = transfer {
+                    m = tf.eval(m).clamp(0.0, 1.0);
+                }
+                (m * f32::from(u16::MAX)).round().clamp(0.0, f32::from(u16::MAX)) as u16
+            })
+            .collect();
+        self.apply_mask(pixmap, snapshot, spot_snapshot, &alpha);
+        self.smask_kept = Some(KeptMask { key, inherited, alpha: Some(alpha) });
+        Ok(())
+    }
+
+    /// Mixes what was painted with what was there before by the mask `alpha`,
+    /// `pixmap = mask * pixmap + (1 - mask) * snapshot`, in the colour
+    /// channels and every spot lane alike (§11.3.3, §11.7.3).
+    fn apply_mask(
+        &mut self,
+        pixmap: &mut Pixmap,
+        snapshot: &[u8],
+        spot_snapshot: Option<&[u8]>,
+        alpha: &[u16],
+    ) {
         let dest = pixmap.data_mut();
-        debug_assert_eq!(mask_data.len(), dest.len());
+        debug_assert_eq!(alpha.len() * 4, dest.len());
         debug_assert_eq!(snapshot.len(), dest.len());
-
-        // §11.3.3 + §11.7.3: the SMask alpha is a single shape/opacity
-        // value per pixel that applies to BOTH process and spot colour
-        // components. Compute the per-pixel mask alpha once, then
-        // attenuate the visible pixmap (RGB+α) AND, when the sidecar
-        // is allocated, every spot lane against its pre-mirror
-        // snapshot.
-        let pixel_count = dest.len() / 4;
-        let mut mask_alpha: Vec<f32> = Vec::with_capacity(pixel_count);
-        for px in 0..pixel_count {
+        let mix = |mask: u16, painted: u8, before: u8| {
+            let m = f32::from(mask) / f32::from(u16::MAX);
+            (m * f32::from(painted) + (1.0 - m) * f32::from(before)).clamp(0.0, 255.0).round() as u8
+        };
+        for (px, &m) in alpha.iter().enumerate() {
             let off = px * 4;
-            let mut m = match smask.subtype {
-                crate::content::graphics_state::SoftMaskSubtype::Alpha => {
-                    mask_data[off + 3] as f32 / 255.0
-                },
-                crate::content::graphics_state::SoftMaskSubtype::Luminosity => {
-                    let r = mask_data[off] as f32 / 255.0;
-                    let g = mask_data[off + 1] as f32 / 255.0;
-                    let b = mask_data[off + 2] as f32 / 255.0;
-                    0.30 * r + 0.59 * g + 0.11 * b
-                },
-            };
-
-            if let Some(ref tf) = transfer {
-                m = tf.eval(m).clamp(0.0, 1.0);
-            }
-            mask_alpha.push(m);
-
-            let inv_m = 1.0 - m;
             for c in 0..4 {
-                let painted = dest[off + c] as f32;
-                let backed = snapshot[off + c] as f32;
-                let blended = m * painted + inv_m * backed;
-                dest[off + c] = blended.clamp(0.0, 255.0).round() as u8;
+                dest[off + c] = mix(m, dest[off + c], snapshot[off + c]);
             }
         }
-
-        // Spot lanes: apply the same SMask alpha attenuation to every
-        // spot plane against its pre-mirror snapshot. Per §11.7.3, the
-        // soft mask's alpha modulates the spot lane the same way it
-        // modulates process channels — a single (shape, opacity) per
-        // pixel applies to every lane class. Skipping this step (or
-        // applying the SMask only to the pixmap) leaves the spot lanes
-        // composed at α=1 while the visible pixmap is attenuated, so
-        // the press plate output would over-deposit ink relative to
-        // the visible composite by exactly the SMask attenuation
-        // factor.
         if let (Some(pre_spots), Some(sidecar)) = (spot_snapshot, self.cmyk_sidecar.as_mut()) {
             let spots = sidecar.spots_all_mut();
-            // The snapshot length tracks the page's spot plane count.
-            // If the sidecar's plane count changed mid-paint (it
-            // doesn't — fixed at page setup) the comparison would be
-            // unsafe; debug-assert it stays in sync.
             debug_assert_eq!(spots.len(), pre_spots.len());
-            let plane_size = pixel_count;
-            let plane_count = spots.len() / plane_size;
-            for plane_idx in 0..plane_count {
-                let base = plane_idx * plane_size;
-                for px in 0..plane_size {
-                    let m = mask_alpha[px];
-                    let inv_m = 1.0 - m;
-                    let post = spots[base + px] as f32;
-                    let pre = pre_spots[base + px] as f32;
-                    let blended = m * post + inv_m * pre;
-                    spots[base + px] = blended.clamp(0.0, 255.0).round() as u8;
+            let planes = spots.chunks_exact_mut(alpha.len()).zip(pre_spots.chunks_exact(alpha.len()));
+            for (plane, before) in planes {
+                for ((post, &pre), &m) in plane.iter_mut().zip(before).zip(alpha) {
+                    *post = mix(m, *post, pre);
                 }
             }
         }
-
-        Ok(())
     }
 
     // ── pdf_manipulator patch: whether a mask group paints nothing is a fact about the page, not the band ──
@@ -11280,6 +11289,59 @@ fn encode_png(pixmap: &Pixmap) -> Result<Vec<u8>> {
         .map_err(|e| Error::InvalidPdf(format!("PNG encoding failed: {}", e)))?;
     Ok(output)
 }
+
+// ── pdf_manipulator patch: the paints under one mask draw it once a band ──
+/// What a soft mask's pixels depend on within a page.
+#[derive(PartialEq)]
+struct MaskKey {
+    form: ObjectRef,
+    subtype: crate::content::graphics_state::SoftMaskSubtype,
+    backdrop: Option<Vec<f32>>,
+    transfer: Option<Object>,
+    transform: [u32; 6],
+    window: band::Window,
+}
+
+impl MaskKey {
+    fn new(
+        mask: &crate::content::graphics_state::SoftMaskForm,
+        transform: Transform,
+        window: band::Window,
+    ) -> Self {
+        let Transform { sx, kx, ky, sy, tx, ty } = transform;
+        Self {
+            form: mask.form_ref,
+            subtype: mask.subtype,
+            backdrop: mask.backdrop.clone(),
+            transfer: mask.transfer.clone(),
+            transform: [sx, kx, tx, ky, sy, ty].map(f32::to_bits),
+            window,
+        }
+    }
+}
+
+/// A drawn mask: one value a pixel of the band, or none when the group paints
+/// nothing on the page.
+struct KeptMask {
+    key: MaskKey,
+    /// The caller's resources, when the group has none of its own.
+    inherited: Option<Object>,
+    alpha: Option<Vec<u16>>,
+}
+// ── end pdf_manipulator patch ──
+
+// ── pdf_manipulator patch: a proof counts the mask groups it draws ──
+#[cfg(test)]
+thread_local! {
+    static MASK_GROUP_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many soft-mask groups this thread has drawn.
+#[cfg(test)]
+pub(crate) fn mask_group_renders() -> usize {
+    MASK_GROUP_RENDERS.with(std::cell::Cell::get)
+}
+// ── end pdf_manipulator patch ──
 
 // ── pdf_manipulator patch: a group's result is painted with the state at its Do ──
 /// Paints `group`, a transparency group's result, into its parent `pixmap` at
