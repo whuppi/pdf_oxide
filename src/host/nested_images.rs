@@ -18,7 +18,7 @@ use crate::content::operators::Operator;
 use crate::document::PdfDocument;
 use crate::error::{Error, Result};
 use crate::host::content::{InlineImages, Mode, Operators};
-use crate::host::images::inventory::{inherited_resources, xobject_dict, MAX_PLACEMENTS};
+use crate::host::images::inventory::{inherited_resources, too_many_draws, xobject_dict, MAX_DRAWS_IN_FORMS};
 use crate::object::{Object, ObjectRef};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -105,6 +105,7 @@ fn walk_edited(source: &PdfDocument, page_index: usize, staged: Staged<'_>) -> R
         read: HashMap::new(),
         imaged: HashMap::new(),
         looked: 0,
+        inner: 0,
         out: Walk::default(),
     };
     walker.enter(&page, IDENTITY, &mut Vec::new(), &mut Vec::new())?;
@@ -256,6 +257,8 @@ struct Walker<'a, 's> {
     /// Whether a form, entered at a depth, leads to an image.
     imaged: HashMap<(FormKey, usize), bool>,
     looked: usize,
+    /// The draws made inside forms so far.
+    inner: usize,
     out: Walk,
 }
 
@@ -284,8 +287,8 @@ impl Walker<'_, '_> {
             return Ok((known, false));
         }
         self.looked += 1;
-        if self.looked > MAX_PLACEMENTS {
-            return Err(too_many());
+        if self.looked > MAX_DRAWS_IN_FORMS {
+            return Err(too_many_draws());
         }
         let mut cut = false;
         let mut found = false;
@@ -319,11 +322,14 @@ impl Walker<'_, '_> {
         let mut stride = crate::cancel::Stride::job();
         for draw in list {
             stride.tick()?;
+            if !path.is_empty() {
+                self.inner += 1;
+                if self.inner > MAX_DRAWS_IN_FORMS {
+                    return Err(too_many_draws());
+                }
+            }
             match draw {
                 Draw::Image { name, matrix } => {
-                    if self.out.placements.len() >= MAX_PLACEMENTS {
-                        return Err(too_many());
-                    }
                     let matrix = mul(*matrix, ctm);
                     self.out.placements.push(Placement { path: path.clone(), name: name.clone(), matrix });
                 },
@@ -370,10 +376,6 @@ impl Walker<'_, '_> {
         }
         Ok(())
     }
-}
-
-fn too_many() -> Error {
-    crate::host::images::limit(format!("a page draws more than {MAX_PLACEMENTS} images through its forms"))
 }
 
 /// An image a page draws, with the forms it is drawn through.

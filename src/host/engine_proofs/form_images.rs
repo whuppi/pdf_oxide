@@ -384,6 +384,31 @@ fn a_form_drawn_many_times_is_read_once_and_the_walk_is_bounded() {
     assert!(matches!(reduced, Err(crate::error::Error::ResourceLimit(_))), "{:?}", reduced.map(|e| e.len()));
 }
 
+/// Only draws made inside forms count: a page whose own content draws an image
+/// more times than the limit still lists them all.
+#[test]
+fn draws_written_on_the_page_are_not_counted() {
+    let many = crate::host::images::inventory::MAX_DRAWS_IN_FORMS + 1;
+    let pdf = pdf_from_objects(&[
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec(),
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_vec(),
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] \
+          /Resources << /XObject << /C 5 0 R >> >> /Contents 4 0 R >>\nendobj\n"
+            .to_vec(),
+        stream_object(4, "", "/C Do ".repeat(many).as_bytes()),
+        stream_object(5, "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", &[128]),
+    ]);
+    let mut editor = open_editor_from_bytes(&pdf, "form_images");
+    assert_eq!(editor.get_page_image_placements(0).unwrap().len(), many);
+    let entries = crate::host::images::inventory::document_images(
+        editor.source(),
+        &[0],
+        &crate::cancel::CancelCheck::none(),
+    )
+    .unwrap();
+    assert_eq!(entries[0].placements.len(), many);
+}
+
 /// A redaction that rewrote the form leaves nothing to copy it from: the save
 /// refuses, and never draws the source's form again.
 #[test]

@@ -65,7 +65,9 @@ const EOI: u8 = 0xD9;
 
 /// The most scans a progressive frame may hold. A decoder is opened for each
 /// and reads the stream up to it, so a file of many scans costs their number
-/// times its size; an encoder writes about ten.
+/// times its size; an encoder writes about ten. libjpeg-turbo sets no limit of
+/// its own (`TJPARAM_SCANLIMIT` defaults to none), and its decompression fuzzer
+/// sets 50 and 100.
 const MAX_PROGRESSIVE_SCANS: usize = 256;
 
 fn refuse(why: &str) -> Error {

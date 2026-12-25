@@ -25511,7 +25511,7 @@ impl PdfDocument {
         let mut paint_order: usize = 0;
         let mut xobject_stack: Vec<crate::object::ObjectRef> = Vec::new();
         // ── pdf_manipulator patch: forms that draw each other many times over are a limit ──
-        let mut forms_entered = 0usize;
+        let mut draws_in_forms = 0usize;
         // ── end pdf_manipulator patch ──
 
         // ── pdf_manipulator patch: a cancel stops the page's operators within a stride ──
@@ -25552,7 +25552,7 @@ impl PdfDocument {
                             ctm,
                             &mut paint_order,
                             &mut xobject_stack,
-                            &mut forms_entered,
+                            &mut draws_in_forms,
                         ) {
                             Ok(mut more) => handles.append(&mut more),
                             Err(e @ Error::ResourceLimit(_)) => return Err(e),
@@ -25594,15 +25594,9 @@ impl PdfDocument {
         ctm: crate::content::Matrix,
         paint_order: &mut usize,
         xobject_stack: &mut Vec<crate::object::ObjectRef>,
-        forms_entered: &mut usize,
+        draws_in_forms: &mut usize,
     ) -> Result<Vec<crate::extractors::images::PdfImageHandle<'s>>> {
         use crate::extractors::images::image_handle_from_xobject;
-        // ── pdf_manipulator patch: forms that draw each other many times over are a limit ──
-        let most = crate::host::images::inventory::MAX_PLACEMENTS;
-        if *paint_order > most || *forms_entered > most {
-            return Err(crate::host::images::limit(format!("a page draws more than {most} images or forms")));
-        }
-        // ── end pdf_manipulator patch ──
 
         let xobject_ref_obj = match xobject_dict.get(name) {
             Some(o) => o,
@@ -25648,7 +25642,6 @@ impl PdfDocument {
             },
             "Form" => {
                 if let (Some(ref_obj), Some(parent_res)) = (xobject_ref_opt, resources) {
-                    *forms_entered += 1;
                     self.collect_image_handles_from_form_xobject(
                         ref_obj,
                         &xobject,
@@ -25656,7 +25649,7 @@ impl PdfDocument {
                         ctm,
                         paint_order,
                         xobject_stack,
-                        forms_entered,
+                        draws_in_forms,
                     )
                 } else {
                     Ok(Vec::new())
@@ -25689,7 +25682,7 @@ impl PdfDocument {
         parent_ctm: crate::content::Matrix,
         paint_order: &mut usize,
         xobject_stack: &mut Vec<crate::object::ObjectRef>,
-        forms_entered: &mut usize,
+        draws_in_forms: &mut usize,
     ) -> Result<Vec<crate::extractors::images::PdfImageHandle<'s>>> {
         use crate::content::Operator;
         use crate::extractors::images::image_handle_from_inline;
@@ -25795,7 +25788,12 @@ impl PdfDocument {
                             .last()
                             .copied()
                             .unwrap_or_else(crate::content::Matrix::identity);
-                        // ── pdf_manipulator patch: a limit is the page's error ──
+                        // ── pdf_manipulator patch: draws inside forms are bounded, and a limit is the page's error ──
+                        *draws_in_forms += 1;
+                        if *draws_in_forms > crate::host::images::inventory::MAX_DRAWS_IN_FORMS {
+                            xobject_stack.pop();
+                            return Err(crate::host::images::inventory::too_many_draws());
+                        }
                         match self.collect_handles_from_do(
                             &name,
                             xobj_d,
@@ -25803,7 +25801,7 @@ impl PdfDocument {
                             current_ctm,
                             paint_order,
                             xobject_stack,
-                            forms_entered,
+                            draws_in_forms,
                         ) {
                             Ok(mut more) => handles.append(&mut more),
                             Err(e @ Error::ResourceLimit(_)) => {
