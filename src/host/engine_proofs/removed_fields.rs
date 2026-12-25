@@ -180,6 +180,7 @@ fn a_group_that_loses_its_only_field_goes_with_it() {
     assert!(!holds(&bytes, "Group[0]"), "the empty group stays in the form");
 }
 
+/// A form that loses every field is gone from the saved bytes, not left empty.
 #[test]
 fn a_form_that_loses_every_field_has_none() {
     let names: Vec<String> = ["f1_01[0]", "f1_02[0]", "Group[0].f1_03[0]", "keep[0]"]
@@ -224,6 +225,7 @@ fn a_removed_field_is_not_drawn_by_a_flatten() {
     assert!(fields(&document).is_empty(), "{:?}", fields(&document));
 }
 
+/// A flatten of another page leaves no widget of the removed field in the saved objects.
 #[test]
 fn a_removed_field_is_gone_beside_a_flatten_of_another_page() {
     let mut editor = editor();
@@ -234,6 +236,7 @@ fn a_removed_field_is_gone_beside_a_flatten_of_another_page() {
     assert_eq!(widgets(&document, 1), 0, "the removed field's widget is still on its page");
 }
 
+/// The saved objects hold the stamp staged on the page and no widget of the removed field.
 #[test]
 fn a_stamp_staged_on_the_page_stays_beside_a_removed_field() {
     let image = image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 20, 20, 255]));

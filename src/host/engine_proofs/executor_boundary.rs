@@ -32,6 +32,7 @@ unsafe extern "C" fn dart_shutting_down(_port: i64, message: *mut DartCObject) -
     false
 }
 
+/// No Dart battery can hold the VM mid-shutdown or read the thread's heap figure.
 #[test]
 fn a_response_posted_while_dart_shuts_down_is_freed_once() {
     unsafe { allo_isolate::store_dart_post_cobject(dart_shutting_down) };

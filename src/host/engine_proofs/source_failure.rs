@@ -79,9 +79,9 @@ fn a_failed_read_of_the_xref_ends_the_open_without_a_rebuild() {
     );
 }
 
+#[cfg(feature = "rendering")]
 /// A job whose source failed asks the host for nothing more, a face it has not
 /// read yet among them.
-#[cfg(feature = "rendering")]
 #[test]
 fn a_job_that_failed_reads_no_face() {
     super::own_process::alone(module_path!(), "a_job_that_failed_reads_no_face", || {

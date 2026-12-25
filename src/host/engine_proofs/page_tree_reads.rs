@@ -115,6 +115,7 @@ fn conversion_loads(pages: usize) -> usize {
 }
 
 #[cfg(all(feature = "pdfa", feature = "rendering"))]
+/// The same: only the count of objects read grows with the pages.
 #[test]
 fn a_conversion_reads_objects_in_proportion_to_its_pages() {
     let (small, large) = (conversion_loads(200), conversion_loads(400));
