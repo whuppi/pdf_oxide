@@ -395,3 +395,27 @@ fn a_blank_glyph_without_a_box_refuses_no_page() {
         assert_left(space, &source, &[0], &["SECRETGLYPH"], &["PUBLICGLYPH"]);
     }
 }
+
+/// A template is a page no page tree holds. The redaction works on the pages
+/// of the tree, so a copy of the content in one stays, and the report says that
+/// the document has such a page.
+#[test]
+fn a_hidden_page_keeps_its_copy_and_the_report_says_so() {
+    let copy = "BT /F1 12 Tf 1 0 0 1 20 150 Tm (SECRETCOPY) Tj ET";
+    let template = "<< /Type /Template /MediaBox [0 0 300 300] /Contents 8 0 R /Resources << /Font << /F1 5 0 R >> >> >>";
+    let extra = || vec![obj(7, template), stream(8, copy.as_bytes()), obj(9, "<< /Names [(t) 7 0 R] >>")];
+    for (case, names, hidden) in [
+        ("a template", "/Names << /Templates << /Names [(t) 7 0 R] >> >>", true),
+        ("below a node", "/Names << /Templates << /Kids [9 0 R] >> >>", true),
+        ("a named page of no tree", "/Names << /Pages << /Names [(t) 7 0 R] >> >>", true),
+        ("a named page of the tree", "/Names << /Pages << /Names [(t) 3 0 R] >> >>", false),
+        ("no names", "", false),
+    ] {
+        let source = pages(names, "", &[(FONT, TEXT)], extra());
+        let mut editor = open_editor_from_bytes(&source, "redact_leftovers");
+        editor.add_redaction(0, BOX, Some(RED)).unwrap();
+        let report = editor.apply_redactions_destructive(Default::default()).unwrap();
+        assert_eq!(report.has_hidden_pages, hidden, "{case}");
+        assert_eq!(contains(&save(&mut editor, true), b"SECRETCOPY"), hidden, "{case}");
+    }
+}

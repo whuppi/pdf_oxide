@@ -93,6 +93,9 @@ pub struct RedactionReport {
     pub has_attachments: bool,
     /// A form field that is left has a text value.
     pub has_form_values: bool,
+    /// The document has a page that is in no page tree: a template that a
+    /// script can show.
+    pub has_hidden_pages: bool,
     // ── end pdf_manipulator patch ──
 }
 

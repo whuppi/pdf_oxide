@@ -22,6 +22,8 @@ pub(super) struct TextElsewhere {
     pub metadata: bool,
     pub attachments: bool,
     pub form_values: bool,
+    /// A page that is in no page tree: a template a script can show.
+    pub hidden_pages: bool,
 }
 
 /// Whether a field's `/V` holds text: a string, or a list with one. The state
@@ -56,7 +58,51 @@ impl DocumentEditor {
                     None => false,
                 },
             form_values: !self.remove_acroform && self.has_field_text(&catalog)?,
+            hidden_pages: self.has_hidden_pages(&catalog)?,
         })
+    }
+
+    /// Whether the document names a page that its page tree does not hold: any
+    /// in `/Names /Templates`, and one in `/Names /Pages` that no reader pages
+    /// to. A redaction works on the pages of the tree, so what such a page
+    /// repeats of them stays.
+    fn has_hidden_pages(&self, catalog: &HashMap<String, Object>) -> Result<bool> {
+        let Some(names) = self.entry(catalog, "Names")? else { return Ok(false) };
+        let Some(names) = names.as_dict() else { return Ok(false) };
+        let mut shown: Option<HashSet<u32>> = None;
+        for (key, hidden) in [("Templates", true), ("Pages", false)] {
+            let mut seen: HashSet<u32> = HashSet::new();
+            let mut stack: Vec<Object> = names.get(key).cloned().into_iter().collect();
+            while let Some(node) = stack.pop() {
+                crate::cancel::poll()?;
+                if node.as_reference().is_some_and(|r| !seen.insert(r.id)) {
+                    continue;
+                }
+                let node = self.staged(&node)?;
+                let Some(node) = node.as_dict() else { continue };
+                if let Some(Object::Array(kids)) = self.entry(node, "Kids")? {
+                    stack.extend(kids);
+                }
+                let Some(Object::Array(pairs)) = self.entry(node, "Names")? else { continue };
+                for page in pairs.chunks(2).filter_map(|pair| pair.get(1)) {
+                    let listed = match page.as_reference() {
+                        Some(_) if hidden => false,
+                        Some(page) => {
+                            if shown.is_none() {
+                                let pages = self.source.all_page_refs()?;
+                                shown = Some(pages.into_iter().map(|page| page.id).collect());
+                            }
+                            shown.as_ref().is_some_and(|shown| shown.contains(&page.id))
+                        },
+                        None => false,
+                    };
+                    if !listed && !matches!(page, Object::Null) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// `object`, a reference followed to its staged edit or its source.

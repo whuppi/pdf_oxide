@@ -13065,6 +13065,7 @@ impl DocumentEditor {
         report.has_metadata = places.metadata;
         report.has_attachments = places.attachments;
         report.has_form_values = places.form_values;
+        report.has_hidden_pages = places.hidden_pages;
         Ok(())
     }
 
