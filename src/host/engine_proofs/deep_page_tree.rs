@@ -69,9 +69,12 @@ fn reads_whole(bytes: Vec<u8>, pages: u32, rewrite: bool) {
         if !rewrite {
             return;
         }
-        let options = crate::rendering::RenderOptions { dpi: 72, ..Default::default() };
-        let drawn = crate::rendering::render_page(&doc, last, &options).expect("renders");
-        assert_eq!((drawn.width, drawn.height), (200, 200));
+        #[cfg(feature = "rendering")]
+        {
+            let options = crate::rendering::RenderOptions { dpi: 72, ..Default::default() };
+            let drawn = crate::rendering::render_page(&doc, last, &options).expect("renders");
+            assert_eq!((drawn.width, drawn.height), (200, 200));
+        }
         let mut editor = DocumentEditor::from_bytes(doc.source_bytes_whole().expect("bytes")).expect("edits");
         let saved = editor.save_to_bytes().expect("rewrites");
         let again = PdfDocument::from_bytes(saved).expect("reopens");
