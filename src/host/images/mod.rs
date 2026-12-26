@@ -29,6 +29,14 @@ pub(crate) fn limit(message: impl Into<String>) -> crate::error::Error {
 /// into memory. The Indexed image decode and the JBIG2 page bitmap both take it.
 pub(crate) const DECODED_IMAGE_LIMIT: usize = 256 * 1024 * 1024;
 
+/// The most scans a progressive frame may hold. A decoder is opened for each
+/// and reads the stream up to it, so a file of many scans costs their number
+/// times its size; an encoder writes about ten. libjpeg-turbo sets no limit of
+/// its own (`TJPARAM_SCANLIMIT` defaults to none), and its decompression fuzzer
+/// sets 50 and 100. Every build takes it: a CMYK JPEG is decoded without
+/// rendering too, when an office export reads the images of a page.
+pub(crate) const MAX_PROGRESSIVE_SCANS: usize = 256;
+
 /// Bytes of rasters a page holds open beside the one it is drawing, and the
 /// most a reduced decode's raster takes to cover its target on both sides.
 pub(crate) const TABLE_BYTES: usize = 4 * 1024 * 1024;

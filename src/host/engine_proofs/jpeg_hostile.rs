@@ -279,13 +279,10 @@ fn a_reduced_decode_covers_the_target_both_ways() {
     assert!(image.width() >= 40 && image.height() >= 6, "{}x{}", image.width(), image.height());
 }
 
-#[cfg(feature = "rendering")]
 /// A four-component file goes to the other decoder, which counts no scans: the
-/// limit holds before it.
-///
-/// With rendering only: without it no op of the engine decodes a JPEG (`render`,
-/// `extractImages`, `reduceImages` and a redaction over an image are refused),
-/// so the limits of the row decoder are not built either.
+/// limit holds before it, on the samples and on the PNG an office export asks
+/// for. No Dart battery can tell the refusal from the decoder's own walk: an
+/// export leaves the image out either way.
 #[test]
 fn a_cmyk_jpeg_of_thousands_of_scans_is_a_limit() {
     let mut jpeg = Vec::new();
@@ -300,8 +297,17 @@ fn a_cmyk_jpeg_of_thousands_of_scans_is_a_limit() {
     many.extend_from_slice(&[0xFF, 0xD9]);
     let got = extracted(&image_document(&many, "/DeviceCMYK", ""));
     assert!(matches!(got, Err(crate::error::Error::ResourceLimit(_))), "{:?}", got.map(|p| p.len()));
-    let raw = crate::extractors::images::decode_cmyk_jpeg_to_raw_cmyk(&many);
-    assert!(matches!(raw, Err(crate::error::Error::ResourceLimit(_))), "{:?}", raw.map(|p| p.len()));
+    // The separations of a render read the samples themselves.
+    #[cfg(feature = "rendering")]
+    {
+        let raw = crate::extractors::images::decode_cmyk_jpeg_to_raw_cmyk(&many);
+        assert!(matches!(raw, Err(crate::error::Error::ResourceLimit(_))), "{:?}", raw.map(|p| p.len()));
+    }
+    let doc = image_document(&many, "/DeviceCMYK", "");
+    let object = doc.load_object(ObjectRef::new(4, 0)).unwrap();
+    let file = crate::extractors::images::extract_image_from_xobject(Some(&doc), &object, None, None).unwrap();
+    let png = file.to_png_bytes();
+    assert!(matches!(png, Err(crate::error::Error::ResourceLimit(_))), "{:?}", png.map(|p| p.len()));
 }
 
 /// An Adobe transform of 1 on four components is read as YCCK, as libjpeg

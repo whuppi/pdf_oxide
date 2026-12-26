@@ -2891,10 +2891,9 @@ fn decode_dct_rows(
 /// decoder walks the whole frame for each and counts none, so they are counted
 /// here before it starts.
 ///
-/// [`MAX_PROGRESSIVE_SCANS`]: crate::host::images::dct::MAX_PROGRESSIVE_SCANS
-#[cfg(feature = "rendering")]
+/// [`MAX_PROGRESSIVE_SCANS`]: crate::host::images::MAX_PROGRESSIVE_SCANS
 fn refuse_many_scans(reader: impl std::io::Read) -> Result<()> {
-    use crate::host::images::dct::MAX_PROGRESSIVE_SCANS as MOST;
+    use crate::host::images::MAX_PROGRESSIVE_SCANS as MOST;
     use std::io::BufRead;
     let mut reader = std::io::BufReader::new(reader);
     let mut scans = 0;
@@ -2918,11 +2917,6 @@ fn refuse_many_scans(reader: impl std::io::Read) -> Result<()> {
         let used = piece.len();
         reader.consume(used);
     }
-}
-
-#[cfg(not(feature = "rendering"))]
-fn refuse_many_scans(_reader: impl std::io::Read) -> Result<()> {
-    Ok(())
 }
 
 /// What a JPEG's headers up to its first scan say about its colour: the frame's
