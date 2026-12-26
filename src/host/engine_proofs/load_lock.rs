@@ -34,8 +34,10 @@ fn file(objects: &[(u32, Vec<u8>)], free: &[u32]) -> Vec<u8> {
     }
     let table = pdf.len();
     pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", highest + 1).as_bytes());
-    for offset in &offsets[1..] {
+    for (id, offset) in offsets.iter().enumerate().skip(1) {
         match offset {
+            // A free object may keep its body: that is what an update leaves.
+            Some(_) if free.contains(&(id as u32)) => pdf.extend_from_slice(b"0000000000 00001 f \n"),
             Some(at) => pdf.extend_from_slice(format!("{at:010} 00000 n \n").as_bytes()),
             None => pdf.extend_from_slice(b"0000000000 00000 f \n"),
         }
@@ -114,6 +116,143 @@ fn a_free_object_of_a_healthy_table_is_null_and_no_stream_is_swept() {
         (both, doc.sweeps.load(Ordering::Relaxed))
     });
     assert_eq!(answered, ((Object::Null, Object::Null), 0));
+}
+
+/// No Dart battery can observe it: it reads one object by its number.
+#[test]
+fn a_free_object_of_a_healthy_table_is_null_though_its_body_is_in_the_file() {
+    let answered = answers(|| {
+        let pdf = file(
+            &[
+                plain(1, "<< /Type /Catalog /Pages 2 0 R /Gone 4 0 R >>"),
+                plain(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+                plain(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>"),
+                plain(4, "<< /Deleted true >>"),
+            ],
+            &[4],
+        );
+        let doc = PdfDocument::from_bytes(pdf).expect("opens");
+        let first = load(&doc, 4);
+        doc.clear_object_cache();
+        (first, load(&doc, 4), doc.sweeps.load(Ordering::Relaxed))
+    });
+    assert_eq!(answered, (Object::Null, Object::Null, 0));
+}
+
+/// No Dart battery can observe it: it tells a rebuilt table from one that read.
+/// The free entry here keeps the offset of the catalog's own body, so only
+/// the mark says the table holds no catalog.
+#[test]
+fn a_root_marked_free_opens_through_the_rebuild() {
+    let answered = answers(|| {
+        let mut pdf = file(
+            &[
+                plain(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+                plain(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+                plain(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>"),
+            ],
+            &[],
+        );
+        let entry = b"0000000009 00000 n \n";
+        let at = pdf.windows(entry.len()).position(|w| w == entry).expect("the catalog's entry");
+        pdf[at + 17] = b'f';
+        let doc = PdfDocument::from_bytes(pdf).expect("opens");
+        (doc.xref_repaired(), doc.page_count().expect("counts"))
+    });
+    assert_eq!(answered, (true, 1));
+}
+
+/// `bodies` in a file with no usable `startxref`, so its table is rebuilt.
+fn torn(bodies: &[String]) -> Vec<u8> {
+    let head = [
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>\nendobj\n",
+    ]
+    .concat();
+    let tail = "trailer\n<< /Size 20 /Root 1 0 R >>\nstartxref\n999999\n%%EOF\n";
+    format!("%PDF-1.7\n{head}{}{tail}", bodies.concat()).into_bytes()
+}
+
+/// Object `id`: an object stream that holds `member` as object `number`.
+fn holding(id: u32, number: u32, member: &str) -> String {
+    let first = format!("{number} 0 ");
+    let data = format!("{first}{member}");
+    format!(
+        "{id} 0 obj\n<< /Type /ObjStm /N 1 /First {} /Length {} >>\nstream\n{data}\nendstream\nendobj\n",
+        first.len(),
+        data.len()
+    )
+}
+
+fn value(object: &Object) -> Option<String> {
+    Some(object.as_dict()?.get("V")?.as_name()?.to_string())
+}
+
+/// No Dart battery can observe it: it empties the cache between two loads.
+#[test]
+fn two_streams_that_hold_a_number_answer_with_the_last_before_and_after_an_eviction() {
+    let answered = answers(|| {
+        let pdf = torn(&[holding(4, 8, "<< /V /Old >>"), holding(5, 8, "<< /V /New >>")]);
+        let doc = PdfDocument::from_bytes(pdf).expect("opens");
+        let first = value(&load(&doc, 8));
+        doc.clear_object_cache();
+        (doc.xref_repaired(), first, value(&load(&doc, 8)))
+    });
+    assert_eq!(answered, (true, Some("New".into()), Some("New".into())));
+}
+
+/// No Dart battery can observe it: it orders the loads.
+#[test]
+fn a_stream_never_replaces_the_object_the_table_names_as_live() {
+    let answered = answers(|| {
+        let pdf = torn(&[
+            holding(4, 7, "<< /V /InStream >>"),
+            "7 0 obj\n<< /V /Live >>\nendobj\n".to_string(),
+        ]);
+        let doc = PdfDocument::from_bytes(pdf).expect("opens");
+        let missing = load(&doc, 15);
+        let first = value(&load(&doc, 7));
+        doc.clear_object_cache();
+        (missing, first, value(&load(&doc, 7)))
+    });
+    assert_eq!(answered, (Object::Null, Some("Live".into()), Some("Live".into())));
+}
+
+/// No Dart battery can observe it: it orders the loads. The header of a
+/// stream numbered 7 stands inside another object's stream data, before the
+/// object 7 the table names.
+#[test]
+fn a_header_inside_a_stream_never_takes_the_place_of_a_live_object() {
+    let answered = answers(|| {
+        let inside = holding(7, 8, "<< /V /Inside >>").replace("endstream\nendobj", "end");
+        let pdf = torn(&[
+            format!("9 0 obj\n<< /Length {} >>\nstream\n\n{inside}\nendstream\nendobj\n", inside.len() + 1),
+            "7 0 obj\n<< /V /Live >>\nendobj\n".to_string(),
+        ]);
+        let doc = PdfDocument::from_bytes(pdf).expect("opens");
+        load(&doc, 15);
+        value(&load(&doc, 7))
+    });
+    assert_eq!(answered, Some("Live".into()));
+}
+
+/// No Dart battery can observe it: it empties the cache between two loads.
+/// The page tree is broken, so the pages are looked for object by object.
+#[test]
+fn a_broken_page_tree_sweeps_nothing_in_a_table_that_read() {
+    let answered = answers(|| {
+        let (mut objects, members) = object_stream(&[(8, "<< /Deleted true >>")], 6);
+        objects.push(plain(1, "<< /Type /Catalog /Pages 2 0 R >>"));
+        objects.push(plain(2, "<< /Type /Pages /Kids [6 0 R] /Count 1 >>"));
+        objects.push(plain(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>"));
+        let doc = PdfDocument::from_bytes(file(&objects, &members)).expect("opens");
+        let page = doc.get_page(0).is_ok();
+        let first = load(&doc, 8);
+        doc.clear_object_cache();
+        (page, first, load(&doc, 8), doc.sweeps.load(Ordering::Relaxed))
+    });
+    assert_eq!(answered, (true, Object::Null, Object::Null, 0));
 }
 
 /// No Dart battery can observe it: it counts the sweeps, which no result shows.

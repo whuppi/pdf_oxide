@@ -478,6 +478,7 @@ impl XmpExtractor {
     ) -> bool {
         // A tree keeps a value as written, so its text is not trimmed here.
         reader.config_mut().trim_text(sink.is_none());
+        reader.config_mut().allow_unmatched_ends = true;
         let mut tree = sink.map(TreeBuilder::new);
 
         // Stack to track element hierarchy
@@ -610,9 +611,15 @@ impl XmpExtractor {
     pub fn parse_xmp(xml: &str) -> Result<Option<XmpMetadata>> {
         // Find the XMP packet boundaries
         let start = xml.find("<x:xmpmeta").or_else(|| xml.find("<rdf:RDF"));
-        let end = xml
+        // ── pdf_manipulator patch: backport of upstream 0.3.81: a closing tag that closes nothing hides no packet ──
+        // The packet's closing tag follows its opening one: one before it
+        // closes nothing here.
+        let after = &xml[start.unwrap_or(0)..];
+        let end = after
             .rfind("</x:xmpmeta>")
-            .or_else(|| xml.rfind("</rdf:RDF>"));
+            .or_else(|| after.rfind("</rdf:RDF>"))
+            .map(|at| start.unwrap_or(0) + at);
+        // ── end pdf_manipulator patch ──
 
         let xmp_content = match (start, end) {
             (Some(s), Some(e)) => {

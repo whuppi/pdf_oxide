@@ -246,3 +246,36 @@ fn test_all_page_refs_walks_inner_nodes_with_matching_count() {
     );
     assert_eq!(doc.page_count().unwrap(), 2);
 }
+
+/// No Dart battery can observe it: it reads each page of a document that is
+/// open, where a battery sees the text of them all. The root says it holds
+/// one page; a node under it and a page beside the node hold three.
+#[test]
+fn a_root_that_counts_too_few_keeps_every_page() {
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 1 >>",
+        "<< /Type /Pages /Parent 2 0 R /Kids [4 0 R 5 0 R] /Count 2 >>",
+        "<< /Type /Page /Parent 3 0 R /MediaBox [0 0 10 10] >>",
+        "<< /Type /Page /Parent 3 0 R /MediaBox [0 0 20 20] >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 30 30] >>",
+    ];
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, body) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+    }
+    let table = pdf.len();
+    pdf.extend_from_slice(b"xref\n0 7\n0000000000 65535 f \n");
+    for at in offsets {
+        pdf.extend_from_slice(format!("{at:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(format!("trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n{table}\n%%EOF\n").as_bytes());
+
+    let doc = crate::document::PdfDocument::from_bytes(pdf).expect("opens");
+    assert_eq!(doc.page_count().expect("counts"), 3);
+    for index in 0..3 {
+        assert!(doc.get_page(index).is_ok(), "page {index}");
+    }
+}

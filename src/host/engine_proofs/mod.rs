@@ -13,6 +13,7 @@ mod alone;
 mod builder_page_fonts;
 mod cancel_job;
 mod cancel_polls;
+mod cmap_bytes;
 mod content_inline;
 mod content_stream;
 mod deep_page_tree;
@@ -24,6 +25,7 @@ mod packed_limits;
 mod image_limits;
 #[cfg(feature = "office")]
 mod object_end;
+mod object_header;
 mod office_depth;
 #[cfg(feature = "rendering")]
 mod render_limits;
@@ -276,6 +278,7 @@ mod form_audit_findings;
 mod widget_text;
 mod standard_font_metrics;
 mod winansi_marks;
+mod xml_stray;
 #[cfg(feature = "rendering")]
 mod zapf_dingbats;
 #[cfg(feature = "rendering")]
