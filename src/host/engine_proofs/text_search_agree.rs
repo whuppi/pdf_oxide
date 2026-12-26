@@ -6,6 +6,9 @@
 //! one page, word by word; the Dart audit compares each against pdftotext
 //! only, and only when its tools are installed (`make test-audit ONLY=text`).
 
+// Both entry points come with extract.
+#![cfg(feature = "extract")]
+
 use super::support::{pdf_from_objects, stream_object};
 use crate::cancel::CancelCheck;
 use crate::document::PdfDocument;

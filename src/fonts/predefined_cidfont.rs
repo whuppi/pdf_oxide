@@ -512,6 +512,9 @@ mod tests {
         assert_eq!(strip_cmap_suffix("STSong-Light"), "STSong-Light");
     }
 
+    // ── pdf_manipulator patch: the CJK CID tables come with extract ──
+    #[cfg(feature = "extract")]
+    // ── end pdf_manipulator patch ──
     #[test]
     fn character_collection_cid_to_unicode_routes_to_correct_table() {
         // Adobe-Japan1 CID 34 → 'A' (U+0041); CID 843 → hiragana あ (U+3042).

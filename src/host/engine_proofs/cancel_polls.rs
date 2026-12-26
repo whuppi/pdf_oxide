@@ -129,6 +129,7 @@ fn editor_at_every_poll(
     polls
 }
 
+#[cfg(feature = "extract")]
 /// No Dart battery sees it: the text of a page is read through its operator
 /// stream, the running-header pre-pass reads every page twice, and a cancel
 /// that lands in either must neither return a partial page nor leave a
@@ -146,6 +147,7 @@ fn extract_text_cancelled_at_any_poll_caches_nothing() {
     );
 }
 
+#[cfg(feature = "extract")]
 /// No Dart battery sees it: a search builds the page's index from its
 /// operators, and a cancel inside that must not leave a half-built index in
 /// the document's search cache.
@@ -163,6 +165,7 @@ fn search_cancelled_at_any_poll_caches_nothing() {
     );
 }
 
+#[cfg(feature = "extract")]
 /// No Dart battery sees it: classification walks every page, and only a check
 /// that cancels at an exact page can prove the walk stops before the next.
 #[test]

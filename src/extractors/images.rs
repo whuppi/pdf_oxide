@@ -4702,7 +4702,9 @@ mod png_bytes_panic_safety_tests {
     }
 }
 
-#[cfg(test)]
+// ── pdf_manipulator patch: the fax decoder comes with rendering ──
+#[cfg(all(test, feature = "rendering"))]
+// ── end pdf_manipulator patch ──
 mod ccitt_decode_array_polarity_tests {
     use super::*;
     use crate::object::Object;

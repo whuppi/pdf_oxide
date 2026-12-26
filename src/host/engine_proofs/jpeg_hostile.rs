@@ -282,6 +282,10 @@ fn a_reduced_decode_covers_the_target_both_ways() {
 #[cfg(feature = "rendering")]
 /// A four-component file goes to the other decoder, which counts no scans: the
 /// limit holds before it.
+///
+/// With rendering only: without it no op of the engine decodes a JPEG (`render`,
+/// `extractImages`, `reduceImages` and a redaction over an image are refused),
+/// so the limits of the row decoder are not built either.
 #[test]
 fn a_cmyk_jpeg_of_thousands_of_scans_is_a_limit() {
     let mut jpeg = Vec::new();
