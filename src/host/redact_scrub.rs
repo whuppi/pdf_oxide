@@ -375,7 +375,7 @@ impl Counter<'_> {
     /// scope names, and those of its form copies.
     fn count_kept(&mut self, scope: &Scope, resources: &Object, forms: &DocForms) -> Result<()> {
         let xobjects = xobject_refs(self.source, resources)?;
-        for name in &scope.kept_xobject_names {
+        for name in scope.used.xobjects() {
             if let Some(form) = xobjects.get(name.as_str()) {
                 self.count_form(*form, resources, 0)?;
             }

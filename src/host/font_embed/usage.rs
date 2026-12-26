@@ -32,10 +32,11 @@ pub(crate) fn drawn_codes(
             overrides: &overrides,
             cuts: &mut cuts,
             excluded: &excluded,
-            pages: pages.into_iter().map(|id| ScopePage { id, held: false }).collect(),
+            pages: pages.into_iter().map(|id| ScopePage { id, held: false, own_resources: false }).collect(),
             page_object: None,
             writers: None,
             glyphs: Some(&mut collector),
+            inherited: false,
         },
         cancel,
     )?;

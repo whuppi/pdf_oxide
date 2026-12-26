@@ -847,6 +847,19 @@ impl DocForms<'_> {
     }
 }
 
+impl crate::host::resource_prune::Drawn for DocForms<'_> {
+    fn resolve(&self, value: &Object) -> Result<Object> {
+        match value {
+            Object::Reference(r) => self.load(*r),
+            other => Ok(other.clone()),
+        }
+    }
+
+    fn operators(&self, id: ObjectRef) -> Result<crate::host::content::Operators<Box<dyn Read>>> {
+        crate::redaction::transform::FormLoader::content(self, id)
+    }
+}
+
 impl crate::redaction::transform::FormLoader for DocForms<'_> {
     fn view(&self, form: ObjectRef) -> Result<crate::redaction::transform::FormView> {
         let object = self.load(form)?;
@@ -2978,7 +2991,7 @@ impl DocumentEditor {
             let mut writers: Vec<u32> = Vec::new();
             for (page, _) in source.pages.iter().zip(&merged_kept[range]).filter(|(_, &kept)| kept) {
                 cancel.check()?;
-                pages.push(ScopePage { id: page.page_ref.id, held: false });
+                pages.push(ScopePage { id: page.page_ref.id, held: false, own_resources: false });
                 writers.push(page.page_ref.id);
             }
             if pages.is_empty() {
@@ -3005,6 +3018,7 @@ impl DocumentEditor {
                     page_object: Some(&page_object),
                     writers: Some(writers),
                     glyphs: None,
+                    inherited: false,
                 },
                 cancel,
             )?;
@@ -4020,11 +4034,23 @@ impl DocumentEditor {
     /// page loop of a full rewrite changes while writing: the page loop
     /// reads each of these fields, so the resource prune leaves the pages
     /// they name whole. Keep it in step with `incremental_refusal`.
-    fn pages_edited_while_writing(&self, cancel: &crate::cancel::CancelCheck) -> HashSet<u32> {
+    ///
+    /// With `lost` a redaction took something out that must not stay under an
+    /// unused name, so only the pages whose content the save writes itself are
+    /// left whole: any other edit draws over the page with entries of its own,
+    /// put into what the prune leaves.
+    fn pages_edited_while_writing(
+        &self,
+        cancel: &crate::cancel::CancelCheck,
+        lost: bool,
+    ) -> HashSet<u32> {
         let leaves = self.source.all_page_refs_cancellable(cancel).unwrap_or_default();
         let mut indices: HashSet<usize> = HashSet::new();
         indices.extend(self.modified_content.keys());
         indices.extend(self.overlay_additions.keys());
+        if lost {
+            return indices.into_iter().filter_map(|index| leaves.get(index).map(|r| r.id)).collect();
+        }
         indices.extend(self.erase_regions.keys());
         indices.extend(self.image_modifications.keys());
         indices.extend(self.nested_image_edits.keys());
@@ -5088,12 +5114,68 @@ impl DocumentEditor {
         Ok(colour_dict.unwrap_or_default())
     }
 
+    /// The appearance streams of the annotations that stay on the redacted
+    /// `page` and have no resources of their own: a reader resolves their names
+    /// in the page's.
+    fn appearances_without_resources(
+        &self,
+        page_index: usize,
+        page: &RedactedPage,
+    ) -> Result<Vec<ObjectRef>> {
+        let source = &self.source;
+        let object = source.load_object(source.get_page_ref(page_index)?)?;
+        let annots = object
+            .as_dict()
+            .and_then(|dict| self.annots_without(dict, &page.dropped_annots, Some(page)));
+        let mut out = Vec::new();
+        for annot in annots.as_ref().and_then(Object::as_array).into_iter().flatten() {
+            crate::cancel::poll()?;
+            let annot = source.resolve_object(annot)?;
+            let Some(looks) = annot.as_dict().and_then(|annot| annot.get("AP")) else { continue };
+            for look in source.resolve_object(looks)?.as_dict().into_iter().flatten() {
+                let mut streams = vec![look.1.clone()];
+                if let Object::Dictionary(states) = source.resolve_object(look.1)? {
+                    streams = states.into_values().collect();
+                }
+                for stream in streams {
+                    let Some(reference) = stream.as_reference() else { continue };
+                    if let Object::Stream { dict, .. } = source.load_object(reference)? {
+                        if !dict.contains_key("Resources") {
+                            out.push(reference);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The `/VP` entry `value` of a page without the viewports whose box meets
+    /// a padded region or cannot be read, `None` when none is left: a viewport
+    /// names what it shows and holds its measures.
+    fn viewports_without(&self, value: &Object, page: &RedactedPage) -> Option<Object> {
+        let _staged = self.staged_view();
+        let viewports = self.source.resolve_object(value).ok()?;
+        let kept: Vec<Object> = viewports
+            .as_array()?
+            .iter()
+            .filter(|viewport| {
+                let viewport = self.source.resolve_object(viewport).ok();
+                viewport.as_ref().and_then(Object::as_dict).is_some_and(|dict| {
+                    !self.box_meets(dict.get("BBox"), &page.regions, &page.opts)
+                })
+            })
+            .cloned()
+            .collect();
+        (!kept.is_empty()).then_some(Object::Array(kept))
+    }
+
     // ── pdf_manipulator patch: the redacted page's own /Resources ──
     /// The /Resources a redacted page carries: a copy of the resolved,
     /// inherited dictionary where each copy name a placement queued points
-    /// at its copy and a source name stays only when an unredacted `Do` on
-    /// this page still names it. The source resources another page shares
-    /// are never edited — the redacted page's own dictionary is the edit.
+    /// at its copy and a source name stays only when the page still uses it.
+    /// The source resources another page shares are never edited here — the
+    /// redacted page's own dictionary is the edit.
     fn redacted_page_resources(
         &self,
         page_index: usize,
@@ -5102,7 +5184,13 @@ impl DocumentEditor {
     ) -> Result<Object> {
         let _staged = self.staged_view();
         let resources = Self::inherited_resources(&self.source, page_index)?;
-        let rewritten = Self::rewritten_resources(&self.source, &resources, &page.scope, copies)?;
+        let forms = DocForms {
+            source: &self.source,
+            page_resources: resources.clone(),
+            flat: page.flat.as_ref(),
+        };
+        let appearances = self.appearances_without_resources(page_index, page)?;
+        let rewritten = Self::rewritten_resources(&forms, &resources, &page.scope, copies, appearances)?;
         // The flattened appearances a surviving `Do` still draws.
         let Some(flat) = &page.flat else { return Ok(rewritten) };
         let mut dict = rewritten.as_dict().cloned().unwrap_or_default();
@@ -5110,7 +5198,7 @@ impl DocumentEditor {
         for set in &flat.sets {
             for (id, name) in &set.xobjects {
                 crate::cancel::poll()?;
-                if page.scope.kept_xobject_names.contains(name) {
+                if page.scope.used.uses("XObject", name) {
                     xobjects.insert(name.clone(), Object::Reference(ObjectRef::new(*id, 0)));
                 }
             }
@@ -5119,78 +5207,54 @@ impl DocumentEditor {
         Ok(Object::Dictionary(dict))
     }
 
-    /// `resources` as a scope's content stream is written against: the
-    /// copies the pass queued under the names it wrote, a source XObject only
-    /// while a surviving `Do` names it, and a source shading or pattern
-    /// unless a copy replaced it and no surviving mark names it. Copies take
-    /// the ids in `ids` as far as they go.
+    /// `resources` as a scope's content stream is written against: of every
+    /// kind, the entries that the stream the pass writes names, or that what it
+    /// paints resolves here, and the copies the pass queued under the names it
+    /// wrote. `contents` are streams drawn beside it that resolve here too.
+    /// Copies take the ids in `ids` as far as they go.
     fn rewritten_resources(
-        source: &PdfDocument,
+        forms: &DocForms,
         resources: &Object,
         scope: &crate::redaction::transform::Scope,
         ids: &ScopeIds,
+        contents: Vec<ObjectRef>,
     ) -> Result<Object> {
+        let source = forms.source;
         let mut resources_dict = resources.as_dict().cloned().unwrap_or_default();
-        let entries = |key: &str| -> Result<HashMap<String, Object>> {
-            match resources_dict.get(key) {
-                Some(x) => Ok(source.resolve_object(x)?.as_dict().cloned().unwrap_or_default()),
-                None => Ok(HashMap::new()),
-            }
-        };
-        let mut xobject_dict = entries("XObject")?;
-        // A source name stays only when a surviving `Do` names it.
-        xobject_dict.retain(|name, _| scope.kept_xobject_names.contains(name));
+        let mut used = scope.used.clone();
+        crate::host::resource_prune::complete(&mut used, &resources_dict, contents, forms)?;
         // The copies, under the names the pass wrote.
-        for (placement, ids) in scope.placements.iter().zip(&ids.images) {
+        let mut copies: HashMap<&str, Vec<(String, Object)>> = HashMap::new();
+        let reference = |id: u32| Object::Reference(ObjectRef::new(id, 0));
+        #[cfg(feature = "rendering")]
+        copies.entry("XObject").or_default().extend(
+            scope.placements.iter().zip(&ids.images).map(|(p, ids)| (p.name.clone(), reference(ids.image.0))),
+        );
+        copies.entry("XObject").or_default().extend(
+            scope.forms.iter().zip(&ids.forms).map(|(f, ids)| (f.name.clone(), reference(ids.stream.0))),
+        );
+        copies.entry("Shading").or_default().extend(
+            scope.meshes.iter().zip(&ids.meshes).map(|(m, (id, _))| (m.name.clone(), reference(*id))),
+        );
+        copies.entry("Pattern").or_default().extend(
+            scope.patterns.iter().zip(&ids.patterns).map(|(p, id)| (p.name.clone(), reference(*id))),
+        );
+        copies.entry("Properties").or_default().extend(
+            scope.properties.iter().map(|copy| (copy.name.clone(), Object::Dictionary(copy.dict.clone()))),
+        );
+        copies.entry("Font").or_default().extend(ids.fonts.iter().map(|(n, font)| (n.clone(), font.clone())));
+        for key in crate::host::resource_prune::KINDS {
             crate::cancel::poll()?;
-            xobject_dict.insert(
-                placement.name.clone(),
-                Object::Reference(ObjectRef::new(ids.image.0, 0)),
-            );
-        }
-        for (form, ids) in scope.forms.iter().zip(&ids.forms) {
-            xobject_dict.insert(
-                form.name.clone(),
-                Object::Reference(ObjectRef::new(ids.stream.0, 0)),
-            );
-        }
-        let mut shading_dict = entries("Shading")?;
-        shading_dict.retain(|name, _| {
-            scope.kept_shadings.contains(name) || !scope.replaced_shadings.contains(name)
-        });
-        for (mesh, (id, _)) in scope.meshes.iter().zip(&ids.meshes) {
-            shading_dict.insert(mesh.name.clone(), Object::Reference(ObjectRef::new(*id, 0)));
-        }
-        let mut pattern_dict = entries("Pattern")?;
-        pattern_dict.retain(|name, _| {
-            scope.kept_patterns.contains(name) || !scope.replaced_patterns.contains(name)
-        });
-        for (pattern, id) in scope.patterns.iter().zip(&ids.patterns) {
-            pattern_dict.insert(pattern.name.clone(), Object::Reference(ObjectRef::new(*id, 0)));
-        }
-        let mut property_dict = entries("Properties")?;
-        property_dict.retain(|name, _| {
-            scope.kept_properties.contains(name) || !scope.replaced_properties.contains(name)
-        });
-        for copy in &scope.properties {
-            property_dict.insert(copy.name.clone(), Object::Dictionary(copy.dict.clone()));
-        }
-        if !ids.fonts.is_empty() {
-            let mut font_dict = entries("Font")?;
-            for (name, entry) in &ids.fonts {
-                crate::cancel::poll()?;
-                font_dict.insert(name.clone(), entry.clone());
-            }
-            resources_dict.insert("Font".to_string(), Object::Dictionary(font_dict));
-        }
-        resources_dict.insert("XObject".to_string(), Object::Dictionary(xobject_dict));
-        for (key, dict) in [
-            ("Shading", shading_dict),
-            ("Pattern", pattern_dict),
-            ("Properties", property_dict),
-        ] {
-            if !dict.is_empty() || resources_dict.contains_key(key) {
-                resources_dict.insert(key.to_string(), Object::Dictionary(dict));
+            let mut entries = match resources_dict.get(key) {
+                Some(x) => source.resolve_object(x)?.as_dict().cloned().unwrap_or_default(),
+                None => HashMap::new(),
+            };
+            entries.retain(|name, _| used.uses(key, name));
+            entries.extend(copies.remove(key).unwrap_or_default());
+            if entries.is_empty() {
+                resources_dict.remove(key);
+            } else {
+                resources_dict.insert(key.to_string(), Object::Dictionary(entries));
             }
         }
         Ok(Object::Dictionary(resources_dict))
@@ -5259,7 +5323,7 @@ impl DocumentEditor {
             let resources = forms.resources_of(&dict)?;
             dict.remove("Resources");
             out.push(Object::Dictionary(dict));
-            out.push(Self::rewritten_resources(source, &resources, &form.scope, &ScopeIds::default())?);
+            out.push(Self::rewritten_resources(forms, &resources, &form.scope, &ScopeIds::default(), Vec::new())?);
             Self::push_copy_sources(source, forms, &form.scope, out)?;
         }
         Ok(())
@@ -5452,7 +5516,7 @@ impl DocumentEditor {
         let resources = forms.resources_of(&dict)?;
         dict.insert(
             "Resources".to_string(),
-            Self::rewritten_resources(source, &resources, &form.scope, &ids.inner)?,
+            Self::rewritten_resources(forms, &resources, &form.scope, &ids.inner, Vec::new())?,
         );
         let view = forms.view(form.source)?;
         let content = forms.content(form.source)?;
@@ -5604,10 +5668,20 @@ impl DocumentEditor {
                 cancel,
             )
         });
-        let merged_cuts = if options.prune_resources {
+        // What a redaction took out of a page may still stand in the resources of
+        // another page or form under a name that no content uses: a list of
+        // resources that every page shares is common. The same prune cuts it.
+        let lost = self.redacted_pages.values().any(|page| page.scope.lost);
+        if options.prune_resources || lost {
             use crate::host::resource_prune::{plan, Scope, ScopePage};
 
-            let held = self.pages_edited_while_writing(cancel);
+            let held = self.pages_edited_while_writing(cancel, lost);
+            let redacted: HashSet<u32> = self
+                .redacted_pages
+                .keys()
+                .filter_map(|&page| self.source.get_page_ref(page).ok())
+                .map(|page| page.id)
+                .collect();
             plan(
                 Scope {
                     doc: &self.source,
@@ -5618,14 +5692,21 @@ impl DocumentEditor {
                     pages: prune
                         .kept_pages
                         .iter()
-                        .map(|&id| ScopePage { id, held: held.contains(&id) })
+                        .map(|&id| ScopePage {
+                            id,
+                            held: held.contains(&id),
+                            own_resources: redacted.contains(&id),
+                        })
                         .collect(),
                     page_object: None,
                     writers: None,
                     glyphs: glyphs.as_mut(),
+                    inherited: !redacted.is_empty(),
                 },
                 cancel,
             )?;
+        }
+        let merged_cuts = if options.prune_resources {
             let cuts = self.merged_resource_prune(&merged_kept, &merged_left_out, cancel)?;
             if !cuts.is_empty() {
                 merged_left_out = self.merged_prune(&cuts)?.1;
@@ -6302,7 +6383,9 @@ impl DocumentEditor {
         // Get and write pages tree
         if let Some(catalog_dict) = catalog_obj.as_dict() {
             if let Some(pages_ref) = catalog_dict.get("Pages").and_then(|p| p.as_reference()) {
-                let pages_obj = self.load_source_object(pages_ref)?;
+                // ── pdf_manipulator patch: a staged root and its cut resources win ──
+                let pages_obj = self.staged_or_source_object(&prune, pages_ref)?;
+                // ── end pdf_manipulator patch ──
 
                 // Rebuild Pages tree: filter by page_order, reorder, append merged pages
                 // ── pdf_manipulator patch: the kid list is refs (8 bytes a page); the Kids array object lives only until the Pages object is written ──
@@ -6946,7 +7029,7 @@ impl DocumentEditor {
                                     let mut resources_dict = match resources {
                                         Some(Object::Dictionary(d)) => d,
                                         Some(Object::Reference(res_ref)) => {
-                                            match self.load_source_object(res_ref) {
+                                            match self.staged_or_source_object(&prune, res_ref) {
                                                 Ok(Object::Dictionary(d)) => d,
                                                 _ => HashMap::new(),
                                             }
@@ -6958,7 +7041,7 @@ impl DocumentEditor {
                                     let mut xobject_dict = match resources_dict.get("XObject") {
                                         Some(Object::Dictionary(d)) => d.clone(),
                                         Some(Object::Reference(xobj_ref)) => {
-                                            match self.load_source_object(*xobj_ref) {
+                                            match self.staged_or_source_object(&prune, *xobj_ref) {
                                                 Ok(Object::Dictionary(d)) => d,
                                                 _ => HashMap::new(),
                                             }
@@ -7116,7 +7199,7 @@ impl DocumentEditor {
                                     let mut resources_dict = match resources {
                                         Some(Object::Dictionary(d)) => d,
                                         Some(Object::Reference(res_ref)) => {
-                                            match self.load_source_object(res_ref) {
+                                            match self.staged_or_source_object(&prune, res_ref) {
                                                 Ok(Object::Dictionary(d)) => d,
                                                 _ => HashMap::new(),
                                             }
@@ -7128,7 +7211,7 @@ impl DocumentEditor {
                                     let mut xobject_dict = match resources_dict.get("XObject") {
                                         Some(Object::Dictionary(d)) => d.clone(),
                                         Some(Object::Reference(xobj_ref)) => {
-                                            match self.load_source_object(*xobj_ref) {
+                                            match self.staged_or_source_object(&prune, *xobj_ref) {
                                                 Ok(Object::Dictionary(d)) => d,
                                                 _ => HashMap::new(),
                                             }
@@ -7402,9 +7485,15 @@ impl DocumentEditor {
                                         }
                                     }
 
+                                    // A redacted page has written resources of its own; what
+                                    // they and the other pages name is written by the sweep.
+                                    let resources = match destructive_redaction {
+                                        Some(_) => None,
+                                        None => page_dict.get("Resources"),
+                                    };
                                     // Write resources if present (as reference)
                                     if let Some(resources_ref) =
-                                        page_dict.get("Resources").and_then(|r| r.as_reference())
+                                        resources.and_then(|r| r.as_reference())
                                     {
                                         // ── pdf_manipulator patch: the prune plan's resource dictionary wins, then a staged one ──
                                         let mut resources_obj =
@@ -7464,7 +7553,7 @@ impl DocumentEditor {
                                     }
 
                                     // Write font objects referenced in Resources (handles inline Resources dict)
-                                    if let Some(resources) = page_dict.get("Resources") {
+                                    if let Some(resources) = resources {
                                         // ── pdf_manipulator patch: the prune plan's resource dictionaries win ──
                                         let resources_dict = match resources {
                                             Object::Dictionary(d) => Some(d.clone()),
@@ -7553,15 +7642,7 @@ impl DocumentEditor {
                                                 };
                                                 if let Some(xobj_dict) = xobject_dict {
                                                     // ── pdf_manipulator patch: key order, so the objects are written in a fixed order ──
-                                                    // A redacted page names only the source images its surviving `Do`s
-                                                    // still use: its other source names left with the copies.
-                                                    let kept_names = destructive_redaction
-                                                        .and(self.redacted_pages.get(&source_page_index))
-                                                        .map(|page| &page.scope.kept_xobject_names);
-                                                    for (name, xobj_ref) in DocumentEditor::sorted_entries(&xobj_dict) {
-                                                        if kept_names.is_some_and(|kept| !kept.contains(name)) {
-                                                            continue;
-                                                        }
+                                                    for (_, xobj_ref) in DocumentEditor::sorted_entries(&xobj_dict) {
                                                     // ── end pdf_manipulator patch ──
                                                         if let Some(ref_obj) =
                                                             xobj_ref.as_reference()
@@ -7985,7 +8066,7 @@ impl DocumentEditor {
                                         for ((id, name), appearance) in
                                             set.xobjects.iter().zip(&set.appearances)
                                         {
-                                            let kept = page.scope.kept_xobject_names.contains(name);
+                                            let kept = page.scope.used.uses("XObject", name);
                                             let copied =
                                                 page.scope.forms.iter().any(|form| form.source.id == *id);
                                             if !kept && !copied {
@@ -12484,8 +12565,17 @@ impl DocumentEditor {
         rs: &crate::redaction::RegionSet,
         opts: &crate::redaction::RedactionOptions,
     ) -> bool {
-        let rect = dict
-            .get("Rect")
+        self.box_meets(dict.get("Rect"), rs, opts)
+    }
+
+    /// Whether the rectangle `value` meets a padded region or cannot be read.
+    fn box_meets(
+        &self,
+        value: Option<&Object>,
+        rs: &crate::redaction::RegionSet,
+        opts: &crate::redaction::RedactionOptions,
+    ) -> bool {
+        let rect = value
             .and_then(|rect| self.source.resolve_references(rect, 2).ok())
             .and_then(|rect| Self::rect_of(&rect));
         rect.is_none_or(|rect| {

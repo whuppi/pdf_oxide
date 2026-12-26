@@ -1,0 +1,220 @@
+//! What a redacted page leaves in the file when the document writes it in a
+//! place the page does not own: a field behind a widget written inside
+//! `/Annots`, a structure element written inside its parent, a resource that
+//! another page lists under a name nobody uses, and a viewport over the box.
+//! Each holds the secret once and the saved file holds it nowhere. A blank
+//! Type 3 glyph without a box is no reason to refuse a page.
+
+use super::redact_path_save::{assert_absent_everywhere, save, RED};
+use super::redact_save::{obj, stream, write_pdf};
+use super::support::{contains, open_editor_from_bytes, stream_object};
+use crate::PdfDocument;
+
+const BOX: [f32; 4] = [15.0, 135.0, 130.0, 170.0];
+const TEXT: &str = "BT /F1 12 Tf 1 0 0 1 20 150 Tm (QXZ) Tj ET\nBT /F1 12 Tf 1 0 0 1 20 60 Tm (PUBLIC) Tj ET\n";
+
+/// A document of pages 3, 13, 23 and so on, each `(keys, content)`, with the
+/// font as object 5.
+fn pages(catalog: &str, tree: &str, pages: &[(&str, &str)], extra: Vec<(u32, Vec<u8>)>) -> Vec<u8> {
+    let kids: Vec<String> = (0..pages.len()).map(|at| format!("{} 0 R", at * 10 + 3)).collect();
+    let mut objects = vec![
+        obj(1, &format!("<< /Type /Catalog /Pages 2 0 R {catalog} >>")),
+        obj(2, &format!("<< /Type /Pages /Kids [{}] /Count {} {tree} >>", kids.join(" "), pages.len())),
+        obj(5, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+    ];
+    for (at, (keys, content)) in pages.iter().enumerate() {
+        let id = at as u32 * 10 + 3;
+        objects.push(obj(
+            id,
+            &format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents {} 0 R {keys} >>",
+                id + 1
+            ),
+        ));
+        objects.push(stream(id + 1, content.as_bytes()));
+    }
+    objects.extend(extra);
+    objects.sort_by_key(|(id, _)| *id);
+    write_pdf(&objects)
+}
+
+fn redact(source: &[u8], redacted: &[usize], garbage_collect: bool) -> Vec<u8> {
+    let mut editor = open_editor_from_bytes(source, "redact_leftovers");
+    for &page in redacted {
+        editor.add_redaction(page, BOX, Some(RED)).unwrap();
+    }
+    editor.apply_redactions_destructive(Default::default()).unwrap();
+    save(&mut editor, garbage_collect)
+}
+
+fn assert_left(case: &str, source: &[u8], redacted: &[usize], gone: &[&str], kept: &[&str]) {
+    for garbage_collect in [true, false] {
+        let out = redact(source, redacted, garbage_collect);
+        for secret in gone {
+            println!("{case}: {secret}");
+            assert_absent_everywhere(&out, secret.as_bytes(), garbage_collect);
+        }
+        for public in kept {
+            assert!(contains(&out, public.as_bytes()), "{case}, gc={garbage_collect}: {public} went");
+        }
+        let doc = PdfDocument::from_bytes(out).unwrap();
+        for page in 0..doc.page_count().unwrap() {
+            let text = doc.extract_text(page).unwrap();
+            assert!(text.contains("PUBLIC"), "{case}, page {page}: {text:?}");
+        }
+    }
+}
+
+const FONT: &str = "/Resources << /Font << /F1 5 0 R >> >>";
+const UNDER: &str = "/Rect [20 140 120 165]";
+const AWAY: &str = "/Rect [20 40 120 65]";
+
+fn widget(keys: &str) -> String {
+    format!("<< /Type /Annot /Subtype /Widget {keys} >>")
+}
+
+const MARKED: &str = "/Span << /MCID 0 >> BDC BT /F1 12 Tf 1 0 0 1 20 150 Tm (QXZ) Tj ET EMC\n\
+    /Span << /MCID 1 >> BDC BT /F1 12 Tf 1 0 0 1 20 60 Tm (PUBLIC) Tj ET EMC\n";
+const STRINGS: &str = "/ActualText (SECRETACTUAL) /Alt (SECRETALT) /E (SECRETE) /T (SECRETT) \
+    /A << /O /Table /Summary (SECRETSUMMARY) >>";
+const SECRETS: [&str; 5] = ["SECRETACTUAL", "SECRETALT", "SECRETE", "SECRETT", "SECRETSUMMARY"];
+
+/// Each page shows its own secret in its own marked content, whose list both
+/// pages hold.
+fn listed(at: usize) -> String {
+    format!(
+        "/Span /MC{at} BDC BT /F1 12 Tf 1 0 0 1 20 150 Tm (QXZ) Tj ET EMC\n\
+         BT /F1 12 Tf 1 0 0 1 20 60 Tm (PUBLIC) Tj ET\n"
+    )
+}
+
+const LISTS: &str = "/Font << /F1 5 0 R >> /Properties << /MC0 << /ActualText (SECRETONE) >> \
+    /MC1 << /ActualText (SECRETTWO) >> >>";
+
+/// Two redacted pages name their lists in one dictionary: neither carries the
+/// other's under a name it does not use, whether the dictionary is an object,
+/// inherited, or written on each page.
+#[test]
+fn two_redacted_pages_carry_no_property_list_of_each_other() {
+    let own = format!("/Resources << {LISTS} >>");
+    let object = vec![obj(8, &format!("<< {LISTS} >>"))];
+    for (case, tree, keys, extra) in [
+        ("one object", "", "/Resources 8 0 R", object.clone()),
+        ("inherited", "/Resources 8 0 R", "", object),
+        ("inherited, direct", own.as_str(), "", vec![]),
+        ("written on each", "", own.as_str(), vec![]),
+    ] {
+        let source = pages("", tree, &[(keys, &listed(0)), (keys, &listed(1))], extra);
+        assert_left(case, &source, &[0, 1], &["SECRETONE", "SECRETTWO"], &[]);
+    }
+}
+
+const IMAGE: &str =
+    "/Type /XObject /Subtype /Image /Width 10 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8";
+const FORM: &str = "/Type /XObject /Subtype /Form /BBox [0 0 100 40]";
+
+fn data(id: u32, dict: &str, body: &[u8]) -> (u32, Vec<u8>) {
+    (id, stream_object(id, dict, body))
+}
+
+/// The same holds of a page the redaction does not touch: a list of resources
+/// that every page shares must not carry what the redacted page alone drew
+/// under the box. It keeps what the page does use.
+#[test]
+fn an_untouched_page_carries_nothing_only_the_redacted_page_drew() {
+    let all = "/Font << /F1 5 0 R >> /XObject << /Im0 8 0 R /Im1 9 0 R /Fm0 10 0 R >> \
+        /Properties << /MC0 << /ActualText (SECRETLIST) >> >>";
+    let first = format!(
+        "{}q 40 0 0 20 20 140 cm /Im0 Do Q q 1 0 0 1 20 140 cm /Fm0 Do Q\n",
+        listed(0)
+    );
+    let second = "BT /F1 12 Tf 1 0 0 1 20 60 Tm (PUBLIC) Tj ET q 40 0 0 20 20 140 cm /Im1 Do Q\n";
+    let own = format!("/Resources << {all} >>");
+    let shared = obj(12, &format!("<< {all} >>"));
+    for (case, tree, keys, mut extra) in [
+        ("one object", "", "/Resources 12 0 R", vec![shared.clone()]),
+        ("inherited", "/Resources 12 0 R", "", vec![shared]),
+        ("inherited, direct", own.as_str(), "", vec![]),
+        ("written on each", "", own.as_str(), vec![]),
+    ] {
+        extra.extend([
+            data(8, IMAGE, b"SECRETIMAG"),
+            data(9, IMAGE, b"PUBLICIMAG"),
+            data(10, FORM, b"0 0 30 10 re f % SECRETFORM\n"),
+        ]);
+        let source = pages("", tree, &[(keys, &first), (keys, second)], extra);
+        assert_left(
+            case,
+            &source,
+            &[0],
+            &["SECRETIMAG", "SECRETFORM", "SECRETLIST"],
+            &["PUBLICIMAG"],
+        );
+    }
+}
+
+/// A page whose edits the save draws over it is no exception.
+#[test]
+fn an_edited_page_carries_nothing_only_the_redacted_page_drew() {
+    let source = pages(
+        "",
+        "",
+        &[
+            ("/Resources 12 0 R", &format!("{TEXT} q 40 0 0 20 20 140 cm /Im0 Do Q\n")),
+            ("/Resources 12 0 R", TEXT),
+        ],
+        vec![
+            data(8, IMAGE, b"SECRETIMAG"),
+            obj(12, "<< /Font << /F1 5 0 R >> /XObject << /Im0 8 0 R >> >>"),
+        ],
+    );
+    let mut editor = open_editor_from_bytes(&source, "redact_leftovers");
+    editor.add_redaction(0, BOX, Some(RED)).unwrap();
+    editor.apply_redactions_destructive(Default::default()).unwrap();
+    editor.erase_region(1, [200.0, 200.0, 220.0, 220.0]).unwrap();
+    let out = save(&mut editor, true);
+    assert_absent_everywhere(&out, b"SECRETIMAG", true);
+}
+
+/// What the kept content of a redacted page resolves through something else
+/// stays: a form, a Type 3 glyph and an appearance without resources of their
+/// own, and a colour space named by another.
+#[test]
+fn a_redacted_page_keeps_what_its_content_reaches_through_a_form() {
+    let content = format!(
+        "{TEXT} q 1 0 0 1 20 20 cm /Fm0 Do Q BT /T3 10 Tf 1 0 0 1 200 60 Tm (a) Tj ET /CS0 cs 1 sc 0 0 1 1 re f\n"
+    );
+    let keys = format!(
+        "/Annots [14 0 R] /Resources << /Font << /F1 5 0 R /T3 15 0 R /F9 17 0 R >> /XObject << /Fm0 8 0 R /Im1 9 0 R \
+         /Im2 10 0 R /Im3 11 0 R /Im4 12 0 R >> /ColorSpace << /CS0 [/Indexed /CS1 0 <00>] /CS1 [/CalGray << /WhitePoint [1 1 1] /Gamma 1.7 >>] \
+         /CS9 [/CalGray << /WhitePoint [1 1 1] /Gamma 9.9 >>] >> /ExtGState << /GS0 << /CA 0.123 >> >> >>"
+    );
+    let source = pages(
+        "",
+        "",
+        &[(&keys, &content)],
+        vec![
+            data(8, FORM, b"/Im1 Do"),
+            data(9, IMAGE, b"FORMIMAGE."),
+            data(10, IMAGE, b"GLYPHIMAGE"),
+            data(11, IMAGE, b"LOOKIMAGE."),
+            data(12, IMAGE, b"UNUSEDIMAG"),
+            obj(14, &format!("<< /Type /Annot /Subtype /Stamp {AWAY} /AP << /N 16 0 R >> >>")),
+            obj(
+                15,
+                "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] \
+                 /FirstChar 97 /LastChar 97 /Widths [1000] /Encoding << /Differences [97 /a] >> /CharProcs << /a 18 0 R >> >>",
+            ),
+            data(16, FORM, b"/Im3 Do"),
+            obj(17, "<< /Type /Font /Subtype /Type1 /BaseFont /Unusedface >>"),
+            stream(18, b"1000 0 d0 /Im2 Do"),
+        ],
+    );
+    assert_left(
+        "through a form",
+        &source,
+        &[0],
+        &["UNUSEDIMAG", "Unusedface", "9.9", "0.123"],
+        &["FORMIMAGE.", "GLYPHIMAGE", "LOOKIMAGE.", "1.7"],
+    );
+}

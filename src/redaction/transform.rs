@@ -288,18 +288,13 @@ pub struct Scope {
     pub patterns: Vec<PatternCopy>,
     /// One per form copy.
     pub forms: Vec<FormCopy>,
-    /// The XObject names the stream's surviving `Do`s still use.
-    pub kept_xobject_names: HashSet<String>,
-    /// The /Shading names a surviving `sh` still uses, and those a `sh`
-    /// replaced or dropped: a replaced name stays only when also kept.
-    pub kept_shadings: HashSet<String>,
-    /// See [`Scope::kept_shadings`].
-    pub replaced_shadings: HashSet<String>,
-    /// The /Pattern names a surviving colour operator still uses, and those
-    /// one replaced.
-    pub kept_patterns: HashSet<String>,
-    /// See [`Scope::kept_patterns`].
-    pub replaced_patterns: HashSet<String>,
+    /// The resource names the operators the stream keeps use, of every kind:
+    /// the rewritten resources hold these and the copies, and nothing else.
+    pub(crate) used: crate::host::resource_prune::Names,
+    /// Whether a name the stream used now names a copy, or nothing: another
+    /// resource dictionary may still hold the original under a name no
+    /// content uses.
+    pub(crate) lost: bool,
     /// By font resource name, in name order, the codes the stream removed and
     /// the codes it still shows.
     pub fonts: Vec<(String, FontCodes)>,
@@ -312,11 +307,6 @@ pub struct Scope {
     /// One per property list a tainted `BDC` named: the copy without the
     /// strings that the tainted `BDC`s name instead.
     pub properties: Vec<PropertyCopy>,
-    /// The /Properties names a surviving `BDC` still uses, and those a
-    /// copy replaced: a replaced name stays only when also kept.
-    pub kept_properties: HashSet<String>,
-    /// See [`Scope::kept_properties`].
-    pub replaced_properties: HashSet<String>,
 }
 
 /// A marked-content property list written again without its text keys.
@@ -748,6 +738,9 @@ impl<'a> RedactPass<'a> {
                 Operator::InlineImage { dict, data } => self.decide_inline(dict, data)?,
                 _ => None,
             };
+            if replacement.is_some() && !matches!(op, Operator::InlineImage { .. }) {
+                self.scope.lost = true;
+            }
             match replacement {
                 Some(Decision::Dropped) => {
                     self.touch_marked();
@@ -755,6 +748,7 @@ impl<'a> RedactPass<'a> {
                 },
                 Some(Decision::UsedAs(written)) => {
                     self.touch_marked();
+                    self.scope.used.record(&written);
                     self.bytes.clear();
                     serialize_operator(&mut self.bytes, &written);
                     out.write_all(&self.bytes)?;
@@ -769,9 +763,12 @@ impl<'a> RedactPass<'a> {
                 self.check_tiling()?;
                 self.touch_marked();
             }
+            // A list with strings is used when its sequence ends untouched.
+            let undecided = matches!(op, Operator::BeginMarkedContentDict { .. })
+                && self.marked.last().is_some_and(|seq| matches!(seq.strings, Some((_, Some(_)))));
             for written in &self.ops {
-                if let Operator::Do { name } = written {
-                    self.scope.kept_xobject_names.insert(name.clone());
+                if !undecided {
+                    self.scope.used.record(written);
                 }
                 self.bytes.clear();
                 serialize_operator(&mut self.bytes, written);
@@ -848,7 +845,7 @@ impl<'a> RedactPass<'a> {
             let Some((place, named)) = &seq.strings else { continue };
             self.scope.tainted_marked.insert(*place);
             let Some(name) = named else { continue };
-            self.scope.replaced_properties.insert(name.clone());
+            self.scope.lost = true;
             if self.scope.properties.iter().any(|copy| copy.source == *name) {
                 continue;
             }
@@ -913,7 +910,7 @@ impl<'a> RedactPass<'a> {
     /// Notes that a named list is still used by a sequence that lost nothing.
     fn keep_properties_of(&mut self, seq: &MarkedSeq) {
         if let (false, Some((_, Some(name)))) = (seq.tainted, &seq.strings) {
-            self.scope.kept_properties.insert(name.clone());
+            self.scope.used.add_properties(name);
         }
     }
 
@@ -1250,10 +1247,8 @@ impl<'a> RedactPass<'a> {
         let to_page = self.text.ctm();
         let found = meshes::filter(mesh, &to_page, self.regions, self.opts.edge_padding, &mut std::io::sink())?;
         if found.dropped == 0 {
-            self.scope.kept_shadings.insert(name.to_string());
             return Ok(None);
         }
-        self.scope.replaced_shadings.insert(name.to_string());
         self.paths_pruned += 1;
         if found.kept == 0 {
             return Ok(Some(Decision::Dropped));
@@ -1274,7 +1269,6 @@ impl<'a> RedactPass<'a> {
             return Ok(None);
         };
         meshes::refuse_if_met(mesh, &self.text.ctm(), self.regions, self.opts.edge_padding)?;
-        self.scope.kept_shadings.insert(name.to_string());
         Ok(None)
     }
 
@@ -1292,7 +1286,6 @@ impl<'a> RedactPass<'a> {
             let to_page = pattern.matrix.multiply(&self.base);
             meshes::refuse_if_met(&pattern.mesh, &to_page, self.regions, self.opts.edge_padding)?;
         }
-        self.scope.kept_patterns.insert(name.to_string());
         Ok(None)
     }
 
@@ -1308,7 +1301,6 @@ impl<'a> RedactPass<'a> {
     ) -> Result<Option<Decision>> {
         let images = self.images;
         let Some(pattern) = images.patterns.get(name) else {
-            self.scope.kept_patterns.insert(name.to_string());
             return Ok(None);
         };
         let to_page = pattern.matrix.multiply(&self.base);
@@ -1320,10 +1312,8 @@ impl<'a> RedactPass<'a> {
             &mut std::io::sink(),
         )?;
         if found.dropped == 0 {
-            self.scope.kept_patterns.insert(name.to_string());
             return Ok(None);
         }
-        self.scope.replaced_patterns.insert(name.to_string());
         let key = copy_key(pattern.reference, &to_page);
         let copy_name = match self.copy_names.get(&key) {
             Some(shared) => shared.clone(),
