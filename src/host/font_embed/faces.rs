@@ -173,7 +173,7 @@ fn decode(index: usize) -> Option<Vec<u8>> {
 /// The bundled face of a standard font, by its `/BaseFont`
 /// (a subset tag, six capital letters and `+`, is ignored): the TrueType file,
 /// decoded. Symbol and every other name have no stand-in here.
-#[cfg(any(feature = "pdfa", test))]
+#[cfg(any(feature = "test-support", test))]
 pub(crate) fn standard_text_face(base_font: &str) -> Option<Vec<u8>> {
     decode(index_of(base_font)?)
 }

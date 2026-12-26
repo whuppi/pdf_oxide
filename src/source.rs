@@ -322,21 +322,6 @@ impl<'a> Window<'a> {
         Ok(())
     }
 
-    /// The end of the line that starts at `from`, past its `\n`, or the end
-    /// of the source when no `\n` follows.
-    pub(crate) fn line_end(&mut self, from: usize) -> Result<usize> {
-        let mut scanned = from;
-        loop {
-            if let Some(i) = self.buf[scanned.min(self.buf.len())..].iter().position(|&b| b == b'\n') {
-                return Ok(scanned.min(self.buf.len()) + i + 1);
-            }
-            scanned = self.buf.len();
-            if !self.grow()? {
-                return Ok(self.buf.len());
-            }
-        }
-    }
-
     /// The source offset of `buf[index]`.
     pub(crate) fn offset_of(&self, index: usize) -> u64 {
         self.base + index as u64

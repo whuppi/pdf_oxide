@@ -40,6 +40,7 @@ mod heap_counts;
 mod shared_state;
 #[cfg(all(feature = "native-bridge", feature = "rendering"))]
 mod machine_font_caches;
+#[cfg(feature = "extract")]
 mod markup_as_text;
 #[cfg(feature = "native-bridge")]
 mod executor_boundary;
@@ -277,6 +278,7 @@ mod form_audit_findings;
 #[cfg(feature = "rendering")]
 mod widget_text;
 mod standard_font_metrics;
+#[cfg(feature = "extract")]
 mod winansi_marks;
 mod xml_stray;
 #[cfg(feature = "rendering")]

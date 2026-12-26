@@ -4,9 +4,11 @@
 //! is only like one is given neither.
 
 use super::support::{obj, stream_object, write_pdf};
+#[cfg(feature = "extract")]
 use crate::cancel::CancelCheck;
 use crate::fonts::FontInfo;
 use crate::object::ObjectRef;
+#[cfg(feature = "extract")]
 use crate::host::dispatch::extract_text;
 use crate::PdfDocument;
 
@@ -101,6 +103,7 @@ fn an_accented_letter_advances_by_its_own_glyph() {
     assert_eq!(advances_of("Helvetica", moved, "41424344"), [556.0, 611.0, 889.0, 1000.0]);
 }
 
+#[cfg(feature = "extract")]
 /// Narrow accented letters keep the space after them: measured with one width
 /// for every letter, the word that follows lies inside the one before. No Dart
 /// battery can hand the engine a font without widths.
@@ -115,6 +118,7 @@ fn a_word_of_accented_letters_keeps_the_next_apart() {
     }
 }
 
+#[cfg(feature = "extract")]
 /// Two strings a fifth of an em apart, in a font whose widths start past the
 /// space. No Dart battery can hand the engine such a font.
 #[test]

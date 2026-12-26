@@ -28,7 +28,7 @@ pub(crate) use sfnt::{mac_cmap, with_cmap};
 #[cfg(feature = "pdfa")]
 mod usage;
 
-#[cfg(any(feature = "pdfa", test))]
+#[cfg(any(feature = "test-support", test))]
 pub(crate) use faces::standard_text_face;
 pub(crate) use faces::{class_of, style_of, FaceClass};
 #[cfg(feature = "rendering")]
