@@ -3860,6 +3860,16 @@ impl PdfDocument {
         Self::open_source(ByteSource::memory(data.into()))
     }
 
+    // ── pdf_manipulator patch: a document's bytes can be a caller's reader, asked for piece by piece ──
+    /// Open a document from a caller's reader. The bytes are asked for as the
+    /// document needs them, for as long as it is open, and never held whole.
+    pub(crate) fn from_external_reader(
+        reader: Box<dyn crate::byte_source::ReadSeek>,
+    ) -> Result<Self> {
+        Self::open_source(ByteSource::external(reader)?)
+    }
+    // ── end pdf_manipulator patch ──
+
     /// Deprecated alias for `from_bytes`.
     #[deprecated(since = "0.3.15", note = "Use `from_bytes` instead")]
     pub fn open_from_bytes(data: Vec<u8>) -> Result<Self> {

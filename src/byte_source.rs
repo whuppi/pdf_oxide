@@ -26,12 +26,14 @@
 //! the file — a new file renamed over the path, as this crate's own saves
 //! do — leaves an open document reading the file it opened.
 
-#[cfg(not(target_arch = "wasm32"))]
+// ── pdf_manipulator patch: a document's bytes can be a caller's reader, asked for piece by piece ──
 use crate::cache::MutexExt;
+// ── end pdf_manipulator patch ──
 use std::io::{self, BufRead, Read, Seek, SeekFrom};
 use std::sync::Arc;
-#[cfg(not(target_arch = "wasm32"))]
+// ── pdf_manipulator patch: a document's bytes can be a caller's reader, asked for piece by piece ──
 use std::sync::Mutex;
+// ── end pdf_manipulator patch ──
 
 /// The bytes one cached block holds.
 #[cfg(not(target_arch = "wasm32"))]
@@ -51,6 +53,10 @@ pub(crate) enum ByteSource {
     /// A file; its first `len` bytes are the document.
     #[cfg(not(target_arch = "wasm32"))]
     File { file: Arc<FileSource>, len: u64 },
+    // ── pdf_manipulator patch: a document's bytes can be a caller's reader, asked for piece by piece ──
+    /// A caller's reader; its first `len` bytes are the document.
+    External { reader: Arc<ExternalSource>, len: u64 },
+    // ── end pdf_manipulator patch ──
 }
 
 impl ByteSource {
@@ -77,10 +83,26 @@ impl ByteSource {
         Ok(Self::File { file, len })
     }
 
+    // ── pdf_manipulator patch: a document's bytes can be a caller's reader, asked for piece by piece ──
+    /// A source over a caller's reader, all of it. The bytes are asked for as
+    /// the document needs them and never held here: the reader keeps what it
+    /// wants to keep.
+    pub(crate) fn external(mut reader: Box<dyn ReadSeek>) -> io::Result<Self> {
+        let len = reader.seek(SeekFrom::End(0))?;
+        let reader = Arc::new(ExternalSource {
+            reader: Mutex::new(io::BufReader::with_capacity(EXTERNAL_BUFFER, reader)),
+        });
+        Ok(Self::External { reader, len })
+    }
+    // ── end pdf_manipulator patch ──
+
     /// The document's length in bytes.
     pub(crate) fn len(&self) -> u64 {
         match self {
             Self::Memory { len, .. } => *len as u64,
+            // ── pdf_manipulator patch: a document's bytes can be a caller's reader, asked for piece by piece ──
+            Self::External { len, .. } => *len,
+            // ── end pdf_manipulator patch ──
             #[cfg(not(target_arch = "wasm32"))]
             Self::File { len, .. } => *len,
         }
@@ -91,6 +113,9 @@ impl ByteSource {
     pub(crate) fn is_file(&self) -> bool {
         match self {
             Self::Memory { .. } => false,
+            // ── pdf_manipulator patch: a document's bytes can be a caller's reader, asked for piece by piece ──
+            Self::External { .. } => false,
+            // ── end pdf_manipulator patch ──
             #[cfg(not(target_arch = "wasm32"))]
             Self::File { .. } => true,
         }
@@ -105,6 +130,12 @@ impl ByteSource {
                 bytes: Arc::clone(bytes),
                 len: usize::try_from(len).map_or(*own, |l| l.min(*own)),
             },
+            // ── pdf_manipulator patch: a document's bytes can be a caller's reader, asked for piece by piece ──
+            Self::External { reader, len: own } => Self::External {
+                reader: Arc::clone(reader),
+                len: len.min(*own),
+            },
+            // ── end pdf_manipulator patch ──
             #[cfg(not(target_arch = "wasm32"))]
             Self::File { file, len: own } => Self::File {
                 file: Arc::clone(file),
@@ -120,6 +151,11 @@ impl ByteSource {
                 bytes: Arc::clone(bytes),
                 len: *len,
             })),
+            // ── pdf_manipulator patch: a document's bytes can be a caller's reader, asked for piece by piece ──
+            Self::External { reader, len } => {
+                SourceReader::External(ExternalCursor::new(Arc::clone(reader), *len))
+            },
+            // ── end pdf_manipulator patch ──
             #[cfg(not(target_arch = "wasm32"))]
             Self::File { file, len } => SourceReader::File(FileCursor::new(Arc::clone(file), *len)),
         }
@@ -148,6 +184,9 @@ impl ByteSource {
                 buf.copy_from_slice(&bytes[at..at + buf.len()]);
                 Ok(())
             },
+            // ── pdf_manipulator patch: a document's bytes can be a caller's reader, asked for piece by piece ──
+            Self::External { reader, .. } => reader.read_exact_at(offset, buf),
+            // ── end pdf_manipulator patch ──
             #[cfg(not(target_arch = "wasm32"))]
             Self::File { file, .. } => file.read_exact_at(offset, buf),
         }
@@ -169,6 +208,17 @@ impl ByteSource {
         match self {
             Self::Memory { bytes, len } if *len == bytes.len() => Ok(Arc::clone(bytes)),
             Self::Memory { bytes, len } => Ok(Arc::new(bytes[..*len].to_vec())),
+            // ── pdf_manipulator patch: a document's bytes can be a caller's reader, asked for piece by piece ──
+            Self::External { reader, len } => {
+                let too_large = || io::Error::from(io::ErrorKind::OutOfMemory);
+                let n = usize::try_from(*len).map_err(|_| too_large())?;
+                let mut buf = Vec::new();
+                buf.try_reserve_exact(n).map_err(|_| too_large())?;
+                buf.resize(n, 0);
+                reader.read_exact_at(0, &mut buf)?;
+                Ok(Arc::new(buf))
+            },
+            // ── end pdf_manipulator patch ──
             #[cfg(not(target_arch = "wasm32"))]
             Self::File { file, len } => {
                 file.check_unchanged()?;
@@ -197,6 +247,9 @@ impl ByteSource {
     pub(crate) fn ensure_not_found_changed(&self) -> io::Result<()> {
         match self {
             Self::Memory { .. } => Ok(()),
+            // ── pdf_manipulator patch: a document's bytes can be a caller's reader, asked for piece by piece ──
+            Self::External { .. } => Ok(()),
+            // ── end pdf_manipulator patch ──
             #[cfg(not(target_arch = "wasm32"))]
             Self::File { file, .. } => file.ensure_not_found_changed(),
         }
@@ -207,6 +260,9 @@ impl ByteSource {
     pub(crate) fn check_unchanged(&self) -> io::Result<()> {
         match self {
             Self::Memory { .. } => Ok(()),
+            // ── pdf_manipulator patch: a document's bytes can be a caller's reader, asked for piece by piece ──
+            Self::External { .. } => Ok(()),
+            // ── end pdf_manipulator patch ──
             #[cfg(not(target_arch = "wasm32"))]
             Self::File { file, .. } => file.check_unchanged(),
         }
@@ -237,8 +293,14 @@ impl ByteSource {
                 visit(0, &bytes[..*len], 0, *len);
                 Ok(())
             },
-            #[cfg(not(target_arch = "wasm32"))]
-            Self::File { .. } => {
+            // ── pdf_manipulator patch: a document's bytes can be a caller's reader, asked for piece by piece ──
+            _ => {
+                // A reader's window is the most it holds beside the caller's own.
+                let step = match self {
+                    Self::External { .. } => step.min(EXTERNAL_WINDOW),
+                    _ => step,
+                };
+            // ── end pdf_manipulator patch ──
                 let len = self.len();
                 let mut at = 0u64;
                 let mut buf = Vec::new();
@@ -287,6 +349,9 @@ impl ByteSource {
     pub(crate) fn reads_file(&self, path: &std::path::Path) -> bool {
         match self {
             Self::Memory { .. } => false,
+            // ── pdf_manipulator patch: a document's bytes can be a caller's reader, asked for piece by piece ──
+            Self::External { .. } => false,
+            // ── end pdf_manipulator patch ──
             Self::File { file, .. } => file.is_file_at(path),
         }
     }
@@ -317,6 +382,9 @@ pub(crate) enum SourceReader {
     Memory(io::Cursor<SharedBytes>),
     #[cfg(not(target_arch = "wasm32"))]
     File(FileCursor),
+    // ── pdf_manipulator patch: a document's bytes can be a caller's reader, asked for piece by piece ──
+    External(ExternalCursor),
+    // ── end pdf_manipulator patch ──
 }
 
 impl Read for SourceReader {
@@ -325,6 +393,9 @@ impl Read for SourceReader {
             Self::Memory(r) => r.read(buf),
             #[cfg(not(target_arch = "wasm32"))]
             Self::File(r) => r.read(buf),
+            // ── pdf_manipulator patch: a document's bytes can be a caller's reader, asked for piece by piece ──
+            Self::External(r) => r.read(buf),
+            // ── end pdf_manipulator patch ──
         }
     }
 }
@@ -335,6 +406,9 @@ impl Seek for SourceReader {
             Self::Memory(r) => r.seek(pos),
             #[cfg(not(target_arch = "wasm32"))]
             Self::File(r) => r.seek(pos),
+            // ── pdf_manipulator patch: a document's bytes can be a caller's reader, asked for piece by piece ──
+            Self::External(r) => r.seek(pos),
+            // ── end pdf_manipulator patch ──
         }
     }
 }
@@ -345,6 +419,9 @@ impl BufRead for SourceReader {
             Self::Memory(r) => r.fill_buf(),
             #[cfg(not(target_arch = "wasm32"))]
             Self::File(r) => r.fill_buf(),
+            // ── pdf_manipulator patch: a document's bytes can be a caller's reader, asked for piece by piece ──
+            Self::External(r) => r.fill_buf(),
+            // ── end pdf_manipulator patch ──
         }
     }
 
@@ -353,9 +430,131 @@ impl BufRead for SourceReader {
             Self::Memory(r) => r.consume(amt),
             #[cfg(not(target_arch = "wasm32"))]
             Self::File(r) => r.consume(amt),
+            // ── pdf_manipulator patch: a document's bytes can be a caller's reader, asked for piece by piece ──
+            Self::External(r) => r.consume(amt),
+            // ── end pdf_manipulator patch ──
         }
     }
 }
+
+// ── pdf_manipulator patch: a document's bytes can be a caller's reader, asked for piece by piece ──
+/// `Read + Seek + Send`, which a trait object can only name through one trait.
+pub(crate) trait ReadSeek: Read + Seek + Send {}
+impl<T: Read + Seek + Send> ReadSeek for T {}
+
+/// What a position in a caller's reader buffers, and what the reader's own
+/// small reads share: `BufReader`'s size.
+const EXTERNAL_BUFFER: usize = 8 * 1024;
+
+/// The step of a scan over a caller's reader (see
+/// [`ByteSource::scan_windows`]).
+const EXTERNAL_WINDOW: usize = 64 * 1024;
+
+/// A caller's reader, shared by every position in the document.
+///
+/// One read is one seek and one read under one lock, so two threads never
+/// read each other's position. A seek inside the bytes buffered keeps them:
+/// objects read one after another cost one read of the reader, not one each.
+pub(crate) struct ExternalSource {
+    reader: Mutex<io::BufReader<Box<dyn ReadSeek>>>,
+}
+
+impl ExternalSource {
+    /// Fill `buf` from `offset`, or fail with the reader's own error.
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let mut reader = self.reader.lock_or_recover();
+        let here = reader.stream_position()?;
+        match i64::try_from(i128::from(offset) - i128::from(here)) {
+            Ok(by) => reader.seek_relative(by)?,
+            Err(_) => {
+                reader.seek(SeekFrom::Start(offset))?;
+            },
+        }
+        reader.read_exact(buf)
+    }
+}
+
+/// A position in an [`ExternalSource`].
+pub(crate) struct ExternalCursor {
+    source: Arc<ExternalSource>,
+    /// The document's length: a prefix of what the reader holds, or all of it.
+    len: u64,
+    pos: u64,
+    /// The bytes last buffered, and where they start.
+    held: Vec<u8>,
+    held_at: u64,
+}
+
+impl ExternalCursor {
+    fn new(source: Arc<ExternalSource>, len: u64) -> Self {
+        Self { source, len, pos: 0, held: Vec::new(), held_at: 0 }
+    }
+
+    fn holds_pos(&self) -> bool {
+        self.pos >= self.held_at && self.pos < self.held_at + self.held.len() as u64
+    }
+}
+
+impl Read for ExternalCursor {
+    /// Fills `buf` as far as the document goes: a short count means its end.
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut filled = 0;
+        while filled < buf.len() && self.pos < self.len {
+            let want = buf.len() - filled;
+            if want >= EXTERNAL_BUFFER && !self.holds_pos() {
+                let n = usize::try_from(self.len - self.pos).map_or(want, |left| left.min(want));
+                self.source.read_exact_at(self.pos, &mut buf[filled..filled + n])?;
+                self.pos += n as u64;
+                filled += n;
+                continue;
+            }
+            let available = self.fill_buf()?;
+            let n = available.len().min(want);
+            buf[filled..filled + n].copy_from_slice(&available[..n]);
+            self.consume(n);
+            filled += n;
+        }
+        Ok(filled)
+    }
+}
+
+impl Seek for ExternalCursor {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let target = match pos {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::End(d) => self.len.checked_add_signed(d),
+            SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+        };
+        self.pos = target.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "seek before the start of the document")
+        })?;
+        Ok(self.pos)
+    }
+}
+
+impl BufRead for ExternalCursor {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.pos >= self.len {
+            return Ok(&[]);
+        }
+        if !self.holds_pos() {
+            let left = self.len - self.pos;
+            let n = usize::try_from(left).map_or(EXTERNAL_BUFFER, |left| left.min(EXTERNAL_BUFFER));
+            let mut held = std::mem::take(&mut self.held);
+            held.resize(n, 0);
+            // A read that fails leaves nothing held.
+            self.source.read_exact_at(self.pos, &mut held)?;
+            self.held = held;
+            self.held_at = self.pos;
+        }
+        Ok(&self.held[(self.pos - self.held_at) as usize..])
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.pos = self.pos.saturating_add(amt as u64);
+    }
+}
+// ── end pdf_manipulator patch ──
 
 /// The error for a file that is no longer the one opened.
 #[cfg(not(target_arch = "wasm32"))]
