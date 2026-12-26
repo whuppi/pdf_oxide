@@ -14,7 +14,7 @@ use crate::host::content::{Mode, Operators};
 use crate::host::state_fonts::number;
 use crate::object::Object;
 use crate::redaction::engine::{ShownFont, Type3Glyphs};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// How many operators of a glyph procedure are read to find its `d0` or `d1`,
 /// which the format puts first.
@@ -73,6 +73,7 @@ fn type3_glyphs(
         matrix: Matrix { a, b, c, d, e, f },
         font_box: None,
         code_boxes: HashMap::new(),
+        blank: HashSet::new(),
     };
     if !boxes {
         return Some(glyphs);
@@ -84,9 +85,38 @@ fn type3_glyphs(
         let Some(procedure) = procedures.and_then(|p| p.get(name)) else { continue };
         if let Some(found) = declared_box(source, procedure) {
             glyphs.code_boxes.insert(*code, found);
+        } else if glyphs.font_box.is_none() && paints_nothing(source, procedure) {
+            glyphs.blank.insert(*code);
         }
     }
     Some(glyphs)
+}
+
+/// Whether the glyph procedure `procedure` is read whole and holds nothing
+/// that can put ink on the page: a space in a font that states no box.
+fn paints_nothing(source: &PdfDocument, procedure: &Object) -> bool {
+    let Ok(object) = source.resolve_object(procedure) else { return false };
+    let Ok(reader) = decoded_reader(&object) else { return false };
+    let mut operators = Operators::<_>::new(reader, Mode::Full);
+    let blank = operators.by_ref().all(|operator| match operator {
+        Ok(Operator::Other { name, .. }) => name == "d0" || name == "d1",
+        Ok(operator) => matches!(
+            operator,
+            Operator::SaveState
+                | Operator::RestoreState
+                | Operator::Cm { .. }
+                | Operator::SetLineWidth { .. }
+                | Operator::MoveTo { .. }
+                | Operator::LineTo { .. }
+                | Operator::Rectangle { .. }
+                | Operator::ClosePath
+                | Operator::ClipNonZero
+                | Operator::ClipEvenOdd
+                | Operator::EndPath
+        ),
+        Err(_) => false,
+    });
+    blank && operators.damage().is_clean()
 }
 
 /// The box `[x0 y0 x1 y1]`, or `None` when it has no area: a font that states

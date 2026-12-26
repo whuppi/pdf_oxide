@@ -367,3 +367,31 @@ fn a_viewport_the_box_meets_is_dropped() {
         assert_left(case, &source, &[0], &["SECRETVIEW", "SECRETNOBOX"], &["PUBLICVIEW", "PUBLICVIEWMEASURE"]);
     }
 }
+
+/// A Type 3 font without a box shows a letter with one and a space without:
+/// the space has no ink, so the page is redacted, under the box and away.
+#[test]
+fn a_blank_glyph_without_a_box_refuses_no_page() {
+    for space in ["500 0 d0", "500 0 0 0 0 0 d1", "500 0 d0 q Q"] {
+        let content = "BT /T3 12 Tf 1 0 0 1 20 150 Tm (a a) Tj 1 0 0 1 20 60 Tm (b b) Tj ET \
+             BT /F1 12 Tf 1 0 0 1 20 40 Tm (PUBLIC) Tj ET";
+        let source = pages(
+            "",
+            "",
+            &[("/Resources << /Font << /F1 5 0 R /T3 7 0 R >> >>", content)],
+            vec![
+                obj(
+                    7,
+                    "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 0 0] /FontMatrix [0.001 0 0 0.001 0 0] /FirstChar 32 \
+                     /LastChar 98 /Widths [500 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 \
+                     0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1000 1000] /Encoding << /Differences [32 /space 97 /a /b] >> \
+                     /CharProcs << /space 8 0 R /a 9 0 R /b 10 0 R >> >>",
+                ),
+                stream(8, space.as_bytes()),
+                stream(9, b"1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f % SECRETGLYPH"),
+                stream(10, b"1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f % PUBLICGLYPH"),
+            ],
+        );
+        assert_left(space, &source, &[0], &["SECRETGLYPH"], &["PUBLICGLYPH"]);
+    }
+}

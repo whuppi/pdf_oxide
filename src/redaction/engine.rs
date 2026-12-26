@@ -66,6 +66,8 @@ pub struct Type3Glyphs {
     pub font_box: Option<Rect>,
     /// By code, the box in glyph space the glyph's `d1` declares.
     pub code_boxes: HashMap<u8, Rect>,
+    /// The codes no box covers whose glyph paints nothing, such as a space.
+    pub blank: std::collections::HashSet<u8>,
 }
 
 impl Type3Glyphs {
@@ -83,7 +85,16 @@ impl Type3Glyphs {
                 own.bottom().max(font.bottom()),
             )),
             (Some(only), None) | (None, Some(only)) => Some(*only),
-            (None, None) => None,
+            // No ink, so it goes or stays with the letters around it.
+            (None, None) => {
+                if !u8::try_from(code).is_ok_and(|code| self.blank.contains(&code)) {
+                    return None;
+                }
+                let band = self.code_boxes.values().fold((0.0f32, 0.0f32), |(low, high), b| {
+                    (low.min(b.top()), high.max(b.bottom()))
+                });
+                Some(Rect::from_points(0.0, band.0, 0.0, band.1))
+            },
         }
     }
 }
