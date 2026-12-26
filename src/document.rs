@@ -3036,44 +3036,31 @@ impl PdfDocument {
                 obj_ref.id
             );
 
-            // xref flags the object free, but this may be xref corruption
-            // rather than an actual deletion. Run two recovery paths before
-            // falling back to §7.3.10's null. The branches below apply
-            // uniformly for all object ids (critical low-numbered catalog
-            // objects and page objects in the thousands); previously low
-            // ids took a separate "fall through to loading logic" path
-            // that silently hit the Free arm of the entry_type match
-            // still ended up Null.
-            //
-            // Recovery path 1 — standalone `N G obj` marker in the file
-            // body. `scan_for_object` builds a whole-file offset map once
-            // per document and caches it, so the amortised cost is a
-            // single O(filesize) pass no matter how many free-marked
-            // objects we probe.
-            if let Ok(scanned_offset) = self.scan_for_object(obj_ref) {
-                log::debug!(
-                    "Object {} marked free in xref but found in file scan at offset {}; recovering",
-                    obj_ref.id,
-                    scanned_offset
-                );
-                RESOLVING_STACK.with(|s| {
-                    s.borrow_mut().insert(obj_ref);
-                });
-                RECURSION_DEPTH.with(|d| *d.borrow_mut() += 1);
-                let result = self.load_uncompressed_object(obj_ref, scanned_offset);
-                RECURSION_DEPTH.with(|d| *d.borrow_mut() -= 1);
-                RESOLVING_STACK.with(|s| {
-                    s.borrow_mut().remove(&obj_ref);
-                });
-                return result;
-            }
-
-            // ── pdf_manipulator patch: the sweep is for a damaged table, runs once and is remembered ──
-            // Recovery path 2: compressed in an object stream. Only a table that
-            // had to be rebuilt is doubted: a table that reads is believed, a
-            // free object of it is the null object (ISO 32000-1 7.3.10), and an
-            // object stream that still lists it holds what was deleted.
+            // ── pdf_manipulator patch: a free entry of a table that reads is the null object ──
+            // Only a table that had to be rebuilt is doubted. One that reads is
+            // believed: an incremental update deletes an object by marking it
+            // free and leaving its body in the file, so a search for the body
+            // would bring the deleted object back (ISO 32000-1 7.3.10, 7.5.4).
+            // A rebuilt table is searched: first for the object's own header,
+            // then in the object streams.
             if self.xref_repaired {
+                if let Ok(scanned_offset) = self.scan_for_object(obj_ref) {
+                    log::debug!(
+                        "Object {} marked free in xref but found in file scan at offset {}; recovering",
+                        obj_ref.id,
+                        scanned_offset
+                    );
+                    RESOLVING_STACK.with(|s| {
+                        s.borrow_mut().insert(obj_ref);
+                    });
+                    RECURSION_DEPTH.with(|d| *d.borrow_mut() += 1);
+                    let result = self.load_uncompressed_object(obj_ref, scanned_offset);
+                    RECURSION_DEPTH.with(|d| *d.borrow_mut() -= 1);
+                    RESOLVING_STACK.with(|s| {
+                        s.borrow_mut().remove(&obj_ref);
+                    });
+                    return result;
+                }
                 if let Some(object) = self.compressed_in_a_stream(obj_ref)? {
                     return Ok(object);
                 }
@@ -26773,6 +26760,12 @@ fn validate_root_loadable<R: Read + Seek>(
         Some(r) => r,
         None => return false, // No /Root at all — can't validate
     };
+    // ── pdf_manipulator patch: a free entry of a table that reads is the null object ──
+    // A table that marks its /Root free holds no catalog, so it is rebuilt.
+    if xref.get(root_ref.id).is_some_and(|e| !e.in_use) {
+        return false;
+    }
+    // ── end pdf_manipulator patch ──
     validate_object_at_offset(reader, xref, root_ref)
 }
 

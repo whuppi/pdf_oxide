@@ -34,8 +34,10 @@ fn file(objects: &[(u32, Vec<u8>)], free: &[u32]) -> Vec<u8> {
     }
     let table = pdf.len();
     pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", highest + 1).as_bytes());
-    for offset in &offsets[1..] {
+    for (id, offset) in offsets.iter().enumerate().skip(1) {
         match offset {
+            // A free object may keep its body: that is what an update leaves.
+            Some(_) if free.contains(&(id as u32)) => pdf.extend_from_slice(b"0000000000 00001 f \n"),
             Some(at) => pdf.extend_from_slice(format!("{at:010} 00000 n \n").as_bytes()),
             None => pdf.extend_from_slice(b"0000000000 00000 f \n"),
         }
@@ -114,6 +116,50 @@ fn a_free_object_of_a_healthy_table_is_null_and_no_stream_is_swept() {
         (both, doc.sweeps.load(Ordering::Relaxed))
     });
     assert_eq!(answered, ((Object::Null, Object::Null), 0));
+}
+
+/// No Dart battery can observe it: it reads one object by its number.
+#[test]
+fn a_free_object_of_a_healthy_table_is_null_though_its_body_is_in_the_file() {
+    let answered = answers(|| {
+        let pdf = file(
+            &[
+                plain(1, "<< /Type /Catalog /Pages 2 0 R /Gone 4 0 R >>"),
+                plain(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+                plain(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>"),
+                plain(4, "<< /Deleted true >>"),
+            ],
+            &[4],
+        );
+        let doc = PdfDocument::from_bytes(pdf).expect("opens");
+        let first = load(&doc, 4);
+        doc.clear_object_cache();
+        (first, load(&doc, 4), doc.sweeps.load(Ordering::Relaxed))
+    });
+    assert_eq!(answered, (Object::Null, Object::Null, 0));
+}
+
+/// No Dart battery can observe it: it tells a rebuilt table from one that read.
+/// The free entry here keeps the offset of the catalog's own body, so only
+/// the mark says the table holds no catalog.
+#[test]
+fn a_root_marked_free_opens_through_the_rebuild() {
+    let answered = answers(|| {
+        let mut pdf = file(
+            &[
+                plain(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+                plain(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+                plain(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>"),
+            ],
+            &[],
+        );
+        let entry = b"0000000009 00000 n \n";
+        let at = pdf.windows(entry.len()).position(|w| w == entry).expect("the catalog's entry");
+        pdf[at + 17] = b'f';
+        let doc = PdfDocument::from_bytes(pdf).expect("opens");
+        (doc.xref_repaired(), doc.page_count().expect("counts"))
+    });
+    assert_eq!(answered, (true, 1));
 }
 
 /// No Dart battery can observe it: it counts the sweeps, which no result shows.
