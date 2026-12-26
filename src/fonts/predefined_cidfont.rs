@@ -512,8 +512,8 @@ mod tests {
         assert_eq!(strip_cmap_suffix("STSong-Light"), "STSong-Light");
     }
 
-    // ── pdf_manipulator patch: the CJK CID tables come with extract ──
-    #[cfg(feature = "extract")]
+    // ── pdf_manipulator patch: the CJK CID tables come with extract or rendering ──
+    #[cfg(any(feature = "extract", feature = "rendering"))]
     // ── end pdf_manipulator patch ──
     #[test]
     fn character_collection_cid_to_unicode_routes_to_correct_table() {
