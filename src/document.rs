@@ -608,6 +608,10 @@ pub struct PdfDocument {
     /// Object streams decoded since the document opened.
     objstm_inflations: AtomicUsize,
     // ── end pdf_manipulator patch ──
+    // ── pdf_manipulator patch: a signature's Contents is never encrypted ──
+    /// The object numbers a signature field's `/V` names, found once.
+    signature_values: Mutex<Option<Arc<HashSet<u32>>>>,
+    // ── end pdf_manipulator patch ──
     /// Cache of XObject refs known to NOT be Form XObjects (i.e., Image or unknown).
     /// Used by text extraction to skip expensive full-object loads for images.
     image_xobject_cache: Mutex<HashSet<ObjectRef>>,
@@ -1251,6 +1255,7 @@ impl PdfDocument {
             running_artifact_signatures,
             article_threads_cache,
             output_intent_cmyk_profile_cache,
+            signature_values,
         } = self;
         self.clear_object_cache();
         font_cache.lock_or_recover().clear();
@@ -1279,6 +1284,7 @@ impl PdfDocument {
         *running_artifact_signatures.lock_or_recover() = None;
         *article_threads_cache.lock_or_recover() = None;
         *output_intent_cmyk_profile_cache.lock_or_recover() = None;
+        *signature_values.lock_or_recover() = None;
     }
     // ── end pdf_manipulator patch ──
 
@@ -1537,6 +1543,9 @@ impl PdfDocument {
             // ── pdf_manipulator patch: the last object stream decoded is kept for its next member ──
             objstm_memo: Mutex::new(None),
             objstm_inflations: AtomicUsize::new(0),
+            // ── end pdf_manipulator patch ──
+            // ── pdf_manipulator patch: a signature's Contents is never encrypted ──
+            signature_values: Mutex::new(None),
             // ── end pdf_manipulator patch ──
             image_xobject_cache: Mutex::new(HashSet::new()),
             xobject_text_free_cache: Mutex::new(HashSet::new()),
@@ -3372,6 +3381,129 @@ impl PdfDocument {
     }
     // ── end pdf_manipulator patch ──
 
+    // ── pdf_manipulator patch: a signature's Contents is never encrypted ──
+    /// The object numbers a signature field's `/V` names. Empty while they
+    /// are being looked for, and when the walk for them fails.
+    pub(crate) fn signature_value_ids(&self) -> Arc<HashSet<u32>> {
+        thread_local! {
+            static LOOKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        if let Some(ids) = self.signature_values.lock_or_recover().as_ref() {
+            return Arc::clone(ids);
+        }
+        if LOOKING.replace(true) {
+            return Arc::default();
+        }
+        // Cleared on the way out, a panic's included.
+        struct Looked;
+        impl Drop for Looked {
+            fn drop(&mut self) {
+                LOOKING.set(false);
+            }
+        }
+        let _looked = Looked;
+        // A walk that failed or was cancelled is not an answer to keep.
+        let Ok(fields) = crate::host::signature_fields::signature_fields(self) else {
+            return Arc::default();
+        };
+        let ids: Arc<HashSet<u32>> =
+            Arc::new(fields.iter().filter_map(|field| field.value.as_reference().map(|r| r.id)).collect());
+        *self.signature_values.lock_or_recover() = Some(Arc::clone(&ids));
+        ids
+    }
+
+    /// Whether object `id` is a signature dictionary, whose `/Contents` is
+    /// not encrypted (ISO 32000-2 7.6.2). Only a dictionary with the two
+    /// entries a signature holds is looked up.
+    fn is_signature_value(&self, id: u32, object: &Object) -> bool {
+        object
+            .as_dict()
+            .is_some_and(|d| d.contains_key("ByteRange") && d.contains_key("Contents"))
+            && self.signature_value_ids().contains(&id)
+    }
+    // ── end pdf_manipulator patch ──
+
+    // ── pdf_manipulator patch: a signature is checked against the place it was signed at ──
+    #[cfg(feature = "signatures")]
+    /// The dictionary object the table puts at a place in the file, loaded
+    /// from that place and past the cache, with where its bytes start and
+    /// where its `endobj` ends. `None` for an object the table does not hold
+    /// uncompressed and in use, or whose bytes at that offset are not it.
+    pub(crate) fn object_in_place(&self, obj_ref: ObjectRef) -> Result<Option<(Object, u64, u64)>> {
+        let Some(entry) = self.xref.get(obj_ref.id) else { return Ok(None) };
+        if !entry.in_use || entry.entry_type != crate::xref::XRefEntryType::Uncompressed {
+            return Ok(None);
+        }
+        let offset = entry.offset;
+        let mut window = Window::new(&self.source, offset);
+        while window.buf.len() < 64 && window.grow()? {}
+        let is_space = |b: &u8| b.is_ascii_whitespace() || *b == 0;
+        let head = &window.buf;
+        let skip = head.iter().take_while(|b| is_space(b)).count();
+        let mut at = skip;
+        let mut word = || {
+            let spaces = head[at..].iter().take_while(|b| is_space(b)).count();
+            at += spaces;
+            let digits = head[at..].iter().take_while(|b| b.is_ascii_digit()).count();
+            let number = std::str::from_utf8(&head[at..at + digits]).ok()?.parse::<u64>().ok();
+            at += digits;
+            number
+        };
+        let (number, generation) = (word(), word());
+        let spaces = head[at..].iter().take_while(|b| is_space(b)).count();
+        at += spaces;
+        if number != Some(u64::from(obj_ref.id))
+            || generation != Some(u64::from(obj_ref.gen))
+            || !head[at..].starts_with(b"obj")
+        {
+            return Ok(None);
+        }
+        let mut scan = BodyScan::new(at + 3);
+        let end = loop {
+            if let Some(end) = scan.find(&window.buf) {
+                break end;
+            }
+            if !window.grow()? {
+                return Ok(None);
+            }
+        };
+        let BodyEnd::EndObj(end) = end else { return Ok(None) };
+        let _load_guard = self.load_lock.lock_or_recover();
+        RECURSION_DEPTH.with(|d| *d.borrow_mut() += 1);
+        let object = self.load_uncompressed_object(obj_ref, offset);
+        RECURSION_DEPTH.with(|d| *d.borrow_mut() -= 1);
+        Ok(Some((object?, offset + skip as u64, offset + (end + b"endobj".len()) as u64)))
+    }
+
+    #[cfg(feature = "signatures")]
+    /// The file's first `len` bytes as a document of their own, decrypted as
+    /// this one is.
+    pub(crate) fn open_prefix(&self, len: u64) -> Result<PdfDocument> {
+        let bytes = crate::source::Prefix::new(Arc::clone(&self.source), len);
+        let prefix = Self::from_external_reader(Box::new(bytes))?;
+        if let Some(handler) = self.source.handler() {
+            prefix.source.set_handler(Some(handler));
+            prefix.clear_object_cache();
+        }
+        Ok(prefix)
+    }
+
+    #[cfg(feature = "signatures")]
+    /// The object numbers the cross-reference table lists.
+    pub(crate) fn object_numbers(&self) -> impl Iterator<Item = u32> + '_ {
+        self.xref.all_object_numbers()
+    }
+
+    #[cfg(feature = "signatures")]
+    /// Where the table puts object `id`: its kind, its offset (or the object
+    /// stream it sits in) and its generation (or index). `None` for a free
+    /// or unlisted number.
+    pub(crate) fn object_entry(&self, id: u32) -> Option<(crate::xref::XRefEntryType, u64, u16)> {
+        let entry = self.xref.get(id).filter(|e| e.in_use)?;
+        Some((entry.entry_type, entry.offset, entry.generation))
+    }
+    // ── end pdf_manipulator patch ──
+
     /// Promote labels in rowspan-sparse columns so they sort at the top
     /// of their data-row block instead of landing mid-group.
     ///
@@ -3859,6 +3991,9 @@ impl PdfDocument {
         obj: &mut Object,
         obj_num: u32,
         gen_num: u32,
+        // ── pdf_manipulator patch: a signature's Contents is never encrypted ──
+        signature: bool,
+        // ── end pdf_manipulator patch ──
     ) {
         match obj {
             Object::String(bytes) => match handler.decrypt_string(bytes, obj_num, gen_num) {
@@ -3874,15 +4009,17 @@ impl PdfDocument {
             },
             Object::Array(items) => {
                 for item in items {
-                    Self::decrypt_strings_in_object(handler, item, obj_num, gen_num);
+                    // ── pdf_manipulator patch: a signature's Contents is never encrypted ──
+                    Self::decrypt_strings_in_object(handler, item, obj_num, gen_num, false);
+                    // ── end pdf_manipulator patch ──
                 }
             },
             // ── pdf_manipulator patch: a signature's Contents is never encrypted ──
             Object::Dictionary(dict) => {
-                let clear = crate::encryption::is_clear_signature_contents(dict, "Contents");
+                let field = crate::host::signature_fields::is_signature_field(dict);
                 for (key, value) in dict.iter_mut() {
-                    if !(clear && key == "Contents") {
-                        Self::decrypt_strings_in_object(handler, value, obj_num, gen_num);
+                    if !(signature && key == "Contents") {
+                        Self::decrypt_strings_in_object(handler, value, obj_num, gen_num, field && key == "V");
                     }
                 }
             },
@@ -3892,7 +4029,9 @@ impl PdfDocument {
                 // `decode_stream_with_encryption`. Its dict may still
                 // contain encrypted strings (e.g., /Metadata).
                 for value in dict.values_mut() {
-                    Self::decrypt_strings_in_object(handler, value, obj_num, gen_num);
+                    // ── pdf_manipulator patch: a signature's Contents is never encrypted ──
+                    Self::decrypt_strings_in_object(handler, value, obj_num, gen_num, false);
+                    // ── end pdf_manipulator patch ──
                 }
             },
             _ => {},
@@ -4196,6 +4335,9 @@ impl PdfDocument {
             if let Some(handler) = self.source.handler() {
                 // ── end pdf_manipulator patch ──
                 if handler.is_authenticated() {
+                    // ── pdf_manipulator patch: a signature's Contents is never encrypted ──
+                    let signature = self.is_signature_value(obj_ref.id, &obj);
+                    // ── end pdf_manipulator patch ──
                     Self::decrypt_strings_in_object(
                         // ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
                         &handler,
@@ -4203,6 +4345,9 @@ impl PdfDocument {
                         &mut obj,
                         obj_ref.id,
                         obj_ref.gen as u32,
+                        // ── pdf_manipulator patch: a signature's Contents is never encrypted ──
+                        signature,
+                        // ── end pdf_manipulator patch ──
                     );
                 }
             }

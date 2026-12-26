@@ -789,20 +789,6 @@ pub fn generate_file_id() -> (Vec<u8>, Vec<u8>) {
     (id.clone(), id)
 }
 
-// ── pdf_manipulator patch: a signature's Contents is never encrypted ──
-/// Whether `key` of `dict` is written and read unencrypted: the `/Contents` of
-/// a signature dictionary (ISO 32000-2 7.6.2). `/Type` is optional there, so
-/// the two entries it must have tell it apart.
-pub(crate) fn is_clear_signature_contents(
-    dict: &std::collections::HashMap<String, crate::object::Object>,
-    key: &str,
-) -> bool {
-    key == "Contents"
-        && dict.contains_key("ByteRange")
-        && matches!(dict.get("Filter"), Some(crate::object::Object::Name(_)))
-}
-// ── end pdf_manipulator patch ──
-
 #[cfg(test)]
 mod tests {
     use super::*;

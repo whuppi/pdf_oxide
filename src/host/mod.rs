@@ -35,6 +35,9 @@ pub mod engine_state;
 pub mod ops;
 pub(crate) mod page_prune;
 pub(crate) mod sanitize_objects;
+#[cfg(feature = "signatures")]
+pub(crate) mod signature_changes;
+pub(crate) mod signature_fields;
 #[cfg(feature = "rendering")]
 pub(crate) mod chunked;
 #[cfg(feature = "rendering")]

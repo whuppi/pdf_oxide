@@ -166,6 +166,47 @@ impl Source {
     }
 }
 
+#[cfg(feature = "signatures")]
+/// Reads the first `len` bytes of a source as a file of their own.
+pub(crate) struct Prefix {
+    source: Arc<Source>,
+    len: u64,
+    at: u64,
+}
+
+#[cfg(feature = "signatures")]
+impl Prefix {
+    pub(crate) fn new(source: Arc<Source>, len: u64) -> Self {
+        Self { source, len, at: 0 }
+    }
+}
+
+#[cfg(feature = "signatures")]
+impl Read for Prefix {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let want = buf.len().min(self.len.saturating_sub(self.at).try_into().unwrap_or(usize::MAX));
+        let n = self.source.read_at(self.at, &mut buf[..want]).map_err(io::Error::other)?;
+        self.at += n as u64;
+        Ok(n)
+    }
+}
+
+#[cfg(feature = "signatures")]
+impl Seek for Prefix {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let target = match pos {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::End(delta) => self.len.checked_add_signed(delta),
+            SeekFrom::Current(delta) => self.at.checked_add_signed(delta),
+        };
+        let Some(target) = target else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "seek before the start"));
+        };
+        self.at = target;
+        Ok(target)
+    }
+}
+
 /// Reads `[at, end)` of a source in pieces.
 pub(crate) struct SourceRead<'a> {
     source: &'a Source,

@@ -5753,6 +5753,20 @@ impl DocumentEditor {
                 (None, None, None)
             };
 
+        // ── pdf_manipulator patch: a signature's Contents is never encrypted ──
+        // The signature dictionaries keep the ids of their source, or the
+        // ids the merge gave them.
+        let serializer = if encryption_handler.is_some() {
+            let mut signatures = (*self.source.signature_value_ids()).clone();
+            for merged in &self.merged_sources {
+                signatures.extend(merged.doc.signature_value_ids().iter().filter_map(|id| merged.id_map.get(id)));
+            }
+            serializer.clearing_signature_contents(signatures)
+        } else {
+            serializer
+        };
+        // ── end pdf_manipulator patch ──
+
         // ── pdf_manipulator patch: non-stream objects wait in the packer for an object stream ──
         // Returns no bytes for such an object: the caller's `write_all` of
         // them writes nothing and its xref push records an offset the xref

@@ -31,6 +31,10 @@ struct Layout {
     byte_range: Option<fn(usize, usize, usize) -> String>,
     /// Sign the first range alone, for a `/ByteRange` whose second is empty.
     first_range_alone: bool,
+    /// Entries added to the signature dictionary.
+    signature_entries: &'static str,
+    /// Entries added to the page.
+    page_entries: &'static str,
 }
 
 impl Default for Layout {
@@ -42,6 +46,8 @@ impl Default for Layout {
             contents: None,
             byte_range: None,
             first_range_alone: false,
+            signature_entries: "",
+            page_entries: "",
         }
     }
 }
@@ -85,9 +91,11 @@ fn signed_page(page: &str, layout: Layout) -> Vec<u8> {
     let objects = [
         "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /SigFlags 3 >> >>".to_string(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 6 0 R /Annots [4 0 R] \
-         /Resources << /Font << /F1 7 0 R >> >> >>"
-            .to_string(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 6 0 R /Annots [4 0 R] \
+             /Resources << /Font << /F1 7 0 R >> >> {} >>",
+            layout.page_entries
+        ),
         "<< /FT /Sig /T (s) /Type /Annot /Subtype /Widget /Rect [0 0 0 0] /P 3 0 R /V 5 0 R >>".to_string(),
         String::new(),
         stream(page),
@@ -106,8 +114,8 @@ fn signed_page(page: &str, layout: Layout) -> Vec<u8> {
         pdf.extend_from_slice(
             format!(
                 "5 0 obj\n<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /{} /Name (Somebody Else) \
-                 /Reason (approved) /M (D:20260101000000Z) /ByteRange ",
-                layout.sub_filter
+                 /Reason (approved) /M (D:20260101000000Z) {} /ByteRange ",
+                layout.sub_filter, layout.signature_entries
             )
             .as_bytes(),
         );
@@ -151,18 +159,28 @@ fn signed_page(page: &str, layout: Layout) -> Vec<u8> {
 
 /// `file` with one more signature field, signed over all of it.
 fn countersigned(file: &[u8]) -> Vec<u8> {
+    countersigned_with(file, None)
+}
+
+/// [`countersigned`], whose field is also a widget of the page when `rect`
+/// is given.
+fn countersigned_with(file: &[u8], rect: Option<&str>) -> Vec<u8> {
     let catalog = "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 20 0 R] /SigFlags 3 >> >>";
-    let field = "<< /FT /Sig /T (t) /V 21 0 R >>";
+    let mut objects = vec![(1, catalog.to_string())];
+    let widget = rect.map_or_else(String::new, |rect| format!("/Type /Annot /Subtype /Widget /Rect {rect} /P 3 0 R"));
+    if rect.is_some() {
+        let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 6 0 R /Annots [4 0 R 20 0 R] \
+                    /Resources << /Font << /F1 7 0 R >> >>  >>";
+        objects.push((3, page.to_string()));
+    }
+    objects.push((20, format!("<< /FT /Sig /T (t) /V 21 0 R {widget} >>")));
     let placeholder = format!(
         "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /ByteRange {} /Contents <{}> >>",
         " ".repeat(48),
         "0".repeat(HEX)
     );
-    let mut pdf = append(
-        file,
-        &[(1, catalog.to_string()), (20, field.to_string()), (21, placeholder)],
-        true,
-    );
+    objects.push((21, placeholder));
+    let mut pdf = append(file, &objects, true);
     let range_at = file.len() + find(&pdf[file.len()..], b"/ByteRange ") + b"/ByteRange ".len();
     let start = file.len() + find(&pdf[file.len()..], b"/Contents <") + b"/Contents ".len();
     let gap = (start, start + HEX + 2);
@@ -323,25 +341,29 @@ fn a_byte_range_that_is_not_four_whole_numbers_is_invalid() {
     }
 }
 
-/// An empty second range is a range: the signature is over the first alone,
-/// and the bytes after its `/Contents` are reported as not covered.
+/// An empty second range leaves everything after the gap unsigned, the end of
+/// the signature's own object with it, so words could be added there.
 ///
 /// No Dart battery can observe it: it signs files whose bytes are laid out by hand.
 #[test]
-fn an_empty_second_range_covers_no_more_than_the_first() {
+fn an_empty_second_range_leaves_the_signature_unsigned() {
     let file = signed(Layout {
         byte_range: Some(|a, b, _| format!("[0 {a} {b} 0]")),
         first_range_alone: true,
         ..Default::default()
     });
-    assert_eq!(verdict(file), (Some("changedAfterSigning"), vec![("valid", false)]));
+    assert_eq!(verdict(file), (Some("invalid"), vec![("invalid", false)]));
 }
 
 /// `base`, encrypted by the editor, with a signature appended by hand. The
 /// update holds no string but `/Contents`, which stays as written.
 fn signed_encrypted(algorithm: EncryptionAlgorithm) -> Vec<u8> {
-    let plain = signed_page(PAGE, Layout::default());
-    let mut editor = DocumentEditor::from_bytes(plain).expect("opens");
+    let unsigned = plain(&[
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+    ]);
+    let mut editor = DocumentEditor::from_bytes(unsigned).expect("opens");
     let config = EncryptionConfig::new("", "owner").with_algorithm(algorithm);
     let options = SaveOptions {
         compress: false,
@@ -437,6 +459,234 @@ fn a_signature_of_an_encrypted_file_is_read_as_written() {
     }
 }
 
+/// The body of the signature object of [`signed_page`], as `file` writes it.
+fn signature_body(file: &[u8]) -> String {
+    let start = find(file, b"5 0 obj\n") + b"5 0 obj\n".len();
+    let end = start + find(&file[start..], b"\nendobj");
+    String::from_utf8(file[start..end].to_vec()).expect("ascii")
+}
+
+/// A later update that defines the signature's object again with the signed
+/// range and blob, and other words about them, is not read as signed: the
+/// words beside a verdict come from the signed bytes.
+///
+/// No Dart battery can observe it: it signs files whose bytes are laid out by hand.
+#[test]
+fn a_signature_dictionary_redefined_after_signing_is_never_valid() {
+    let file = signed(Layout::default());
+    let other = signature_body(&file)
+        .replace("(approved)", "(other)")
+        .replace("(Somebody Else)", "(Nobody)")
+        .replace("D:20260101000000Z", "D:20270101000000Z");
+    let forged = append(&file, &[(5, other)], true);
+    let signature = first(forged.clone());
+    assert_ne!(signature.status, "valid", "{:?}", signature.reason);
+    let signed = first(file);
+    assert_eq!(
+        (signature.reason, signature.stated_name, signature.signing_time),
+        (signed.reason, signed.stated_name, signed.signing_time)
+    );
+    must_be(forged, "invalid", "a redefined signature dictionary");
+}
+
+/// A change after signing is not hidden by a later signature, made with any
+/// key, over the changed file.
+///
+/// No Dart battery can observe it: it signs files whose bytes are laid out by hand.
+#[test]
+fn a_change_followed_by_another_signature_does_not_read_as_untouched() {
+    let changed = append(&signed(Layout::default()), &[(6, stream("BT /F1 24 Tf 20 100 Td (PAY 9999) Tj ET"))], true);
+    let file = countersigned(&changed);
+    let (all, each) = verdict(file.clone());
+    assert_eq!(all, Some("changedAfterSigning"), "{each:?}");
+    assert_eq!(first(file).updates_after_signing, "other");
+}
+
+/// What a later signature adds is told from what changes the content, and a
+/// drawn signature from an invisible one.
+///
+/// No Dart battery can observe it: it signs files whose bytes are laid out by hand.
+#[test]
+fn a_later_signature_alone_is_told_from_a_change() {
+    use crate::host::signature_changes::{updates_after, Updates};
+    let file = signed(Layout::default());
+    let len = file.len() as u64;
+    let cases = [
+        ("no widget", countersigned_with(&file, None), Updates::Signatures),
+        ("invisible", countersigned_with(&file, Some("[0 0 0 0]")), Updates::Signatures),
+        ("drawn", countersigned_with(&file, Some("[0 0 200 200]")), Updates::VisibleSignature),
+    ];
+    for (what, later, updates) in cases {
+        let doc = open(later.clone());
+        assert_eq!(updates_after(&doc, len).expect("compares"), updates, "{what}");
+        assert_eq!(first(later.clone()).updates_after_signing, "signatures", "{what}");
+        must_be(later, "valid", what);
+    }
+    assert_eq!(updates_after(&open(file), len).expect("compares"), Updates::None);
+}
+
+/// A reference the signer's revision left unfilled, filled later, and an
+/// object of the content passed off as part of a validation store, are
+/// changes.
+///
+/// No Dart battery can observe it: it signs files whose bytes are laid out by hand.
+#[test]
+fn a_later_update_cannot_pass_content_off_as_signature_material() {
+    let dangling = signed(Layout { page_entries: "/Thumb 30 0 R", ..Default::default() });
+    let filled = append(&dangling, &[(30, stream("x"))], true);
+    must_be(filled, "changedAfterSigning", "a filled reference");
+
+    let catalog = "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /SigFlags 3 >> /DSS << /Certs [6 0 R] >> >>";
+    let update = [(1, catalog.to_string()), (6, stream("0 0 200 200 re f"))];
+    must_be(append(&signed(Layout::default()), &update, true), "changedAfterSigning", "content named as a certificate");
+}
+
+/// A table rebuilt by a byte scan names objects no one stated, so nothing of
+/// such a file is checked.
+///
+/// No Dart battery can observe it: it signs files whose bytes are laid out by hand.
+#[test]
+fn a_file_with_a_rebuilt_table_is_not_checked() {
+    let mut file = signed(Layout::default());
+    file.extend_from_slice(b"startxref\n999999999\n%%EOF\n");
+    assert_eq!(verdict(file.clone()), (Some("notChecked"), vec![("notChecked", false)]));
+    let signature = first(file);
+    assert_eq!((signature.reason, signature.signer_name), (None, None));
+}
+
+/// Every signature field is listed: one that inherits `/FT`, one the form
+/// does not list; two fields with one value are one signature.
+///
+/// No Dart battery can observe it: it signs files whose bytes are laid out by hand.
+#[test]
+fn every_signature_field_is_listed_once() {
+    let file = signed(Layout::default());
+    let catalog = |fields: &str| format!("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields {fields} >> >>");
+    let widget = "<< /Type /Annot /Subtype /Widget /Rect [0 0 0 0] /P 3 0 R /Parent 20 0 R >>";
+    let inherited = [
+        (1, catalog("[20 0 R]")),
+        (4, widget.to_string()),
+        (20, "<< /FT /Sig /T (s) /V 5 0 R /Kids [4 0 R] >>".to_string()),
+    ];
+    assert_eq!(listed(&mut open(append(&file, &inherited, true))).len(), 1, "inherited");
+    let outside = [(1, catalog("[]"))];
+    assert_eq!(listed(&mut open(append(&file, &outside, true))).len(), 1, "outside the form");
+    let shared = [
+        (1, catalog("[4 0 R 20 0 R]")),
+        (20, "<< /FT /Sig /T (t) /V 5 0 R >>".to_string()),
+    ];
+    assert_eq!(listed(&mut open(append(&file, &shared, true))).len(), 1, "one value, two fields");
+}
+
+/// The ranges and the gap are looked at before the blob, so a format that is
+/// not checked does not hide a file laid out wrong.
+///
+/// No Dart battery can observe it: it signs files whose bytes are laid out by hand.
+#[test]
+fn a_layout_fault_is_invalid_whatever_the_format() {
+    let wrong_gap = signed(Layout { sub_filter: "ETSI.RFC3161", in_gap: " ", ..Default::default() });
+    must_be(wrong_gap, "invalid", "a byte beside the blob");
+    let wrong_range = signed(Layout {
+        sub_filter: "adbe.x509.rsa_sha1",
+        byte_range: Some(|_, _, _| "[0 0 0 0]".into()),
+        ..Default::default()
+    });
+    must_be(wrong_range, "invalid", "a range of nothing");
+}
+
+/// What a certification signature permits is read from it, and a later
+/// signature past that limit is a change.
+///
+/// No Dart battery can observe it: the package signs no certification.
+#[test]
+fn a_certification_limit_is_read_and_held() {
+    let certified = |entries| signed(Layout { signature_entries: entries, ..Default::default() });
+    let cases = [
+        ("/Reference [<< /TransformMethod /DocMDP /TransformParams << /P 1 >> >>]", "validationData", "changedAfterSigning"),
+        ("/Reference [<< /TransformMethod /DocMDP /TransformParams << /P 2 >> >>]", "formFilling", "valid"),
+        ("/Reference [<< /TransformMethod /DocMDP /TransformParams << /P 3 >> >>]", "annotations", "valid"),
+        ("/Reference [<< /TransformMethod /DocMDP >>]", "formFilling", "valid"),
+        ("/Reference 99 0 R", "validationData", "changedAfterSigning"),
+    ];
+    for (entries, limit, status) in cases {
+        let file = certified(entries);
+        assert_eq!(first(file.clone()).permitted_updates, Some(limit), "{entries}");
+        assert_eq!(first(file.clone()).signed_size_bytes, Some(file.len() as u64), "{entries}");
+        must_be(countersigned(&file), status, entries);
+    }
+    assert_eq!(first(signed(Layout::default())).permitted_updates, None);
+}
+
+/// A dictionary that only looks like a signature dictionary, an annotation or
+/// a stream, is encrypted like any other: `/Contents` is left in clear only
+/// in the dictionary a signature field's `/V` names.
+///
+/// No Dart battery can observe it: it reads the saved bytes.
+#[test]
+fn only_a_signature_fields_value_keeps_contents_in_clear() {
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 5 0 R /Annots [4 0 R] >>",
+        "<< /Type /Annot /Subtype /Text /Rect [0 0 9 9] /Contents (private note) /ByteRange [] /Filter /X >>",
+        "<< /Length 0 /Contents (private stream) /ByteRange [] /Filter /FlateDecode >>\nstream\n\nendstream",
+    ];
+    let mut editor = DocumentEditor::from_bytes(plain(&objects)).expect("opens");
+    let config = EncryptionConfig::new("", "owner").with_algorithm(EncryptionAlgorithm::Aes256);
+    let options = SaveOptions {
+        compress: false,
+        object_streams: false,
+        ..SaveOptions::with_encryption(config)
+    };
+    let saved = editor.save_to_bytes_with_options(options).expect("encrypts");
+    for secret in [&b"private note"[..], b"private stream"] {
+        assert!(!saved.windows(secret.len()).any(|w| w == secret), "{}", String::from_utf8_lossy(secret));
+    }
+    let doc = open(saved);
+    let annotation = (1..10)
+        .filter_map(|id| doc.load_object(crate::object::ObjectRef::new(id, 0)).ok())
+        .find_map(|o| o.as_dict().and_then(|d| d.get("Contents")?.as_string().map(<[u8]>::to_vec)));
+    assert_eq!(annotation.as_deref(), Some(&b"private note"[..]));
+}
+
+/// A walk for the signature values that was cancelled is run again, never kept
+/// as "there are none": a later read would decrypt a signature's `/Contents`.
+///
+/// No Dart battery can observe it: it cancels at a poll of its own choosing.
+#[test]
+fn a_cancelled_walk_for_signature_values_is_not_kept() {
+    let doc = open(signed(Layout::default()));
+    {
+        let check = crate::cancel::CancelCheck::tripping_at(1);
+        let _job = crate::cancel::enter(&check);
+        assert!(doc.signature_value_ids().is_empty());
+    }
+    assert_eq!(doc.signature_value_ids().iter().copied().collect::<Vec<_>>(), [5]);
+}
+
+/// A document of `objects`, numbered from 1, with its table.
+fn plain(objects: &[&str]) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, body) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", index + 1).as_bytes());
+    }
+    let at = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes());
+    for offset in &offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{at}\n%%EOF\n", offsets.len() + 1).as_bytes(),
+    );
+    pdf
+}
+
+fn open(bytes: Vec<u8>) -> PdfDocument {
+    PdfDocument::from_bytes(bytes).expect("opens")
+}
+
 /// The `/Contents` of the file's one signature, as a reader gets it.
 fn blob(bytes: Vec<u8>) -> Vec<u8> {
     let mut doc = PdfDocument::from_bytes(bytes).expect("opens");
@@ -502,12 +752,14 @@ fn a_page_replaced_after_signing_is_not_the_signed_file() {
     }
 }
 
-/// An honest later update is an update too: a long-term validation store
-/// appended after signing.
+/// An honest later update: a long-term validation store appended after signing
+/// adds to the file and changes nothing the signer saw.
 #[test]
-fn a_validation_store_appended_after_signing_is_reported() {
+fn a_validation_store_appended_after_signing_is_no_change_to_the_content() {
     let catalog = "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /SigFlags 3 >> /DSS << >> >>";
-    must_be(append(&signed(Layout::default()), &[(1, catalog.to_string())], true), "changedAfterSigning", "a DSS update");
+    let updated = append(&signed(Layout::default()), &[(1, catalog.to_string())], true);
+    assert_eq!(verdict(updated.clone()), (Some("valid"), vec![("valid", false)]));
+    assert_eq!(first(updated).updates_after_signing, "validationData");
 }
 
 /// Shadow attacks: the document is signed honestly while an overlay hides what

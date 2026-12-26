@@ -5,11 +5,23 @@
 //! upstream verifier — the host streams the hash instead of holding the
 //! whole file in memory, and it does not check certificate trust or
 //! revocation.
+//!
+//! A verdict is bound to a place in the file: the signature dictionary must
+//! be the object written inside the bytes it signs, and every word shown
+//! about a signature comes from those bytes.
 
 #[cfg(feature = "signatures")]
 use crate::error::Result;
 #[cfg(feature = "signatures")]
 use crate::document::PdfDocument;
+#[cfg(feature = "signatures")]
+use crate::host::signature_changes::{updates_after, Updates};
+#[cfg(feature = "signatures")]
+use crate::host::signature_fields::SignatureField;
+#[cfg(feature = "signatures")]
+use crate::object::Object;
+#[cfg(feature = "signatures")]
+use crate::signatures::SignatureInfo;
 
 /// Outcome of the check of one signature.
 #[cfg(feature = "signatures")]
@@ -50,28 +62,154 @@ pub(crate) struct SigStatus {
     /// read.
     pub digest: Option<&'static str>,
     pub certificate: Option<CertificateFacts>,
+    /// What the signed bytes say of the signature; empty when none of them
+    /// are known to say it.
+    pub stated: SignatureInfo,
+    /// How many of the file's first bytes are the revision the signature
+    /// covers; `None` when its ranges are not tied to one.
+    pub signed_size: Option<u64>,
+    /// What follows that revision; `Other` when it is not known.
+    pub updates: Updates,
+    /// The most a `/DocMDP` signature permits after it (ISO 32000-1
+    /// 12.8.2.2).
+    pub permitted: Option<Updates>,
 }
 
 #[cfg(feature = "signatures")]
 impl SigStatus {
+    fn without(check: SigCheck) -> Self {
+        Self {
+            check,
+            covers_whole_document: false,
+            digest: None,
+            certificate: None,
+            stated: SignatureInfo::default(),
+            signed_size: None,
+            updates: Updates::Other,
+            permitted: None,
+        }
+    }
+
     fn invalid() -> Self {
-        Self { check: SigCheck::Invalid, covers_whole_document: false, digest: None, certificate: None }
+        Self::without(SigCheck::Invalid)
     }
 }
 
 /// Verify every signature in order, reading the covered bytes from the
-/// open document's source.
+/// open document's source. A file whose cross-reference table was rebuilt
+/// is not checked: the objects are then the ones a scan chose.
 #[cfg(feature = "signatures")]
-pub(crate) fn verify_all(
-    doc: &mut PdfDocument,
-    sigs: &[crate::signatures::SignatureInfo],
-) -> Result<Vec<SigStatus>> {
+pub(crate) fn verify_all(doc: &PdfDocument, fields: &[SignatureField]) -> Result<Vec<SigStatus>> {
     let len = doc.source_len()?;
-    let mut statuses = Vec::with_capacity(sigs.len());
-    for sig in sigs {
-        statuses.push(verify_one(doc, sig, len)?);
+    let mut statuses = Vec::with_capacity(fields.len());
+    for field in fields {
+        if doc.xref_repaired() {
+            statuses.push(SigStatus::without(SigCheck::Unsupported));
+            continue;
+        }
+        let mut status = match signed_dictionary(doc, field, len)? {
+            Some(dictionary) => verify_one(doc, &dictionary, len)?,
+            None => {
+                let mut status = SigStatus::invalid();
+                status.stated = stated_when_signed(doc, field, len)?;
+                status
+            },
+        };
+        if let Some(signed) = status.signed_size {
+            status.updates = updates_after(doc, signed)?;
+            status.covers_whole_document = status.updates == Updates::None;
+        }
+        statuses.push(status);
     }
     Ok(statuses)
+}
+
+/// The dictionary `/V` names, when it is the object in the bytes it signs:
+/// uncompressed, begun before the gap, and ended after it and inside the
+/// second range.
+#[cfg(feature = "signatures")]
+fn signed_dictionary(doc: &PdfDocument, field: &SignatureField, len: u64) -> Result<Option<Object>> {
+    let (holder, direct) = match (field.value.as_reference(), field.holder) {
+        (Some(value), _) => (value, false),
+        (None, Some(holder)) => (holder, true),
+        (None, None) => return Ok(None),
+    };
+    let Some((object, start, end)) = doc.object_in_place(holder)? else { return Ok(None) };
+    let dictionary = if direct {
+        object.as_dict().and_then(|d| d.get("V")).cloned().unwrap_or(Object::Null)
+    } else {
+        object
+    };
+    if dictionary.as_dict().is_none() {
+        return Ok(None);
+    }
+    let info = crate::signatures::SignatureVerifier::new().extract_signature_info(&dictionary)?;
+    let range = info.byte_range();
+    if check_byte_range(range, len).is_none() {
+        return Ok(None);
+    }
+    let inside = start < range[1] as u64 && end > range[2] as u64 && end <= (range[2] + range[3]) as u64;
+    Ok(inside.then_some(dictionary))
+}
+
+/// What the signature said when it was made, for one whose object was written
+/// again since: read from the revision its `/ByteRange` ends, and only when
+/// the signature holds there.
+#[cfg(feature = "signatures")]
+fn stated_when_signed(doc: &PdfDocument, field: &SignatureField, len: u64) -> Result<SignatureInfo> {
+    let none = SignatureInfo::default();
+    let Some(value) = field.value.as_reference() else { return Ok(none) };
+    let latest = doc.load_object(value)?;
+    let Some(range) = latest.as_dict().and_then(|d| d.get("ByteRange")).and_then(Object::as_array) else {
+        return Ok(none);
+    };
+    let range: Vec<i64> = range.iter().filter_map(Object::as_integer).collect();
+    if check_byte_range(&range, len) != Some(false) {
+        return Ok(none);
+    }
+    let signed = (range[2] + range[3]) as u64;
+    let Ok(before) = doc.open_prefix(signed) else { return Ok(none) };
+    if before.xref_repaired() {
+        return Ok(none);
+    }
+    let field = SignatureField { value: Object::Reference(value), holder: None };
+    let Some(dictionary) = signed_dictionary(&before, &field, signed)? else { return Ok(none) };
+    let status = verify_one(&before, &dictionary, signed)?;
+    Ok(if status.check == SigCheck::Valid { status.stated } else { none })
+}
+
+/// The most the `/DocMDP` reference of a signature dictionary permits after
+/// it. A reference that cannot be read from the signed bytes permits nothing.
+#[cfg(feature = "signatures")]
+fn permitted_updates(doc: &PdfDocument, dictionary: &Object, signed: u64) -> Result<Option<Updates>> {
+    let Some(references) = dictionary.as_dict().and_then(|d| d.get("Reference")) else { return Ok(None) };
+    // A value written elsewhere counts only when it is inside the signed bytes.
+    let read = |value: &Object| -> Result<Option<Object>> {
+        let Some(r) = value.as_reference() else { return Ok(Some(value.clone())) };
+        Ok(doc.object_in_place(r)?.filter(|(_, _, end)| *end <= signed).map(|(object, _, _)| object))
+    };
+    let unread = Ok(Some(Updates::ValidationData));
+    let Some(Object::Array(references)) = read(references)? else { return unread };
+    for reference in &references {
+        let Some(reference) = read(reference)?.and_then(|r| r.as_dict().cloned()) else { return unread };
+        if !matches!(reference.get("TransformMethod"), Some(Object::Name(n)) if n == "DocMDP") {
+            continue;
+        }
+        let params = match reference.get("TransformParams") {
+            Some(params) => {
+                let Some(params) = read(params)? else { return unread };
+                params
+            },
+            None => Object::Null,
+        };
+        let level = params.as_dict().and_then(|p| p.get("P")).and_then(Object::as_integer).unwrap_or(2);
+        return Ok(Some(match level {
+            1 => Updates::ValidationData,
+            3 => Updates::Annotations,
+            _ => Updates::FormFilling,
+        }));
+    }
+    Ok(None)
 }
 
 /// The name the wire gives a digest algorithm.
@@ -111,7 +249,7 @@ fn certificate_facts(der: &[u8]) -> Option<CertificateFacts> {
 /// Whether the bytes `from..to`, which no digest covers, are `<`, the hex
 /// digits of `contents`, `>` and nothing else (ISO 32000-1 12.8.3.3).
 #[cfg(feature = "signatures")]
-fn gap_is_the_contents(doc: &mut PdfDocument, from: u64, to: u64, contents: &[u8]) -> Result<bool> {
+fn gap_is_the_contents(doc: &PdfDocument, from: u64, to: u64, contents: &[u8]) -> Result<bool> {
     let digits = contents.len() * 2;
     let length = to - from;
     if length != digits as u64 + 2 && length != digits.saturating_sub(1) as u64 + 2 {
@@ -134,22 +272,20 @@ fn gap_is_the_contents(doc: &mut PdfDocument, from: u64, to: u64, contents: &[u8
 }
 
 #[cfg(feature = "signatures")]
-fn verify_one(
-    doc: &mut PdfDocument,
-    sig: &crate::signatures::SignatureInfo,
-    len: u64,
-) -> Result<SigStatus> {
+fn verify_one(doc: &PdfDocument, dictionary: &Object, len: u64) -> Result<SigStatus> {
     use crate::signatures::SignatureSubFilter;
 
-    let Some(contents) = sig.contents() else {
-        return Ok(SigStatus::invalid());
-    };
+    let sig = crate::signatures::SignatureVerifier::new().extract_signature_info(dictionary)?;
+    let invalid = |stated| Ok(SigStatus { stated, ..SigStatus::invalid() });
     let Some(covers_whole_document) = check_byte_range(sig.byte_range(), len) else {
-        return Ok(SigStatus::invalid());
+        return invalid(sig);
     };
     let br = sig.byte_range();
+    let Some(contents) = sig.contents() else {
+        return invalid(sig);
+    };
     if !gap_is_the_contents(doc, br[1] as u64, br[2] as u64, contents)? {
-        return Ok(SigStatus::invalid());
+        return invalid(sig);
     }
     // A timestamp token, a raw RSA signature or a digest inside the blob is
     // another check than this one.
@@ -166,7 +302,21 @@ fn verify_one(
     let facts = der.and_then(crate::signatures::signer_facts);
     let digest = facts.as_ref().map(|facts| digest_name(facts.digest));
     let certificate = facts.and_then(|facts| facts.certificate).and_then(|der| certificate_facts(&der));
-    let answer = |check| Ok(SigStatus { check, covers_whole_document, digest, certificate });
+    let br = [br[0], br[1], br[2], br[3]];
+    let signed_size = (br[2] + br[3]) as u64;
+    let permitted = permitted_updates(doc, dictionary, signed_size)?;
+    let answer = |check| {
+        Ok(SigStatus {
+            check,
+            covers_whole_document,
+            digest,
+            certificate,
+            stated: sig.clone(),
+            signed_size: Some(signed_size),
+            updates: Updates::Other,
+            permitted,
+        })
+    };
     if !detached || indefinite {
         return answer(SigCheck::Unsupported);
     }
@@ -219,10 +369,10 @@ pub(crate) fn document_status(statuses: &[SigStatus]) -> Option<&'static str> {
         "invalid"
     } else if any(SigCheck::Unsupported) {
         "notChecked"
-    } else if statuses.iter().any(|s| s.covers_whole_document) {
-        "valid"
-    } else {
+    } else if statuses.iter().any(|s| s.updates.rank() > s.permitted.unwrap_or(Updates::Signatures).rank()) {
         "changedAfterSigning"
+    } else {
+        "valid"
     })
 }
 

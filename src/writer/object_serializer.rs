@@ -42,6 +42,10 @@ pub struct ObjectSerializer {
     /// unless `aliasing` is set.
     aliases: Option<std::sync::Arc<HashMap<u32, u32>>>,
     // ── end pdf_manipulator patch ──
+    // ── pdf_manipulator patch: a signature's Contents is never encrypted ──
+    /// The ids of the signature dictionaries an encrypting write meets.
+    signature_values: std::sync::Arc<std::collections::HashSet<u32>>,
+    // ── end pdf_manipulator patch ──
 }
 
 // ── pdf_manipulator patch: the references a save wrote ──
@@ -71,8 +75,37 @@ impl ObjectSerializer {
             reference_log: None,
             aliases: None,
             // ── end pdf_manipulator patch ──
+            // ── pdf_manipulator patch: a signature's Contents is never encrypted ──
+            signature_values: Default::default(),
+            // ── end pdf_manipulator patch ──
         }
     }
+
+    // ── pdf_manipulator patch: a signature's Contents is never encrypted ──
+    /// This serializer, leaving the `/Contents` of the dictionaries written
+    /// as objects `ids` unencrypted: they are signature dictionaries.
+    pub(crate) fn clearing_signature_contents(mut self, ids: std::collections::HashSet<u32>) -> Self {
+        self.signature_values = std::sync::Arc::new(ids);
+        self
+    }
+
+    /// The body of indirect object `id`, encrypted.
+    fn write_body_encrypted<W: Write>(
+        &self,
+        w: &mut W,
+        obj: &Object,
+        id: u32,
+        gen: u16,
+        handler: &EncryptionWriteHandler,
+    ) -> std::io::Result<()> {
+        match obj {
+            Object::Dictionary(dict) if self.signature_values.contains(&id) => {
+                self.write_dictionary_encrypted(w, dict, id, gen, handler, true)
+            },
+            _ => self.write_object_encrypted(w, obj, id, gen, handler),
+        }
+    }
+    // ── end pdf_manipulator patch ──
 
     // ── pdf_manipulator patch: references to unwritten objects as null ──
     /// This serializer, writing every reference to one of `ids` as `null`:
@@ -198,8 +231,10 @@ impl ObjectSerializer {
         // ── pdf_manipulator patch: the references a save wrote ──
         self.begin_indirect(id);
         // ── end pdf_manipulator patch ──
-        self.write_object_encrypted(&mut buf, obj, id, gen, handler)
+        // ── pdf_manipulator patch: a signature's Contents is never encrypted ──
+        self.write_body_encrypted(&mut buf, obj, id, gen, handler)
             .unwrap();
+        // ── end pdf_manipulator patch ──
         write!(buf, "\nendobj\n").unwrap();
         buf
     }
@@ -234,7 +269,7 @@ impl ObjectSerializer {
     ) -> std::io::Result<()> {
         writeln!(out, "{} {} obj", id, gen)?;
         self.begin_indirect(id);
-        self.write_object_encrypted(&mut out, obj, id, gen, handler)?;
+        self.write_body_encrypted(&mut out, obj, id, gen, handler)?;
         write!(out, "\nendobj\n")
     }
 
@@ -277,7 +312,9 @@ impl ObjectSerializer {
             Object::Name(n) => self.write_name(w, n),
             Object::Array(arr) => self.write_array_encrypted(w, arr, obj_num, gen_num, handler),
             Object::Dictionary(dict) => {
-                self.write_dictionary_encrypted(w, dict, obj_num, gen_num, handler)
+                // ── pdf_manipulator patch: a signature's Contents is never encrypted ──
+                self.write_dictionary_encrypted(w, dict, obj_num, gen_num, handler, false)
+                // ── end pdf_manipulator patch ──
             },
             // ── pdf_manipulator patch: stream bodies are StreamBody ──
             Object::Stream { dict, body } => {
@@ -317,6 +354,9 @@ impl ObjectSerializer {
         obj_num: u32,
         gen_num: u16,
         handler: &EncryptionWriteHandler,
+        // ── pdf_manipulator patch: a signature's Contents is never encrypted ──
+        signature: bool,
+        // ── end pdf_manipulator patch ──
     ) -> std::io::Result<()> {
         write!(w, "<<")?;
 
@@ -332,10 +372,12 @@ impl ObjectSerializer {
                 self.write_name(w, key)?;
                 write!(w, " ")?;
                 // ── pdf_manipulator patch: a signature's Contents is never encrypted ──
-                if crate::encryption::is_clear_signature_contents(dict, key) {
-                    self.write_object(w, value)?;
-                } else {
-                    self.write_object_encrypted(w, value, obj_num, gen_num, handler)?;
+                match value {
+                    _ if signature && key == "Contents" => self.write_object(w, value)?,
+                    Object::Dictionary(v) if key == "V" && crate::host::signature_fields::is_signature_field(dict) => {
+                        self.write_dictionary_encrypted(w, v, obj_num, gen_num, handler, true)?
+                    },
+                    _ => self.write_object_encrypted(w, value, obj_num, gen_num, handler)?,
                 }
                 // ── end pdf_manipulator patch ──
             }
@@ -371,7 +413,7 @@ impl ObjectSerializer {
             .insert("Length".to_string(), Object::Integer(cipher.encrypted_len(plain_len) as i64));
 
         // Write dictionary (with encrypted strings inside)
-        self.write_dictionary_encrypted(w, &dict_with_length, obj_num, gen_num, handler)?;
+        self.write_dictionary_encrypted(w, &dict_with_length, obj_num, gen_num, handler, false)?;
         write!(w, "\nstream\n")?;
         let iv = EncryptionWriteHandler::generate_iv().map_err(std::io::Error::other)?;
         let mut encrypting = cipher.encrypting(&mut *w, iv).map_err(std::io::Error::other)?;

@@ -4,6 +4,7 @@ src/converters/office/mod.rs::REGISTERED_FONTS  thread  font names one office co
 src/crypto/active.rs::ACTIVE  upstream-binding  the crypto provider, installed once by `set_provider` from the bindings; the host never calls it
 src/crypto/active.rs::ACTIVE_POLICY  upstream-binding  the crypto policy, installed once by `set_policy` from the bindings; the host never calls it
 src/crypto/active.rs::INVENTORY  upstream-binding  a bitset of crypto algorithm ids the process used, no document data; only the bindings read it
+src/document.rs::LOOKING  thread  set while one thread looks for the signature values, so a load inside that look asks again for none; cleared when the look ends
 src/document.rs::RECURSION_DEPTH  thread  the depth of one thread's object resolution; zero between calls
 src/document.rs::RESOLVING_STACK  thread  the objects one thread is resolving, a recursion guard; empty between calls
 src/extractors/text.rs::PRESERVE_UNMAPPED_GLYPHS  upstream-binding  the U+FFFD switch, set only by `set_preserve_unmapped_glyphs` from the bindings

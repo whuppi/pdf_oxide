@@ -12,7 +12,7 @@
 use super::types::SignatureInfo;
 use super::verifier::SignatureVerifier;
 use crate::document::PdfDocument;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::object::Object;
 
 /// Enumerate every signature dictionary reachable from the document's
@@ -22,108 +22,26 @@ use crate::object::Object;
 /// Signature fields may nest inside /Kids arrays (hierarchical
 /// fields), so this walks recursively.
 pub fn enumerate_signatures(doc: &mut PdfDocument) -> Result<Vec<SignatureInfo>> {
-    let catalog = doc.catalog()?;
-    let catalog_dict = catalog
-        .as_dict()
-        .ok_or_else(|| Error::InvalidPdf("Catalog is not a dictionary".to_string()))?;
-
-    let Some(acroform_ref) = catalog_dict.get("AcroForm") else {
-        return Ok(Vec::new());
-    };
-
-    let acroform = resolve(doc, acroform_ref)?;
-    let Some(acroform_dict) = acroform.as_dict() else {
-        return Ok(Vec::new());
-    };
-
-    let Some(fields_ref) = acroform_dict.get("Fields") else {
-        return Ok(Vec::new());
-    };
-    let fields_obj = resolve(doc, fields_ref)?;
-    let Some(fields_array) = fields_obj.as_array() else {
-        return Ok(Vec::new());
-    };
-
+    // ── pdf_manipulator patch: one walk finds the fields, the form's and the pages' ──
     let verifier = SignatureVerifier::new();
     let mut out = Vec::new();
-    // ── pdf_manipulator patch: a file does not decide how deep or how often this walk goes ──
-    let mut seen = std::collections::HashSet::new();
-    // ── end pdf_manipulator patch ──
-    for field_ref in fields_array {
-        // ── pdf_manipulator patch: a file does not decide how deep or how often this walk goes ──
-        walk_field(doc, field_ref, &verifier, &mut out, &mut seen)?;
-        // ── end pdf_manipulator patch ──
+    for field in crate::host::signature_fields::signature_fields(doc)? {
+        // A blank field's /V may be null.
+        let value = match field.value.as_reference() {
+            Some(r) => doc.load_object(r)?,
+            None => field.value,
+        };
+        if value != Object::Null {
+            out.push(verifier.extract_signature_info(&value)?);
+        }
     }
     Ok(out)
+    // ── end pdf_manipulator patch ──
 }
 
 /// Count signatures without building the full [`SignatureInfo`] vector.
 pub fn count_signatures(doc: &mut PdfDocument) -> Result<usize> {
     Ok(enumerate_signatures(doc)?.len())
-}
-
-fn walk_field(
-    doc: &mut PdfDocument,
-    field_ref: &Object,
-    verifier: &SignatureVerifier,
-    out: &mut Vec<SignatureInfo>,
-    // ── pdf_manipulator patch: a file does not decide how deep or how often this walk goes ──
-    seen: &mut std::collections::HashSet<crate::object::ObjectRef>,
-    // ── end pdf_manipulator patch ──
-) -> Result<()> {
-    // ── pdf_manipulator patch: a file does not decide how deep or how often this walk goes ──
-    // A field object reached twice adds no signature the first visit did not.
-    if field_ref.as_reference().is_some_and(|r| !seen.insert(r)) {
-        return Ok(());
-    }
-    // ── end pdf_manipulator patch ──
-    // ── pdf_manipulator patch: a file does not decide how deep this walk goes ──
-    let _level = crate::host::depth::enter()?;
-    // ── end pdf_manipulator patch ──
-    let field = resolve(doc, field_ref)?;
-    let Some(field_dict) = field.as_dict() else {
-        return Ok(());
-    };
-
-    // Is this field a signature field?
-    let is_sig = matches!(
-        field_dict.get("FT"),
-        Some(Object::Name(n)) if n == "Sig"
-    );
-
-    if is_sig {
-        if let Some(v_obj) = field_dict.get("V") {
-            let sig_dict = resolve(doc, v_obj)?;
-            // A signature field's /V may be absent or null on a blank
-            // (unsigned) signature field — skip silently in that case.
-            if matches!(sig_dict, Object::Null) {
-                return Ok(());
-            }
-            out.push(verifier.extract_signature_info(&sig_dict)?);
-        }
-    }
-
-    // Recurse into /Kids regardless — a non-terminal field can contain
-    // signature-field descendants.
-    if let Some(kids_obj) = field_dict.get("Kids") {
-        let kids = resolve(doc, kids_obj)?;
-        if let Some(kids_arr) = kids.as_array() {
-            for kid in kids_arr {
-                // ── pdf_manipulator patch: a file does not decide how deep or how often this walk goes ──
-                walk_field(doc, kid, verifier, out, seen)?;
-                // ── end pdf_manipulator patch ──
-            }
-        }
-    }
-    Ok(())
-}
-
-fn resolve(doc: &mut PdfDocument, obj: &Object) -> Result<Object> {
-    if let Some(r) = obj.as_reference() {
-        doc.load_object(r)
-    } else {
-        Ok(obj.clone())
-    }
 }
 
 #[cfg(test)]
