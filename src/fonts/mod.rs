@@ -37,10 +37,8 @@ pub mod provenance;
 mod standard_overhang;
 mod standard_widths;
 // ── pdf_manipulator patch: the metric proofs read the standard tables ──
-#[cfg(test)]
-pub(crate) use standard_widths::above_ascii_letters;
 #[cfg(all(test, feature = "rendering"))]
-pub(crate) use standard_widths::above_ascii;
+pub(crate) use standard_widths::{above_ascii, above_ascii_letters};
 // ── end pdf_manipulator patch ──
 pub(crate) mod type1_program;
 /// TrueType font CMap parsing for glyph-to-character mapping.

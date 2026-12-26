@@ -184,7 +184,7 @@ impl StandardVertical {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "rendering"))]
 pub(crate) fn standard_fonts() -> &'static [StandardVertical] {
     &STANDARD
 }

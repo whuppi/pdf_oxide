@@ -232,7 +232,7 @@ static ABOVE_ASCII: [(char, [u16; 6]); 222] = [
 ];
 
 // ── pdf_manipulator patch: what the metric proofs read ──
-#[cfg(test)]
+#[cfg(all(test, feature = "rendering"))]
 pub(crate) fn above_ascii_letters() -> &'static [(char, [u16; 6])] {
     &ABOVE_ASCII
 }

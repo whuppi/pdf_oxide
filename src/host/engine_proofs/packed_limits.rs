@@ -70,7 +70,7 @@ fn packed_array() -> Vec<u8> {
 }
 
 /// A request with no fields, or with a handle and a format.
-#[cfg(feature = "native-bridge")]
+#[cfg(all(feature = "native-bridge", feature = "extract"))]
 fn request(op: &str, handle: Option<i32>) -> Vec<u8> {
     let mut out = vec![op.len() as u8];
     out.extend_from_slice(op.as_bytes());
@@ -91,7 +91,7 @@ fn request(op: &str, handle: Option<i32>) -> Vec<u8> {
     out
 }
 
-#[cfg(feature = "native-bridge")]
+#[cfg(all(feature = "native-bridge", feature = "extract"))]
 /// No Dart battery sees it apart from a gigabyte of text: the font map this
 /// file's text is read with is past the limit, and text extraction reads on
 /// past a map it cannot load.

@@ -6,10 +6,11 @@
 
 #[cfg(feature = "rendering")]
 use crate::fonts::font_dict::standard_encoding_lookup;
-use crate::fonts::above_ascii_letters;
-use crate::fonts::ink::{standard_fonts, standard_overhang_of as overhang, standard_vertical, InkExtent};
+use crate::fonts::ink::{standard_overhang_of as overhang, standard_vertical};
 #[cfg(feature = "rendering")]
-use crate::fonts::above_ascii;
+use crate::fonts::ink::{standard_fonts, InkExtent};
+#[cfg(feature = "rendering")]
+use crate::fonts::{above_ascii, above_ascii_letters};
 #[cfg(feature = "rendering")]
 use ttf_parser::Face;
 
