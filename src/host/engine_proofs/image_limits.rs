@@ -161,3 +161,23 @@ fn a_stencil_mask_past_the_limit_is_refused() {
         "a stencil of 10 billion pixels",
     );
 }
+
+/// No Dart battery sees it: the raster it refuses is 1.2 GB.
+#[cfg(feature = "rendering")]
+#[test]
+fn the_row_reader_refuses_a_raster_past_the_limit() {
+    let mut jpeg = Vec::new();
+    jpeg_encoder::Encoder::new(&mut jpeg, 80)
+        .encode(&[128; 8 * 8 * 3], 8, 8, jpeg_encoder::ColorType::Rgb)
+        .expect("encodes");
+    let sof = jpeg.windows(2).position(|w| w == [0xFF, 0xC0]).expect("a baseline frame");
+    for at in [sof + 5, sof + 7] {
+        jpeg[at..at + 2].copy_from_slice(&20_000u16.to_be_bytes());
+    }
+    let open = || Ok(Box::new(std::io::Cursor::new(jpeg.clone())) as Box<dyn std::io::Read>);
+    let frame = crate::host::images::dct::Jpeg::read_with(&open).expect("headers");
+    // A decode that starts anyway is cancelled at its second row.
+    let check = crate::cancel::CancelCheck::tripping_at(2);
+    let _job = crate::cancel::enter(&check);
+    refused(frame.samples(&open, None), "the whole raster of 20,000 squared");
+}

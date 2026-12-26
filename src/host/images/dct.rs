@@ -1387,10 +1387,7 @@ impl Jpeg {
         let out_w = ((f.width as usize * n - 1) / 8 + 1) as u32;
         let out_h = ((f.height as usize * n - 1) / 8 + 1) as u32;
         let channels = f.components.len();
-        let total = (out_w as usize)
-            .checked_mul(out_h as usize)
-            .and_then(|pixels| pixels.checked_mul(channels))
-            .ok_or_else(|| crate::host::images::limit("a JPEG raster size overflows"))?;
+        let total = crate::host::images::within_limit(out_w.into(), out_h.into(), channels as u64)?;
         let mut bytes = Vec::new();
         bytes
             .try_reserve_exact(total)
