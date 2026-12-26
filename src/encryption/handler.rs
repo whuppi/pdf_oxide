@@ -544,6 +544,18 @@ impl EncryptionHandler {
         }
     }
 
+    /// What the file key is derived from, for telling two locked files apart
+    /// (§7.6.3.3, §7.6.4.3).
+    pub(crate) fn key_material(&self) -> [&[u8]; 5] {
+        [
+            &self.file_id,
+            &self.dict.owner_password,
+            &self.dict.user_password,
+            self.dict.owner_encryption.as_deref().unwrap_or_default(),
+            self.dict.user_encryption.as_deref().unwrap_or_default(),
+        ]
+    }
+
     /// The cipher of the crypt filter `name`: its method, and the file key
     /// **as is**, without Algorithm 1's per-object key (§7.4.10).
     fn named_cipher(&self, name: &str) -> Result<super::stream::Cipher> {

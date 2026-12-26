@@ -20,16 +20,21 @@ pub(crate) struct StreamSource {
     /// The document's own handler, so a stream loaded before a password
     /// authenticates reads its plaintext after it.
     handler: Arc<Mutex<Option<EncryptionHandler>>>,
+    /// The file's permanent identifier (§14.4) when its trailer says that it
+    /// is encrypted; empty when it has none.
+    encrypted_file: Option<Vec<u8>>,
 }
 
 impl StreamSource {
     pub(crate) fn new(
         bytes: ByteSource,
         handler: Arc<Mutex<Option<EncryptionHandler>>>,
+        encrypted_file: Option<Vec<u8>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             bytes: Mutex::new(bytes),
             handler,
+            encrypted_file,
         })
     }
 
@@ -127,15 +132,89 @@ impl Extent {
     }
 }
 
-/// By what the documents store, as two objects that hold their data compare:
-/// a revision's stream equals the same stream of the revision before it.
+/// What a stream's stored bytes are read under. Two streams of the same stored
+/// bytes hold the same data only when this is the same.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum ReadUnder {
+    /// No key: the bytes are the data.
+    Nothing,
+    /// A key, by a digest of what makes it this one.
+    Key([u8; 32]),
+    /// A key that nothing in the document tells apart from another.
+    Unknown,
+}
+
+impl ReadUnder {
+    pub(crate) fn same(self, other: Self) -> bool {
+        self != Self::Unknown && self == other
+    }
+
+    /// Each part counts with its length, so no two lists of parts run together.
+    fn key(parts: &[&[u8]]) -> Self {
+        use sha2::Digest;
+        let mut hasher = sha2::Sha256::new();
+        for part in parts {
+            hasher.update((part.len() as u64).to_le_bytes());
+            hasher.update(part);
+        }
+        Self::Key(hasher.finalize().into())
+    }
+
+    /// The key itself, for a tag that is written down.
+    pub(crate) fn tag(self) -> Option<String> {
+        match self {
+            Self::Nothing => Some(String::new()),
+            Self::Key(digest) => Some(digest.iter().map(|b| format!("{b:02x}")).collect()),
+            Self::Unknown => None,
+        }
+    }
+}
+
+impl Extent {
+    /// What the stored bytes are read under. While a document is locked its
+    /// key is not known, but the file and the object it belongs to are: two
+    /// revisions of one file read a stream under one key.
+    pub(crate) fn read_under(&self) -> ReadUnder {
+        let w = &*self.0;
+        let handler = w.source.handler.lock_or_recover();
+        let locked = |file: &[&[u8]]| {
+            let object = format!("{} {} {:?}", w.obj.id, w.obj.gen, w.crypt);
+            ReadUnder::key(&[&[b"locked", object.as_bytes()], file].concat())
+        };
+        match (handler.as_ref(), &w.source.encrypted_file) {
+            _ if w.crypt == Crypt::Clear => ReadUnder::Nothing,
+            (None, None) => ReadUnder::Nothing,
+            // Encryption that this crate could not set up.
+            (None, Some(id)) if id.is_empty() => ReadUnder::Unknown,
+            (None, Some(id)) => locked(&[id]),
+            (Some(handler), _) => {
+                match handler.cipher_for(&w.crypt, w.obj.id, u32::from(w.obj.gen)) {
+                    Ok(Cipher::Identity) => ReadUnder::Nothing,
+                    Ok(Cipher::Aes { size, key }) => {
+                        ReadUnder::key(&[format!("{size:?}").as_bytes(), &key])
+                    },
+                    Ok(Cipher::Rc4 { key }) => ReadUnder::key(&[b"RC4", &key]),
+                    Err(_) => locked(&handler.key_material()),
+                }
+            },
+        }
+    }
+}
+
+/// Equal when the documents store the same bytes and read them under the same
+/// key, or both under none: a revision's stream equals the same stream of the
+/// revision before it, and the same ciphertext under two keys does not.
 impl PartialEq for Extent {
     fn eq(&self, other: &Self) -> bool {
         let (a, b) = (&*self.0, &*other.0);
-        if Arc::ptr_eq(&a.source, &b.source) && (a.start, a.len) == (b.start, b.len) {
+        if Arc::ptr_eq(&a.source, &b.source)
+            && (a.start, a.len, a.obj) == (b.start, b.len, b.obj)
+            && a.crypt == b.crypt
+        {
             return true;
         }
         a.len == b.len
+            && self.read_under().same(other.read_under())
             && match (self.stored_reader(), other.stored_reader()) {
                 (Ok(a), Ok(b)) => same_bytes(a, b),
                 _ => false,

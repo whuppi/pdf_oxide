@@ -97,6 +97,61 @@ fn streams_are_equal_by_what_is_stored() {
     assert_ne!(body_of(&one, 4), held(b"abcde"));
 }
 
+/// The handler of a file with this identifier and an empty user password.
+fn handler(algorithm: crate::encryption::Algorithm, file_id: &[u8], unlocked: bool) -> EncryptionHandler {
+    let dict = crate::encryption::EncryptDictBuilder::new(algorithm)
+        .user_password(if unlocked { b"" } else { b"secret" })
+        .owner_password(b"owner")
+        .build(file_id)
+        .expect("an encryption dictionary");
+    let mut handler =
+        EncryptionHandler::new(&dict.to_object(), file_id.to_vec()).expect("a handler");
+    assert_eq!(handler.authenticate(b"").expect("authenticate"), unlocked);
+    handler
+}
+
+/// The same stored bytes are the same data only under the same key: under two
+/// keys, or with a key beside none, they decipher to different things.
+#[test]
+fn equal_bytes_under_different_keys_are_different_streams() {
+    use crate::encryption::Algorithm;
+    let stored: Arc<Vec<u8>> = Arc::new((0..64).collect());
+    let stream = |handler: Option<EncryptionHandler>, file: Option<&[u8]>, id: u32| {
+        let source = StreamSource::new(
+            ByteSource::memory(Arc::clone(&stored)),
+            Arc::new(Mutex::new(handler)),
+            file.map(<[u8]>::to_vec),
+        );
+        StreamBody::Extent(Extent::new(source, 0, 64, ObjectRef::new(id, 0), Crypt::Stream))
+    };
+    let (one, two): (&[u8], &[u8]) = (b"file number one.", b"file number two.");
+    let plain = || stream(None, None, 4);
+    let held = StreamBody::from(stored.to_vec());
+    assert_eq!(plain(), plain());
+    assert_eq!(plain(), stream(None, None, 9), "no key depends on the object");
+    assert_eq!(plain(), held);
+
+    for algorithm in [Algorithm::Rc4_128, Algorithm::Aes128] {
+        for unlocked in [true, false] {
+            let what = format!("{algorithm:?}, unlocked {unlocked}");
+            let a = handler(algorithm, one, unlocked);
+            let b = handler(algorithm, two, unlocked);
+            let of = |h: &EncryptionHandler, file, id| stream(Some(h.clone()), Some(file), id);
+            assert_eq!(of(&a, one, 4), of(&a, one, 4), "{what}: two revisions of one file");
+            assert_ne!(of(&a, one, 4), of(&b, two, 4), "{what}: two files");
+            assert_ne!(of(&a, one, 4), of(&a, one, 5), "{what}: the key of another object");
+            assert_ne!(of(&a, one, 4), plain(), "{what}: beside a plain document");
+            assert_ne!(of(&a, one, 4), held, "{what}: beside bytes in memory");
+        }
+    }
+
+    // Encryption the crate cannot set up: the file's identifier is all there is.
+    assert_eq!(stream(None, Some(one), 4), stream(None, Some(one), 4));
+    assert_ne!(stream(None, Some(one), 4), stream(None, Some(two), 4));
+    assert_ne!(stream(None, Some(one), 4), plain());
+    assert_ne!(stream(None, Some(b""), 4), stream(None, Some(b""), 4));
+}
+
 /// A stream is a pointer's worth in an object, so arrays of objects weigh
 /// what they did when a stream held its data.
 #[test]
@@ -111,6 +166,7 @@ fn a_document_that_ends_inside_a_window_is_an_error() {
     let source = StreamSource::new(
         ByteSource::memory(Arc::new(b"0123456789".to_vec())),
         Arc::new(Mutex::new(None)),
+        None,
     );
     let extent = |start, len| {
         StreamBody::Extent(Extent::new(

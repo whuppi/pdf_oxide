@@ -4212,8 +4212,24 @@ impl PdfDocument {
         let cache_budget = crate::cache::SharedByteBudget::new(DOCUMENT_CACHE_MAX_BYTES);
         // ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
         let encryption_handler = Arc::new(Mutex::new(None));
-        let stream_source =
-            crate::extent::StreamSource::new(source.clone(), Arc::clone(&encryption_handler));
+        let stream_source = {
+            let trailer = trailer.as_dict();
+            let encrypted = match trailer.and_then(|d| d.get("Encrypt")) {
+                None | Some(Object::Null) => false,
+                Some(Object::Reference(r)) => xref.is_in_use(r.id),
+                Some(_) => true,
+            };
+            let id = trailer
+                .and_then(|d| d.get("ID"))
+                .and_then(Object::as_array)
+                .and_then(|ids| ids.first()?.as_string())
+                .unwrap_or_default();
+            crate::extent::StreamSource::new(
+                source.clone(),
+                Arc::clone(&encryption_handler),
+                encrypted.then(|| id.to_vec()),
+            )
+        };
         // ── end pdf_manipulator patch ──
         let document = Self {
             reader: Mutex::new(reader),
@@ -68470,6 +68486,59 @@ mod tests {
     // ========================================================================
     // font_identity_hash_cheap tests
     // ========================================================================
+
+    // ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
+    /// Two documents store the same bytes as a font's program under two keys:
+    /// two fonts. One stores them in the clear: a third. The digest that joins
+    /// fonts across documents tells all of them apart.
+    #[test]
+    fn test_a_font_program_under_another_key_is_another_font() {
+        use crate::encryption::{Algorithm, EncryptDictBuilder};
+        let program = "0123456789abcdef".repeat(4);
+        let open = |file_id: Option<&str>| {
+            let encrypt = file_id.map_or(String::new(), |id| {
+                let dict = EncryptDictBuilder::new(Algorithm::Rc4_128)
+                    .user_password(b"")
+                    .owner_password(b"owner")
+                    .build(id.as_bytes())
+                    .expect("an encryption dictionary")
+                    .to_object();
+                let dict = crate::writer::ObjectSerializer::new()
+                    .try_serialize(&dict)
+                    .expect("it serializes");
+                let hex: String = id.bytes().map(|b| format!("{b:02x}")).collect();
+                format!("/ID [<{hex}> <{hex}>] /Encrypt ") + &dict.iter().map(|&b| b as char).collect::<String>()
+            });
+            let objects = [
+                "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+                "<< /Type /Pages /Kids [] /Count 0 >>".to_string(),
+                "<< /Type /Font /Subtype /TrueType /BaseFont /Face /FontDescriptor 4 0 R >>".to_string(),
+                "<< /Type /FontDescriptor /FontName /Face /Flags 4 /FontFile2 5 0 R >>".to_string(),
+                format!("<< /Length {} >>\nstream\n{program}\nendstream", program.len()),
+            ];
+            let mut pdf = b"%PDF-1.6\n".to_vec();
+            let mut table = String::from("xref\n0 6\n0000000000 65535 f \n");
+            for (i, object) in objects.iter().enumerate() {
+                table += &format!("{:010} 00000 n \n", pdf.len());
+                pdf.extend_from_slice(format!("{} 0 obj\n{object}\nendobj\n", i + 1).as_bytes());
+            }
+            let at = pdf.len();
+            let end = format!("{table}trailer\n<< /Size 6 /Root 1 0 R {encrypt} >>\nstartxref\n{at}\n%%EOF\n");
+            pdf.extend(end.chars().map(|c| c as u8));
+            PdfDocument::from_bytes(pdf).expect("open")
+        };
+        let digest = |doc: &PdfDocument| {
+            let font = doc.load_object(ObjectRef::new(3, 0)).expect("the font");
+            format!("{:?}", doc.font_identity_digest(&font).expect("a digest"))
+        };
+        let one = open(Some("file number one."));
+        let two = open(Some("file number two."));
+        assert!(one.is_encrypted() && one.is_authenticated() && two.is_authenticated());
+        assert_ne!(digest(&one), digest(&two), "two keys");
+        assert_ne!(digest(&one), digest(&open(None)), "a key and none");
+        assert_eq!(digest(&one), digest(&open(Some("file number one."))), "one file twice");
+    }
+    // ── end pdf_manipulator patch ──
 
     #[test]
     fn test_font_identity_hash_same_font() {

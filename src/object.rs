@@ -76,6 +76,14 @@ impl StreamBody {
         }
     }
 
+    /// What [`Self::read_whole_stored`]'s bytes are read under.
+    pub(crate) fn read_under(&self) -> crate::extent::ReadUnder {
+        match self {
+            StreamBody::Inline(_) => crate::extent::ReadUnder::Nothing,
+            StreamBody::Extent(extent) => extent.read_under(),
+        }
+    }
+
     /// The same data read as it is stored, for a stream its producer left in
     /// the clear in an encrypted document.
     pub(crate) fn as_stored(&self) -> Self {
@@ -107,7 +115,8 @@ fn read_window(mut reader: Box<dyn Read>, len: u64) -> Result<bytes::Bytes> {
     Ok(out.into())
 }
 
-/// By the bytes as they are stored, whichever way each body has them.
+/// By the bytes as they are stored and what they are read under, whichever way
+/// each body has them. Bytes held in memory are read under nothing.
 impl PartialEq for StreamBody {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -116,6 +125,7 @@ impl PartialEq for StreamBody {
             (StreamBody::Inline(held), StreamBody::Extent(extent))
             | (StreamBody::Extent(extent), StreamBody::Inline(held)) => {
                 extent.len() == held.len() as u64
+                    && extent.read_under() == crate::extent::ReadUnder::Nothing
                     && extent
                         .stored_reader()
                         .is_ok_and(|stored| crate::extent::same_bytes(&held[..], stored))
