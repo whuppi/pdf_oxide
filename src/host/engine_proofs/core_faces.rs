@@ -62,6 +62,57 @@ fn each_spelling_measures_as_its_standard_face() {
     }
 }
 
+/// The advance of each character of `codes`, in thousandths of an em, in a font
+/// `base_font` that says its codes are what `encoding` names.
+fn advances_of(base_font: &str, encoding: &str, codes: &str) -> Vec<f32> {
+    let pdf = write_pdf(&[
+        obj(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+        obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+        obj(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>"),
+        (4, stream_object(4, "", format!("BT /F1 100 Tf 10 50 Td <{codes}> Tj ET").as_bytes())),
+        obj(5, &format!("<< /Type /Font /Subtype /TrueType /BaseFont /{base_font} {encoding} >>")),
+    ]);
+    let document = PdfDocument::from_bytes(pdf).expect("opens");
+    let chars = document.extract_chars(0).expect("reads");
+    chars.iter().map(|c| (c.advance_width * 10.0).round()).collect()
+}
+
+/// A letter past ASCII advances by its own glyph, whichever code the encoding
+/// or `/Differences` puts it at. No Dart battery can see the advance of a
+/// character.
+#[test]
+fn an_accented_letter_advances_by_its_own_glyph() {
+    let win = "/Encoding /WinAnsiEncoding";
+    // é ü ß ñ
+    for (name, expected) in [
+        ("Helvetica", [556.0, 556.0, 611.0, 556.0]),
+        ("ArialMT", [556.0, 556.0, 611.0, 556.0]),
+        ("Helvetica-Bold", [556.0, 611.0, 611.0, 611.0]),
+        ("Times-Roman", [444.0, 500.0, 500.0, 500.0]),
+        ("TimesNewRomanPS-BoldItalicMT", [444.0, 556.0, 500.0, 556.0]),
+        ("CourierNewPSMT", [600.0; 4]),
+    ] {
+        assert_eq!(advances_of(name, win, "E9FCDFF1"), expected, "{name}");
+    }
+    assert_eq!(advances_of("ArialMT", "/Encoding /MacRomanEncoding", "8E9FA796"), [556.0, 556.0, 611.0, 556.0]);
+    let moved = "/Encoding << /Differences [65 /eacute /germandbls /ae /emdash] >>";
+    assert_eq!(advances_of("Helvetica", moved, "41424344"), [556.0, 611.0, 889.0, 1000.0]);
+}
+
+/// Narrow accented letters keep the space after them: measured with one width
+/// for every letter, the word that follows lies inside the one before. No Dart
+/// battery can hand the engine a font without widths.
+#[test]
+fn a_word_of_accented_letters_keeps_the_next_apart() {
+    for name in ["Helvetica", "ArialMT"] {
+        // "íllí" is 10 points wide at 10, and "öl" starts 2.8 points after it.
+        let content = "BT /F1 10 Tf 10 50 Td <ED6C6CED> Tj 12.8 0 Td <F66C> Tj ET";
+        let mut document = page(name, "", content);
+        let text = extract_text(&mut document, Some(0), "plainText", &CancelCheck::none()).expect("extracts").text;
+        assert_eq!(text.trim(), "íllí öl", "{name}");
+    }
+}
+
 /// Two strings a fifth of an em apart, in a font whose widths start past the
 /// space. No Dart battery can hand the engine such a font.
 #[test]
