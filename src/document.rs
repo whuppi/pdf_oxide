@@ -3877,11 +3877,16 @@ impl PdfDocument {
                     Self::decrypt_strings_in_object(handler, item, obj_num, gen_num);
                 }
             },
+            // ── pdf_manipulator patch: a signature's Contents is never encrypted ──
             Object::Dictionary(dict) => {
-                for value in dict.values_mut() {
-                    Self::decrypt_strings_in_object(handler, value, obj_num, gen_num);
+                let clear = crate::encryption::is_clear_signature_contents(dict, "Contents");
+                for (key, value) in dict.iter_mut() {
+                    if !(clear && key == "Contents") {
+                        Self::decrypt_strings_in_object(handler, value, obj_num, gen_num);
+                    }
                 }
             },
+            // ── end pdf_manipulator patch ──
             Object::Stream { dict, .. } => {
                 // Stream *data* is decrypted separately in
                 // `decode_stream_with_encryption`. Its dict may still

@@ -9,6 +9,7 @@
 //!   in Signed PDFs", NDSS 2021: hide, replace, hide and replace.
 
 use crate::document::PdfDocument;
+use crate::editor::{DocumentEditor, EncryptionAlgorithm, EncryptionConfig, SaveOptions};
 use crate::signatures::{DigestAlgorithm, PdfSigner, SignOptions, SigningCredentials};
 
 const CERT: &str = include_str!("../../../tests/fixtures/test_signing_cert.pem");
@@ -25,8 +26,11 @@ struct Layout {
     digest: DigestAlgorithm,
     /// The `/Contents` value written in place of the signature.
     contents: Option<&'static str>,
-    /// The `/ByteRange` written, when not the honest one.
-    byte_range: Option<&'static str>,
+    /// The `/ByteRange` written, when not the honest one, from the honest
+    /// three numbers.
+    byte_range: Option<fn(usize, usize, usize) -> String>,
+    /// Sign the first range alone, for a `/ByteRange` whose second is empty.
+    first_range_alone: bool,
 }
 
 impl Default for Layout {
@@ -37,6 +41,7 @@ impl Default for Layout {
             digest: DigestAlgorithm::Sha256,
             contents: None,
             byte_range: None,
+            first_range_alone: false,
         }
     }
 }
@@ -125,12 +130,16 @@ fn signed_page(page: &str, layout: Layout) -> Vec<u8> {
         format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_at}\n%%EOF\n", offsets.len() + 1).as_bytes(),
     );
 
-    let range = format!("[0 {} {} {}]", gap.0, gap.1, pdf.len() - gap.1);
-    let written = layout.byte_range.map_or_else(|| range.clone(), str::to_string);
+    let numbers = (gap.0, gap.1, pdf.len() - gap.1);
+    let written = layout.byte_range.map_or_else(
+        || format!("[0 {} {} {}]", numbers.0, numbers.1, numbers.2),
+        |write| write(numbers.0, numbers.1, numbers.2),
+    );
     let range_at = find(&pdf, b"/ByteRange ") + b"/ByteRange ".len();
     pdf[range_at..range_at + written.len()].copy_from_slice(written.as_bytes());
 
-    sign_gap(&mut pdf, gap, layout.digest);
+    let end = if layout.first_range_alone { gap.1 } else { pdf.len() };
+    sign_gap(&mut pdf, gap, end, layout.digest);
     if let Some(contents) = layout.contents {
         // The same length, so that nothing else in the file moves.
         let mut value = contents.as_bytes().to_vec();
@@ -159,13 +168,14 @@ fn countersigned(file: &[u8]) -> Vec<u8> {
     let gap = (start, start + HEX + 2);
     let range = format!("[0 {} {} {}]", gap.0, gap.1, pdf.len() - gap.1);
     pdf[range_at..range_at + range.len()].copy_from_slice(range.as_bytes());
-    sign_gap(&mut pdf, gap, DigestAlgorithm::Sha256);
+    let end = pdf.len();
+    sign_gap(&mut pdf, gap, end, DigestAlgorithm::Sha256);
     pdf
 }
 
-/// Signs everything outside `gap` and writes the blob into it.
-fn sign_gap(pdf: &mut [u8], gap: (usize, usize), digest: DigestAlgorithm) {
-    let covered = [&pdf[..gap.0], &pdf[gap.1..]].concat();
+/// Signs everything up to `end` but `gap`, and writes the blob into it.
+fn sign_gap(pdf: &mut [u8], gap: (usize, usize), end: usize, digest: DigestAlgorithm) {
+    let covered = [&pdf[..gap.0], &pdf[gap.1..end]].concat();
     let options = SignOptions { digest_algorithm: digest, ..Default::default() };
     let credentials = SigningCredentials::from_pem(CERT, KEY).expect("the test key");
     let cms = PdfSigner::new(credentials, options).sign(&covered).expect("signs");
@@ -277,8 +287,187 @@ fn a_forged_signature_entry_is_never_valid() {
     for (what, contents) in [("null", "null"), ("zero bytes", "<0000>"), ("empty", "<>")] {
         must_be(signed(Layout { contents: Some(contents), ..Default::default() }), "invalid", what);
     }
-    for (what, range) in [("zeros", "[0 0 0 0]"), ("negative", "[0 -1 -1 -1]"), ("empty", "[]")] {
+    let ranges: [(&str, fn(usize, usize, usize) -> String); 3] = [
+        ("zeros", |_, _, _| "[0 0 0 0]".into()),
+        ("negative", |_, _, _| "[0 -1 -1 -1]".into()),
+        ("empty", |_, _, _| "[]".into()),
+    ];
+    for (what, range) in ranges {
         must_be(signed(Layout { byte_range: Some(range), ..Default::default() }), "invalid", what);
+    }
+}
+
+/// ISO 32000-1 Table 252: an array of pairs of integers. The signature is
+/// made over the honest ranges, so only the array's shape can tell.
+///
+/// No Dart battery can observe it: it signs files whose bytes are laid out by hand.
+#[test]
+fn a_byte_range_that_is_not_four_whole_numbers_is_invalid() {
+    let ranges: [(&str, fn(usize, usize, usize) -> String); 12] = [
+        ("an extra real", |a, b, c| format!("[0 {a} {b} {c} 1.5]")),
+        ("an extra name", |a, b, c| format!("[0 {a} /X {b} {c}]")),
+        ("an extra reference", |a, b, c| format!("[0 {a} {b} {c} 9 0 R]")),
+        ("an extra string", |a, b, c| format!("[(x) 0 {a} {b} {c}]")),
+        ("an extra null", |a, b, c| format!("[0 {a} {b} {c} null]")),
+        ("an extra array", |a, b, c| format!("[0 {a} {b} {c} []]")),
+        ("five integers", |a, b, c| format!("[0 {a} {b} {c} 0]")),
+        ("three integers", |a, b, _| format!("[0 {a} {b}]")),
+        ("a real for a number", |a, b, c| format!("[0 {a} {b} {c}.0]")),
+        ("a reference for a number", |a, b, _| format!("[0 {a} {b} 9 0 R]")),
+        ("a negative length", |a, b, c| format!("[0 {a} {b} -{c}]")),
+        ("a length past the end", |a, b, c| format!("[0 {a} {b} {}]", c + 1)),
+    ];
+    for (what, range) in ranges {
+        let file = signed(Layout { byte_range: Some(range), ..Default::default() });
+        assert_eq!(verdict(file), (Some("invalid"), vec![("invalid", false)]), "{what}");
+    }
+}
+
+/// An empty second range is a range: the signature is over the first alone,
+/// and the bytes after its `/Contents` are reported as not covered.
+///
+/// No Dart battery can observe it: it signs files whose bytes are laid out by hand.
+#[test]
+fn an_empty_second_range_covers_no_more_than_the_first() {
+    let file = signed(Layout {
+        byte_range: Some(|a, b, _| format!("[0 {a} {b} 0]")),
+        first_range_alone: true,
+        ..Default::default()
+    });
+    assert_eq!(verdict(file), (Some("changedAfterSigning"), vec![("valid", false)]));
+}
+
+/// `base`, encrypted by the editor, with a signature appended by hand. The
+/// update holds no string but `/Contents`, which stays as written.
+fn signed_encrypted(algorithm: EncryptionAlgorithm) -> Vec<u8> {
+    let plain = signed_page(PAGE, Layout::default());
+    let mut editor = DocumentEditor::from_bytes(plain).expect("opens");
+    let config = EncryptionConfig::new("", "owner").with_algorithm(algorithm);
+    let options = SaveOptions {
+        compress: false,
+        object_streams: false,
+        ..SaveOptions::with_encryption(config)
+    };
+    let base = editor.save_to_bytes_with_options(options).expect("encrypts");
+
+    let doc = PdfDocument::from_bytes(base.clone()).expect("opens");
+    let trailer = doc.trailer().as_dict().expect("a trailer").clone();
+    let number = |key: &str| trailer[key].as_reference().expect("a reference").id;
+    let size = trailer["Size"].as_integer().expect("a size") as u32;
+    let pages = doc.catalog().expect("a catalog").as_dict().expect("a dictionary")["Pages"]
+        .as_reference()
+        .expect("a reference")
+        .id;
+    let (field, signature) = (size, size + 1);
+
+    let mut pdf = base.clone();
+    let mut entries = String::new();
+    let mut object = |pdf: &mut Vec<u8>, id: u32, body: String| {
+        entries.push_str(&format!("{id} 1\n{:010} 00000 n \n", pdf.len()));
+        pdf.extend_from_slice(format!("{id} 0 obj\n{body}\nendobj\n").as_bytes());
+    };
+    let root = number("Root");
+    object(
+        &mut pdf,
+        root,
+        format!(
+            "<< /Type /Catalog /Pages {pages} 0 R /AcroForm << /Fields [{field} 0 R] /SigFlags 3 >> >>"
+        ),
+    );
+    object(&mut pdf, field, format!("<< /FT /Sig /V {signature} 0 R >>"));
+    let update = pdf.len();
+    object(
+        &mut pdf,
+        signature,
+        format!(
+            "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /ByteRange {} /Contents <{}> >>",
+            " ".repeat(48),
+            "0".repeat(HEX)
+        ),
+    );
+    let range_at = update + find(&pdf[update..], b"/ByteRange ") + b"/ByteRange ".len();
+    let start = update + find(&pdf[update..], b"/Contents <") + b"/Contents ".len();
+    let gap = (start, start + HEX + 2);
+
+    let at = pdf.len();
+    pdf.extend_from_slice(b"xref\n");
+    pdf.extend_from_slice(entries.as_bytes());
+    let previous = String::from_utf8_lossy(&base)
+        .rsplit("startxref")
+        .next()
+        .and_then(|tail| tail.split_whitespace().next()?.parse::<usize>().ok())
+        .expect("the base has a table");
+    let id = trailer["ID"].as_array().expect("an ID")[0]
+        .as_string()
+        .expect("a string")
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root {root} 0 R /Encrypt {} 0 R /ID [<{id}> <{id}>] /Prev {previous} >>\nstartxref\n{at}\n%%EOF\n",
+            signature + 1,
+            number("Encrypt"),
+        )
+        .as_bytes(),
+    );
+
+    let range = format!("[0 {} {} {}]", gap.0, gap.1, pdf.len() - gap.1);
+    pdf[range_at..range_at + range.len()].copy_from_slice(range.as_bytes());
+    let end = pdf.len();
+    sign_gap(&mut pdf, gap, end, DigestAlgorithm::Sha256);
+    pdf
+}
+
+/// ISO 32000-2 7.6.2: a signature dictionary's `/Contents` is not encrypted.
+///
+/// No Dart battery can observe it: the package signs no encrypted file.
+#[test]
+fn a_signature_of_an_encrypted_file_is_read_as_written() {
+    for algorithm in [
+        EncryptionAlgorithm::Rc4_128,
+        EncryptionAlgorithm::Aes128,
+        EncryptionAlgorithm::Aes256,
+    ] {
+        assert_eq!(
+            verdict(signed_encrypted(algorithm)),
+            (Some("valid"), vec![("valid", true)]),
+            "{algorithm:?}"
+        );
+    }
+}
+
+/// The `/Contents` of the file's one signature, as a reader gets it.
+fn blob(bytes: Vec<u8>) -> Vec<u8> {
+    let mut doc = PdfDocument::from_bytes(bytes).expect("opens");
+    let all = crate::signatures::enumerate_signatures(&mut doc).expect("lists");
+    all[0].contents().expect("contents").to_vec()
+}
+
+/// The mirror: a rewrite that encrypts the file leaves `/Contents` as it was.
+/// The rewrite itself breaks the signature.
+///
+/// No Dart battery can observe it: it reads the saved bytes.
+#[test]
+fn an_encrypted_rewrite_writes_a_signature_contents_as_it_is() {
+    let file = signed(Layout::default());
+    let start = find(&file, b"/Contents <") + b"/Contents <".len();
+    let written = file[start..start + 64].to_ascii_lowercase();
+    for algorithm in [
+        EncryptionAlgorithm::Rc4_128,
+        EncryptionAlgorithm::Aes128,
+        EncryptionAlgorithm::Aes256,
+    ] {
+        let config = EncryptionConfig::new("", "owner").with_algorithm(algorithm);
+        let options = SaveOptions {
+            compress: false,
+            object_streams: false,
+            ..SaveOptions::with_encryption(config)
+        };
+        let mut editor = DocumentEditor::from_bytes(file.clone()).expect("opens");
+        let saved = editor.save_to_bytes_with_options(options).expect("encrypts");
+        find(&saved.to_ascii_lowercase(), &written);
+        assert_eq!(blob(saved), blob(file.clone()), "{algorithm:?}");
     }
 }
 

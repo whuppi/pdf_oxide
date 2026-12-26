@@ -83,13 +83,18 @@ impl SignatureVerifier {
 
         // Extract /ByteRange
         if let Some(Object::Array(byte_range)) = dict.get("ByteRange") {
+            // ── pdf_manipulator patch: a byte range is read whole or not at all ──
+            // Dropping an entry that is not an integer would read another
+            // array than the file states.
             info.byte_range = byte_range
                 .iter()
-                .filter_map(|obj| match obj {
+                .map(|obj| match obj {
                     Object::Integer(i) => Some(*i),
                     _ => None,
                 })
-                .collect();
+                .collect::<Option<_>>()
+                .unwrap_or_default();
+            // ── end pdf_manipulator patch ──
         }
 
         // Check if signature covers whole document (ByteRange should be 4 elements)

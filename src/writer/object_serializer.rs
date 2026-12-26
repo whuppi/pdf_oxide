@@ -331,7 +331,13 @@ impl ObjectSerializer {
                 }
                 self.write_name(w, key)?;
                 write!(w, " ")?;
-                self.write_object_encrypted(w, value, obj_num, gen_num, handler)?;
+                // ── pdf_manipulator patch: a signature's Contents is never encrypted ──
+                if crate::encryption::is_clear_signature_contents(dict, key) {
+                    self.write_object(w, value)?;
+                } else {
+                    self.write_object_encrypted(w, value, obj_num, gen_num, handler)?;
+                }
+                // ── end pdf_manipulator patch ──
             }
         }
 
