@@ -292,6 +292,17 @@ fn bytes_in_the_gap_beside_the_signature_are_never_valid() {
     }
 }
 
+/// A second honest signature does not vouch for an earlier one whose gap
+/// holds more than its `/Contents`, though it covers those bytes.
+///
+/// No Dart battery can observe it: the earlier signature is made over a gap
+/// the test lays out, which no signer of the package writes.
+#[test]
+fn a_later_signature_does_not_clear_an_earlier_wide_gap() {
+    let first = signed(Layout { in_gap: "\n% 9 0 obj (unsigned) endobj\n", ..Default::default() });
+    assert_eq!(verdict(countersigned(&first)), (Some("invalid"), vec![("invalid", false), ("valid", true)]));
+}
+
 /// Incremental saving: the page is replaced in an update after signing.
 #[test]
 fn a_page_replaced_after_signing_is_not_the_signed_file() {
