@@ -583,6 +583,8 @@ pub struct PdfDocument {
     inherited_nodes: Mutex<HashMap<ObjectRef, Arc<HashMap<String, Object>>>>,
     /// Pages found by single-page traversal; the bulk walk starts at a threshold.
     page_walks: AtomicUsize,
+    /// The pages of a tree whose root `/Count` was held against its kids.
+    checked_page_count: std::sync::OnceLock<usize>,
     /// Catalogs read, for the proofs: each read copies the whole catalog.
     #[cfg(test)]
     pub(crate) catalog_reads: AtomicUsize,
@@ -1243,6 +1245,8 @@ impl PdfDocument {
             xref_repaired: _,
             // Counters, the caller's own edits and the warnings to report.
             page_walks: _,
+            // Of the source's own tree, which no edit changes.
+            checked_page_count: _,
             #[cfg(test)]
                 catalog_reads: _,
             #[cfg(test)]
@@ -1561,6 +1565,9 @@ impl PdfDocument {
             page_tree_index: Mutex::new(None),
             inherited_nodes: Mutex::new(HashMap::new()),
             page_walks: AtomicUsize::new(0),
+            // ── pdf_manipulator patch: backport of upstream 0.3.81: a page tree that counts too few keeps its pages ──
+            checked_page_count: std::sync::OnceLock::new(),
+            // ── end pdf_manipulator patch ──
             #[cfg(test)]
             catalog_reads: AtomicUsize::new(0),
             #[cfg(test)]
@@ -5498,8 +5505,46 @@ impl PdfDocument {
             return self.get_page_count_by_scanning();
         }
 
-        Ok(count as usize)
+        // ── pdf_manipulator patch: backport of upstream 0.3.81: a page tree that counts too few keeps its pages ──
+        self.page_count_its_kids_bear_out(pages_dict, count as usize)
+        // ── end pdf_manipulator patch ──
     }
+
+    // ── pdf_manipulator patch: backport of upstream 0.3.81: a page tree that counts too few keeps its pages ──
+    /// `count`, or the pages under `root` when its kids hold more than that: a
+    /// kid counts its own `/Count` when it has kids and one page when it has
+    /// none (ISO 32000-1 7.7.3.2). A count that is too small would hide the
+    /// pages past it, and a save would drop them; the answer is never less than
+    /// `count`, and is worked out once.
+    fn page_count_its_kids_bear_out(&self, root: &HashMap<String, Object>, count: usize) -> Result<usize> {
+        // A count of none has its own rescue in `page_count`.
+        if count == 0 {
+            return Ok(0);
+        }
+        if let Some(&checked) = self.checked_page_count.get() {
+            return Ok(checked);
+        }
+        let mut below = 0usize;
+        for kid in root.get("Kids").and_then(|k| k.as_array()).into_iter().flatten() {
+            crate::cancel::poll()?;
+            let node = kid.as_reference().and_then(|r| self.load_object(r).ok());
+            let held = match node.as_ref().and_then(|n| n.as_dict()) {
+                Some(dict) if dict.contains_key("Kids") => {
+                    dict.get("Count").and_then(|c| c.as_integer()).map_or(0, |c| c.max(0) as usize)
+                },
+                _ => 1,
+            };
+            below = below.saturating_add(held);
+        }
+        let checked = if below > count {
+            log::warn!("/Count {count} is less than the {below} pages its kids hold, counting the tree");
+            self.get_page_count_by_scanning()?.max(count)
+        } else {
+            count
+        };
+        Ok(*self.checked_page_count.get_or_init(|| checked))
+    }
+    // ── end pdf_manipulator patch ──
 
     /// Get page count by scanning the page tree (fallback method)
     fn get_page_count_by_scanning(&self) -> Result<usize> {
