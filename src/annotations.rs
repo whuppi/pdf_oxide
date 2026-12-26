@@ -655,7 +655,9 @@ impl PdfDocument {
                     // the file does not hold is null (§7.3.10), and /Annots
                     // is optional, so the page still has its content.
                     let loaded = match self.load_object(*annot_ref) {
-                        Err(_) if self.names_no_object(*annot_ref) => {
+                        // ── pdf_manipulator patch: one object number answers with one object ──
+                        Err(_) | Ok(Object::Null) if self.names_no_object(*annot_ref) => {
+                            // ── end pdf_manipulator patch ──
                             skipped(format!(
                                 "page {page_index}: /Annots {annot_ref} is not in the file; \
                                  no annotations read"

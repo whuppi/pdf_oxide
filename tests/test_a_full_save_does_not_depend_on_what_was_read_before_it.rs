@@ -105,8 +105,10 @@ fn test_a_free_entry_nothing_references_stays_free_in_a_full_save() {
 
 #[test]
 fn test_a_saved_file_reads_as_the_source_does() {
-    // The page's font has a free entry, but its object is in the file and the
-    // reader finds it; the saved file keeps what the reader shows.
+    // ── pdf_manipulator patch: one object number answers with one object ──
+    // The page's font has a free entry that holds no place: it is deleted, to
+    // the reader and in the saved file alike.
+    // ── end pdf_manipulator patch ──
     let source = PdfDocument::from_bytes(document()).expect("open");
     let source_text = source.extract_text(0).expect("text");
     let saved = DocumentEditor::from_bytes(document())
@@ -122,10 +124,9 @@ fn test_a_saved_file_reads_as_the_source_does() {
         .expect("reopen")
         .load_object(pdf_oxide::object::ObjectRef::new(5, 0))
         .expect("object 5");
-    assert!(
-        font.as_dict().is_some_and(|d| d.contains_key("BaseFont")),
-        "the font the reader found was not written: {font:?}"
-    );
+    // ── pdf_manipulator patch: one object number answers with one object ──
+    assert_eq!(font, pdf_oxide::object::Object::Null, "a deleted font was written");
+    // ── end pdf_manipulator patch ──
 }
 
 /// A page whose font (5) names a descriptor (6) written in the file with no

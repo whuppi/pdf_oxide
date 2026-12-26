@@ -104,6 +104,12 @@ pub struct CrossRefTable {
     /// one behind it may be a corrupt table's, and the reader still looks
     /// for the object's body.
     freed_by_update: std::collections::HashSet<u32>,
+    // ── pdf_manipulator patch: one object number answers with one object ──
+    /// Whether an entry of the newest section is 21 bytes, a space before a CR
+    /// and LF, where §7.5.4 has 20. PDFium, qpdf and Poppler all reject such a
+    /// table and read the objects from the file.
+    pub(crate) long_entries: bool,
+    // ── end pdf_manipulator patch ──
 }
 
 impl CrossRefTable {
@@ -113,6 +119,9 @@ impl CrossRefTable {
             entries: HashMap::new(),
             trailer: None,
             freed_by_update: std::collections::HashSet::new(),
+            // ── pdf_manipulator patch: one object number answers with one object ──
+            long_entries: false,
+            // ── end pdf_manipulator patch ──
         }
     }
 
@@ -810,6 +819,9 @@ fn parse_traditional_xref<R: Read + Seek>(reader: &mut R, offset: u64) -> Result
         let mut i = 0;
         while i < count && line_idx < lines.len() {
             let trimmed = lines[line_idx].trim();
+            // ── pdf_manipulator patch: one object number answers with one object ──
+            xref.long_entries |= lines.is_long_entry(line_idx);
+            // ── end pdf_manipulator patch ──
             line_idx += 1;
 
             // Skip empty lines (don't increment counter)
@@ -1487,6 +1499,19 @@ struct SectionLines {
     /// too long for that (it reads 32 MiB at most), so no offset is cut.
     ranges: Vec<(u32, u32)>,
 }
+
+// ── pdf_manipulator patch: one object number answers with one object ──
+impl SectionLines {
+    /// Whether line `index` is "nnnnnnnnnn ggggg n " with a CR and LF after
+    /// it: 19 bytes and two.
+    fn is_long_entry(&self, index: usize) -> bool {
+        let (start, end) = self.ranges[index];
+        let (start, end) = (start as usize, end as usize);
+        let bytes = self.text.as_bytes();
+        end - start == 19 && bytes[end - 1] == b' ' && bytes[end..].starts_with(b"\r\n")
+    }
+}
+// ── end pdf_manipulator patch ──
 
 impl SectionLines {
     /// The section `text` and its lines; a section too long for `u32`

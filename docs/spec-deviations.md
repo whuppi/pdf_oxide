@@ -34,10 +34,15 @@ Add an entry whenever a new departure is confirmed. Each entry must point at cod
 
 - **Clauses:** §7.5.4: a free entry gives the generation the object number takes next. §7.3.10: a reference to an object that is not defined is the null object.
 - **What the library does:**
-  - In a file with a single revision, an object marked free while its `N G obj` body is still present is read as damage to the table. `PdfDocument::load_object` (`src/document.rs`) recovers the body, first from a scan of the file, then from the object streams (`recover_from_object_streams`).
-  - An object that an incremental update frees is null, as the clauses say.
-- **Why:** §7.5.6 lets a reader reconstruct a damaged cross-reference table, and a single table that marks a present object free is the usual shape of such damage. An update that frees an object is a deletion, and the deleted object stays deleted.
+<!-- ── pdf_manipulator patch: one object number answers with one object ── -->
+  - A free entry is null, whatever the file still holds of its object, with one exception, in a table whose entries are 21 bytes (a space before a CR and LF) where §7.5.4 has 20. There the entry is read as in use when all three hold: the file has one revision (one cross-reference section, no `/Prev`, no `/XRefStm`); the entry's first field is the exact offset of that same object's `N G obj` header; and the generation in the header is the entry's own. `in_use_by_its_own_header` (`src/document.rs`) decides this once, when the file opens.
+  - In a file whose table cannot be read and is rebuilt, the table says nothing, and objects are found by a scan of the file and of its object streams.
+- **Why:** PDFium, qpdf and Poppler reject a table of 21-byte entries and read the objects from the file, and they believe one of 20-byte entries. A true free entry holds the next free object's number and the generation its own number takes next, so one that holds its object's own place and generation was written for an object in use, and only the flag is damaged. Nothing else in a free entry says that the object should be read, and reading it back would return content that its author deleted, and write it into every save.
+<!-- ── end pdf_manipulator patch ── -->
 - **Option:** none.
 - **Tests:**
-  - `test_a_free_entry_with_its_body_still_present_is_recovered` (`tests/test_a_free_entry_with_its_body_still_present_is_recovered.rs`);
+<!-- ── pdf_manipulator patch: one object number answers with one object ── -->
+  - `test_a_free_entry_with_no_place_is_null_though_its_body_is_present` (`tests/test_a_free_entry_with_its_body_still_present_is_recovered.rs`);
+  - `a_long_entry_marked_free_at_its_own_header_is_in_use`, `a_free_entry_that_is_not_its_own_objects_is_null` and `an_object_an_update_deleted_reaches_no_output` (`tests/test_one_number_loads_one_object.rs`);
+<!-- ── end pdf_manipulator patch ── -->
   - `test_an_object_freed_for_good_is_null` and `test_an_object_freed_to_a_later_generation_is_null` (`tests/test_freed_object_is_null.rs`).

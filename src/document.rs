@@ -4134,6 +4134,11 @@ impl PdfDocument {
             },
         };
 
+        // ── pdf_manipulator patch: one object number answers with one object ──
+        // What a shift of the offsets below, which leaves free entries as they
+        // are, would have added to one.
+        let mut free_shift = 0;
+        // ── end pdf_manipulator patch ──
         // If PDF header is not at byte 0 (garbage-prepended), xref offsets may need adjustment.
         // The xref offsets are relative to the original PDF start, but file positions are
         // shifted by header_offset bytes.
@@ -4161,9 +4166,17 @@ impl PdfDocument {
                         probe_ref.id, header_offset
                     );
                     xref.shift_offsets(header_offset);
+                    // ── pdf_manipulator patch: one object number answers with one object ──
+                    free_shift = header_offset;
+                    // ── end pdf_manipulator patch ──
                 }
             }
         }
+        // ── pdf_manipulator patch: one object number answers with one object ──
+        if !xref_reconstructed {
+            in_use_by_its_own_header(&mut reader, &mut xref, &trailer, free_shift)?;
+        }
+        // ── end pdf_manipulator patch ──
 
         // Validate the /Root catalog is actually loadable. If not, the xref data is
         // corrupt despite parsing successfully — fall back to reconstruction.
@@ -7181,7 +7194,25 @@ impl PdfDocument {
 
         let mut objstms_found = 0usize;
         let mut recovered = 0usize;
+        // ── pdf_manipulator patch: one object number answers with one object ──
+        // Of two streams that hold a number the last in the file is the one an
+        // update would have written; the first copy met below is the one kept.
+        candidates.sort_unstable_by_key(|&(_, at)| std::cmp::Reverse(at));
+        // ── end pdf_manipulator patch ──
         for (stream_obj_num, offset) in &candidates {
+            // ── pdf_manipulator patch: one object number answers with one object ──
+            // A stream whose number the table names as live is the one that
+            // stands where the table says: another is an earlier revision of
+            // it, or a header inside some other object's bytes.
+            let elsewhere = self.xref.get(*stream_obj_num).is_some_and(|entry| {
+                entry.in_use
+                    && (entry.entry_type != crate::xref::XRefEntryType::Uncompressed
+                        || entry.offset != *offset)
+            });
+            if elsewhere {
+                continue;
+            }
+            // ── end pdf_manipulator patch ──
             let stream_ref = ObjectRef::new(*stream_obj_num, 0);
             let stream_obj = match self.load_uncompressed_object(stream_ref, *offset) {
                 Ok(obj) => obj,
@@ -7233,6 +7264,18 @@ impl PdfDocument {
                     // is not cached in its place. Only one the table could not
                     // give (cached null) takes the recovered body.
                     // Where the copy is is kept, for a body that cannot be read.
+                    // ── pdf_manipulator patch: one object number answers with one object ──
+                    // A table that read lacks nothing: only where the copies
+                    // are is noted, for a live object whose body is damaged.
+                    _ if !self.xref_was_rebuilt => {
+                        if self.xref.is_in_use(obj_num) {
+                            self.objstm_copies
+                                .lock_or_recover()
+                                .entry(obj_num)
+                                .or_insert((*stream_obj_num, *offset));
+                        }
+                    },
+                    // ── end pdf_manipulator patch ──
                     None if self.xref.is_in_use(obj_num) => {
                         self.objstm_copies
                             .lock_or_recover()
@@ -7286,12 +7329,19 @@ impl PdfDocument {
 
     /// The copy of object `id` that an object stream holds, for an object whose
     /// own body in the file cannot be read.
-    fn copy_in_object_stream(&self, id: u32) -> Option<Object> {
+    // ── pdf_manipulator patch: a limit met inside an object fails its load ──
+    fn copy_in_object_stream(&self, id: u32) -> Result<Option<Object>> {
         self.recover_from_object_streams();
-        let (stream, offset) = *self.objstm_copies.lock_or_recover().get(&id)?;
+        let at = self.objstm_copies.lock_or_recover().get(&id).copied();
+        let Some((stream, offset)) = at else {
+            return Ok(None);
+        };
+        // ── end pdf_manipulator patch ──
         if let Some((at, objects)) = self.last_copy_stream.lock_or_recover().as_ref() {
             if *at == offset {
-                return objects.get(&id).cloned();
+                // ── pdf_manipulator patch: a limit met inside an object fails its load ──
+                return Ok(objects.get(&id).cloned());
+                // ── end pdf_manipulator patch ──
             }
         }
         if self
@@ -7303,17 +7353,33 @@ impl PdfDocument {
                 "Object {id} is not read from its copy in object stream {stream}: \
                  {MAX_COPY_STREAM_READS} streams were already decoded for such copies"
             );
-            return None;
+            // ── pdf_manipulator patch: a limit met inside an object fails its load ──
+            return Ok(None);
         }
-        let body = self
-            .load_uncompressed_object(ObjectRef::new(stream, 0), offset)
-            .ok()?;
+        let limit_or_none = |e: Error| match e {
+            Error::ResourceLimit(_) => Err(e),
+            _ => Ok(None),
+        };
+        let body = match self.load_uncompressed_object(ObjectRef::new(stream, 0), offset) {
+            Ok(body) => body,
+            Err(e) => return limit_or_none(e),
+        };
+        // ── end pdf_manipulator patch ──
         // ── pdf_manipulator patch: a limit met inside an object fails its load ──
-        let objects = self.parse_object_stream_decrypted(&body, stream).ok()?.objects;
+        let members = match self.parse_object_stream_decrypted(&body, stream) {
+            Ok(members) => members,
+            Err(e) => return limit_or_none(e),
+        };
+        if let Some(limit) = members.refused.get(&id) {
+            return Err(Error::ResourceLimit(limit.clone()));
+        }
+        let objects = members.objects;
         // ── end pdf_manipulator patch ──
         let found = objects.get(&id).cloned();
         *self.last_copy_stream.lock_or_recover() = Some((offset, objects.into_iter().collect()));
-        found
+        // ── pdf_manipulator patch: a limit met inside an object fails its load ──
+        Ok(found)
+        // ── end pdf_manipulator patch ──
     }
 
     /// Whether the cross-reference table was rebuilt by scanning the file, so
@@ -7508,6 +7574,20 @@ impl PdfDocument {
 
         // Check if object is in use
         if !entry.in_use {
+            // ── pdf_manipulator patch: one object number answers with one object ──
+            // Only a table that had to be rebuilt is doubted. One that read is
+            // believed: an update deletes an object by marking it free and
+            // leaves its body in the file (§7.5.4, §7.5.6), so a search for the
+            // body would bring a deleted object back, and a save would write it.
+            // The one exception was put back in use when the file opened
+            // (`in_use_by_its_own_header`).
+            if !self.xref_was_rebuilt {
+                self.object_cache
+                    .lock_or_recover()
+                    .insert(obj_ref, Object::Null);
+                return Ok(std::sync::Arc::new(Object::Null));
+            }
+            // ── end pdf_manipulator patch ──
             // A free entry holds the generation the number takes next
             // (§7.5.4). When a later revision freed an object an earlier one
             // had in use, and that next generation is past the one
@@ -8620,6 +8700,16 @@ impl PdfDocument {
                     return self.load_uncompressed_object_impl(obj_ref, scan_offset, true);
                 }
             }
+            // ── pdf_manipulator patch: one object number answers with one object ──
+            // An entry at offset 0 with no header anywhere is how a broken
+            // writer lists no object: null (§7.3.10). Any other entry names
+            // bytes that were the object, so it stays an error.
+            if offset == 0
+                && matches!(self.scan_for_object(obj_ref), Err(Error::ObjectNotFound(..)))
+            {
+                return Ok(std::sync::Arc::new(Object::Null));
+            }
+            // ── end pdf_manipulator patch ──
         }
         let obj_num: u32 = id_parsed.ok_or_else(|| Error::ParseError {
             offset: offset as usize,
@@ -8800,7 +8890,9 @@ impl PdfDocument {
                 // copies are, so the answer does not depend on what was read
                 // before, or on how many objects are damaged.
                 if obj_ref.gen == 0 {
-                    if let Some(found) = self.copy_in_object_stream(obj_ref.id) {
+                    // ── pdf_manipulator patch: a limit met inside an object fails its load ──
+                    if let Some(found) = self.copy_in_object_stream(obj_ref.id)? {
+                        // ── end pdf_manipulator patch ──
                         log::warn!(
                             "Object {} at offset {} is corrupted ({}); read from the copy in \
                              an object stream",
@@ -54097,8 +54189,72 @@ fn validate_root_loadable<R: Read + Seek>(
         Some(r) => r,
         None => return false, // No /Root at all — can't validate
     };
+    // ── pdf_manipulator patch: one object number answers with one object ──
+    // A table that marks its /Root free holds no catalog, so it is rebuilt.
+    if xref.get(root_ref.id).is_some_and(|entry| !entry.in_use) {
+        return false;
+    }
+    // ── end pdf_manipulator patch ──
     validate_object_at_offset(reader, xref, root_ref)
 }
+
+// ── pdf_manipulator patch: one object number answers with one object ──
+/// In a table of 21-byte entries, which the other readers rebuild, puts back in
+/// use each free entry that is written as its object's own: it holds the exact
+/// place of that object's header, and the generation the header has. A true
+/// free entry holds the number of the next free object and the generation its
+/// number takes next (§7.5.4), so only the mark is wrong. A table of 20-byte
+/// entries is believed, whatever its free entries hold.
+///
+/// Not in a file of more than one revision: there an update may have freed the
+/// object, and what an update deletes stays deleted. Decided here, once, so
+/// that every reader and writer of the document sees the same table.
+fn in_use_by_its_own_header<R: Read + Seek>(
+    reader: &mut R,
+    xref: &mut CrossRefTable,
+    trailer: &Object,
+    shift: u64,
+) -> Result<()> {
+    let one_revision = trailer
+        .as_dict()
+        .is_some_and(|d| !d.contains_key("Prev") && !d.contains_key("XRefStm"));
+    if !one_revision || !xref.long_entries {
+        return Ok(());
+    }
+    let mut free: Vec<(u64, u32, u16)> = xref
+        .entries
+        .iter()
+        .filter(|(&id, entry)| id != 0 && !entry.in_use && entry.offset != 0)
+        .map(|(&id, entry)| (entry.offset.saturating_add(shift), id, entry.generation))
+        .collect();
+    free.sort_unstable();
+    for (at, id, generation) in free {
+        reader.seek(SeekFrom::Start(at))?;
+        let mut head = Vec::with_capacity(48);
+        (&mut *reader).take(48).read_to_end(&mut head)?;
+        let own = ObjectHeaderScan::Found {
+            before: 2,
+            id: Some(id),
+            gen: Some(generation),
+            body_at: 0,
+        };
+        let found = match scan_object_header(&head) {
+            ObjectHeaderScan::Found { before, id, gen, .. } => ObjectHeaderScan::Found {
+                before,
+                id,
+                gen,
+                body_at: 0,
+            },
+            other => other,
+        };
+        if found == own && head[0].is_ascii_digit() {
+            log::warn!("object {id} {generation} is marked free at its own header; read as in use");
+            xref.add_entry(id, crate::xref::XRefEntry::uncompressed(at, generation));
+        }
+    }
+    Ok(())
+}
+// ── end pdf_manipulator patch ──
 
 /// What the bytes at an indirect object's offset hold, read as tokens.
 #[derive(Debug, PartialEq)]

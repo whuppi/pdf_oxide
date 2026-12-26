@@ -1,14 +1,14 @@
-//! A free cross-reference entry whose object body is still in the file, in a
-//! file with one revision, reads back that body — a recovery documented in
-//! `docs/spec-deviations.md`.
+// ── pdf_manipulator patch: one object number answers with one object ──
+//! A free cross-reference entry whose object body is still in the file, and
+//! that says nothing of where the body stands, is the null object: see item 3
+//! of `docs/spec-deviations.md`.
 //!
-//! ISO 32000-1 §7.5.4: a free entry holds the generation the object number
-//! takes next; §7.3.10: a reference to an object that is not defined is the
-//! null object. In a single-revision file whose only table marks object 5
-//! free while `5 0 obj` is present, the entry may be damage (§7.5.6 lets a
-//! reader reconstruct) or a deletion. The library reads it as damage and
-//! recovers the body; an object an incremental update frees is null
-//! (`test_freed_object_is_null`).
+//! ISO 32000-1 §7.5.4: a free entry holds the next free object's number and
+//! the generation its own number takes next. `0000000000 00001 f` is such an
+//! entry, so object 5 is deleted, and a body left in the file does not bring it
+//! back. An entry that holds its own object's place is another matter
+//! (`test_one_number_loads_one_object`).
+// ── end pdf_manipulator patch ──
 
 use pdf_oxide::object::{Object, ObjectRef};
 use pdf_oxide::PdfDocument;
@@ -38,12 +38,12 @@ fn page() -> Vec<u8> {
 }
 
 #[test]
-fn test_a_free_entry_with_its_body_still_present_is_recovered() {
+// ── pdf_manipulator patch: one object number answers with one object ──
+fn test_a_free_entry_with_no_place_is_null_though_its_body_is_present() {
+    // ── end pdf_manipulator patch ──
     let doc = PdfDocument::from_bytes(page()).expect("open");
     let got = doc.load_object(ObjectRef::new(5, 0)).expect("object 5");
-    let kind = match &got {
-        Object::Dictionary(d) => d.get("Kind").cloned(),
-        _ => None,
-    };
-    assert!(matches!(kind, Some(Object::Name(ref n)) if n == "Freed"), "{got:?}");
+    // ── pdf_manipulator patch: one object number answers with one object ──
+    assert_eq!(got, Object::Null);
+    // ── end pdf_manipulator patch ──
 }
