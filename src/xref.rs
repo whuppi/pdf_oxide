@@ -100,7 +100,8 @@ pub struct CrossRefTable {
     pub(crate) uses_stream: bool,
     /// Whether an entry is 21 bytes, a space before a CR and LF, where ISO
     /// 32000-1 7.5.4 has 20. PDFium, qpdf and Poppler all reject such a table
-    /// and read the objects from the file, so its free marks are not believed.
+    /// and read the objects from the file, so a free mark in it that stands at
+    /// its own object's header is not believed.
     pub(crate) long_entries: bool,
     // ── end pdf_manipulator patch ──
 }

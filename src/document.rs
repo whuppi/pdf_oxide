@@ -1770,7 +1770,7 @@ impl PdfDocument {
         // so `load_object` - which checks the cache before the xref - is the only
         // way to reach them. Done before encryption init so the /Root resolves.
         // ── pdf_manipulator patch: a freed page is not a page ──
-        document.believe_the_bodies_over_long_entries()?;
+        document.use_long_free_entries_at_their_own_header()?;
         // ── end pdf_manipulator patch ──
 
         if !synthetic_objects.is_empty() {
@@ -2797,22 +2797,44 @@ impl PdfDocument {
         })
     }
 
-    /// In a table of 21-byte entries, a free entry whose object is still in
-    /// the file is that object, for every reader and writer of this document
-    /// alike: the other readers rebuild such a table. A table rebuilt already
-    /// is not touched.
-    fn believe_the_bodies_over_long_entries(&mut self) -> Result<()> {
+    /// In a table of 21-byte entries, which the other readers rebuild, puts back
+    /// in use each free entry that is written as its object's own: it holds the
+    /// exact place of that object's header, and the generation the header has.
+    /// A true free entry holds the number of the next free object and the
+    /// generation its number takes next (ISO 32000-1 7.5.4), so only the mark is
+    /// wrong. Every reader and writer of the document sees the same table.
+    ///
+    /// Not in a file of more than one revision: there an update may have freed
+    /// the object, and what an update deletes stays deleted. A table rebuilt
+    /// already is not touched, and one of 20-byte entries is believed.
+    fn use_long_free_entries_at_their_own_header(&mut self) -> Result<()> {
         if self.xref_repaired || !self.xref.long_entries {
             return Ok(());
         }
-        let free: Vec<u32> = self.xref.entries.iter().filter(|(&id, e)| id != 0 && !e.in_use).map(|(&id, _)| id).collect();
-        if free.is_empty() {
+        let one_revision =
+            self.trailer.as_dict().is_some_and(|d| !d.contains_key("Prev") && !d.contains_key("XRefStm"));
+        if !one_revision {
             return Ok(());
         }
-        let bodies = crate::host::scan::object_offsets(&self.source)?;
-        for id in free {
-            if let Some(&offset) = bodies.get(&id) {
-                self.xref.add_entry(id, crate::xref::XRefEntry::new(offset, 0, true));
+        let mut free: Vec<(u64, u32, u16)> = self
+            .xref
+            .entries
+            .iter()
+            .filter(|(&id, e)| id != 0 && !e.in_use && e.offset != 0)
+            .map(|(&id, e)| (e.offset, id, e.generation))
+            .collect();
+        free.sort_unstable();
+        for (offset, id, generation) in free {
+            crate::cancel::poll()?;
+            let mut head = [0u8; 48];
+            let read = self.source.read_at(offset, &mut head)?;
+            let own = matches!(
+                scan_object_header(&head[..read]),
+                HeaderScan::Found { number: Some(n), generation: Some(g), .. } if n == id && g == generation
+            );
+            // The number itself starts there, not the space before it.
+            if own && head[0].is_ascii_digit() {
+                self.xref.add_entry(id, crate::xref::XRefEntry::new(offset, generation, true));
             }
         }
         Ok(())
