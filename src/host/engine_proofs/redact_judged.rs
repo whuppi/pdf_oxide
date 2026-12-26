@@ -276,6 +276,40 @@ fn tagged(content: &str, keys: &str, element: &str, root: &str, extra: Vec<(u32,
     pages("/StructTreeRoot 7 0 R", "", &[(&keys, content)], objects)
 }
 
+/// The structure loses its text when the mark that owned it stood in a form that
+/// went whole, when no element says which page it is on, and when it owns an
+/// image or a form that went or was cut. Its identifier and the properties an
+/// author gave it go too.
+#[test]
+fn structure_text_goes_however_the_structure_names_its_content() {
+    let form = |id| data(id, "/Type /XObject /Subtype /Form /BBox [0 0 100 30] /StructParents 5 /Resources << /Font << /F1 5 0 R >> >>", MARKED.replace("20 150", "2 5").replace("20 60", "2 20").as_bytes());
+    let image = |id| data(id, IMAGE, b"SECRETIMAG");
+    let strings = "/ActualText (SECRETACTUAL) /Alt (SECRETALT)";
+    let whole = format!("q 1 0 0 1 20 140 cm /Fm0 Do Q\n{TEXT}");
+    let drawn = format!("q 100 0 0 20 20 145 cm /Im0 Do Q\n{TEXT}");
+    let partly = format!("q 100 0 0 200 20 0 cm /Im0 Do Q\n{TEXT}");
+    for (case, content, element) in [
+        ("in a form that went whole", whole.as_str(), format!("/Pg 3 0 R /K << /Type /MCR /Pg 3 0 R /Stm 9 0 R /MCID 0 >> {strings}")),
+        ("on no page", MARKED, format!("/K 0 {strings}")),
+        ("a form that went", &whole, format!("/Pg 3 0 R /K << /Type /OBJR /Obj 9 0 R >> {strings}")),
+        ("an image that went", &drawn, format!("/Pg 3 0 R /K << /Type /OBJR /Obj 10 0 R >> {strings}")),
+        ("an image that was cut", &partly, format!("/Pg 3 0 R /K << /Type /OBJR /Obj 10 0 R >> {strings}")),
+        (
+            "an identifier and properties",
+            MARKED,
+            "/Pg 3 0 R /K 0 /ID (SECRETID) /A << /O /UserProperties /P [<< /N (SECRETN) /V (SECRETV) /F (SECRETF) >>] >>".to_string(),
+        ),
+    ] {
+        let source = tagged(content, "", &element, "/IDTree << /Names [(SECRETID) 8 0 R] >>", vec![form(9), image(10)]);
+        let out = redact(&source, BOX).unwrap_or_else(|e| panic!("{case}: {e}"));
+        let left = String::from_utf8_lossy(&out).into_owned();
+        for secret in ["SECRETACTUAL", "SECRETALT", "SECRETN", "SECRETV", "SECRETF"] {
+            assert!(!left.contains(secret), "{case}: {secret}");
+        }
+        assert!(case != "an identifier and properties" || !left.contains("SECRETID"), "{case}");
+    }
+}
+
 /// Every refusal says which page it is about: a caller marks many at once.
 #[test]
 fn a_refusal_names_its_page() {

@@ -5837,7 +5837,7 @@ impl DocumentEditor {
         self.prepare_flat_redactions()?;
         // ── end pdf_manipulator patch ──
         // ── pdf_manipulator patch: what the save drops with dropped pages (#261) ──
-        let dropped_annots = self.redacted_annotation_ids();
+        let dropped_annots = self.redacted_annotation_ids()?;
         let mut prune = crate::host::page_prune::plan_cancellable(
             &self.source,
             &self.modified_objects,
@@ -12679,23 +12679,23 @@ impl DocumentEditor {
 
     // ── pdf_manipulator patch: the annotations a redaction drops ──
     /// Every annotation id the queued redactions drop, across the redacted pages.
-    fn redacted_annotation_ids(&self) -> std::collections::HashSet<u32> {
+    fn redacted_annotation_ids(&self) -> Result<std::collections::HashSet<u32>> {
         let mut dropped: std::collections::HashSet<u32> = self
             .redacted_pages
             .values()
             .flat_map(|page| page.dropped_annots.iter().copied())
             .collect();
         if self.redacted_pages.values().any(|page| page.dropped_direct > 0) {
-            dropped.extend(self.fields_without_widgets(&dropped));
+            dropped.extend(self.fields_without_widgets(&dropped)?);
         }
-        dropped
+        Ok(dropped)
     }
 
     /// The fields whose widget a redaction drops out of a page's annotation
     /// array it was written into, and that have no other: a field may name such
     /// a widget nowhere, so only the widget's `/Parent` says whose it is.
     /// `dropped` holds the dropped widgets that are objects.
-    fn fields_without_widgets(&self, dropped: &std::collections::HashSet<u32>) -> Vec<u32> {
+    fn fields_without_widgets(&self, dropped: &std::collections::HashSet<u32>) -> Result<Vec<u32>> {
         let _staged = self.staged_view();
         let source = &self.source;
         let parent_of = |widget: &Object| {
@@ -12707,9 +12707,9 @@ impl DocumentEditor {
         for slot in &self.page_order {
             crate::cancel::poll()?;
             let PageKey::Source(src) = slot.key() else { continue };
-            let Ok(page) = source.get_page_ref(src).and_then(|page| source.load_object(page)) else {
-                continue;
-            };
+            // A page or a list that cannot be read may show the field, or lose
+            // its widget: neither is taken for the other.
+            let page = source.load_object(source.get_page_ref(src)?)?;
             let Some(annots) = page.as_dict().and_then(|page| page.get("Annots")) else { continue };
             let Ok(annots) = source.resolve_object(annots) else { continue };
             for annot in annots.as_array().into_iter().flatten() {
@@ -12746,7 +12746,7 @@ impl DocumentEditor {
             };
             kids.as_ref().and_then(Object::as_array).is_none_or(|kids| kids.iter().all(gone))
         });
-        candidates.into_iter().collect()
+        Ok(candidates.into_iter().collect())
     }
 
     /// The annotations of source page `src` that a redaction over `rs` drops:
@@ -12877,8 +12877,11 @@ impl DocumentEditor {
             if id.is_some_and(|id| !redacted.dropped_annots.contains(&id)) {
                 continue;
             }
-            let Ok(annotation) = self.source.resolve_object(entry) else { continue };
-            let Some(dict) = annotation.as_dict() else { continue };
+            // One that cannot be read still has its number, by which the
+            // structure tree may own it.
+            let annotation = self.source.resolve_object(entry).unwrap_or(Object::Null);
+            let none = HashMap::new();
+            let dict = annotation.as_dict().unwrap_or(&none);
             if id.is_some() || self.annotation_meets(dict, &redacted.regions, &redacted.opts) {
                 out.push(DroppedAnnotation { id, dict: dict.clone() });
             }
@@ -13553,7 +13556,7 @@ impl DocumentEditor {
         }
 
         // ── pdf_manipulator patch: the same prune plan the save uses (#261) ──
-        let dropped_annots = self.redacted_annotation_ids();
+        let dropped_annots = self.redacted_annotation_ids()?;
         let reachable = self.collect_reachable_ids(
             &crate::host::page_prune::plan(
                 &self.source,

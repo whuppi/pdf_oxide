@@ -149,7 +149,7 @@ impl DocumentEditor {
         let Some(fields) = form.as_dict().and_then(|form| form.get("Fields")) else {
             return Ok(false);
         };
-        let dropped = self.redacted_annotation_ids();
+        let dropped = self.redacted_annotation_ids()?;
         let mut seen: HashSet<u32> = HashSet::new();
         let mut stack: Vec<(ObjectRef, String)> = Vec::new();
         let push = |list: &Object, parent: &str, stack: &mut Vec<(ObjectRef, String)>| {
@@ -162,7 +162,8 @@ impl DocumentEditor {
             if dropped.contains(&field.id) || !seen.insert(field.id) {
                 continue;
             }
-            let Ok(object) = self.staged_object(field) else { continue };
+            // A field that cannot be read is not known to hold no text.
+            let Ok(object) = self.staged_object(field) else { return Ok(true) };
             let Some(dict) = object.as_dict() else { continue };
             let name = match dict.get("T") {
                 Some(Object::String(own)) => {
