@@ -159,7 +159,7 @@ pub struct FontInfo {
     pub weight_memo: std::sync::OnceLock<FontWeight>,
     /// Memo of [`FontInfo::is_italic`] — same per-glyph hot path as `weight_memo`.
     pub italic_memo: std::sync::OnceLock<bool>,
-    /// Memo of the Standard-14 name classification. `get_standard_font_width`
+    /// Memo of the Standard-14 name classification. `width_assumed_from_name`
     /// is called per glyph and otherwise re-strips the subset prefix and
     /// re-scans a 15-name table every time.
     pub std14_memo: std::sync::OnceLock<Option<Std14Flags>>,
@@ -3013,44 +3013,34 @@ impl FontInfo {
     /// # }
     /// ```
     pub fn get_glyph_width(&self, char_code: u16) -> f32 {
-        // For Type0 (CID) fonts, use /W array then fall back to /DW (cid_default_width).
-        // F15 fix: when /DW was NOT explicitly set (has_explicit_dw=false) and the char
-        // code has no entry in /W, fall through to default_width instead of returning
-        // the spec-default 1000.
-        // NOTE: ISO 32000-1 §9.7.4 Table 117 specifies the default for a missing /DW
-        // as 1000 units. This implementation intentionally deviates from that default
-        // because many non-fullwidth CID fonts omit /DW; returning 1000 for their glyphs
-        // over-estimates widths and disables the gap-correction heuristic. Purely
-        // fullwidth CJK fonts that omit /DW may have glyph widths under-estimated as
-        // a consequence — an acceptable trade-off for the common mixed-script case.
-        if self.subtype == "Type0" {
-            if let Some(cid_widths) = &self.cid_widths {
-                if let Some(&width) = cid_widths.get(&char_code) {
-                    return width;
-                }
-            }
-            // Only use cid_default_width if /DW was explicitly present in the font dict.
-            if self.has_explicit_dw {
-                return self.cid_default_width;
-            }
-            // Fall through to default_width — same path as simple fonts without /Widths.
-        }
-
-        // For simple fonts, use the widths array
-        if let Some(widths) = &self.widths {
-            if let Some(first_char) = self.first_char {
-                let index = char_code as i32 - first_char as i32;
-                if index >= 0 && (index as usize) < widths.len() {
-                    return widths[index as usize];
-                }
-            }
-        }
-        // For standard 14 fonts without /Widths, use built-in metrics
-        if let Some(w) = self.get_standard_font_width(char_code) {
-            return w;
-        }
-        self.default_width
+        // ── pdf_manipulator patch: backport of upstream 0.3.81: what the file states and what its name lets us assume are asked apart ──
+        self.width_the_file_states(char_code)
+            .or_else(|| self.width_assumed_from_name(char_code))
+            .unwrap_or(self.default_width)
+        // ── end pdf_manipulator patch ──
     }
+
+    // ── pdf_manipulator patch: backport of upstream 0.3.81: what the file states and what its name lets us assume are asked apart ──
+    /// The advance the file itself gives `char_code`: an entry of `/Widths`, or
+    /// for a composite font an entry of `/W` or a `/DW` the file writes. None
+    /// where the file says nothing, whatever the font is called. A caller that
+    /// must not guess, such as one deciding what lies under a box, asks this and
+    /// never [`Self::width_assumed_from_name`].
+    pub(crate) fn width_the_file_states(&self, char_code: u16) -> Option<f32> {
+        // A missing /DW is 1000 by Table 117, but many fonts that omit it are
+        // not full width, so it counts as unstated.
+        if self.subtype == "Type0" {
+            if let Some(&width) = self.cid_widths.as_ref().and_then(|widths| widths.get(&char_code)) {
+                return Some(width);
+            }
+            if self.has_explicit_dw {
+                return Some(self.cid_default_width);
+            }
+        }
+        let index = usize::try_from(i64::from(char_code) - i64::from(self.first_char?)).ok()?;
+        self.widths.as_ref()?.get(index).copied()
+    }
+    // ── end pdf_manipulator patch ──
 
     /// The mark a `/Differences` glyph name of ZapfDingbats puts at `char_code`.
     /// Whether this font is ZapfDingbats: asked for every glyph, so it is
@@ -3069,7 +3059,7 @@ impl FontInfo {
 
     /// Look up width from standard 14 font metrics when /Widths array is absent
     /// or the char code falls outside the [FirstChar, LastChar] range.
-    fn get_standard_font_width(&self, char_code: u16) -> Option<f32> {
+    pub(crate) fn width_assumed_from_name(&self, char_code: u16) -> Option<f32> {
         // If a /Widths array covers this specific char code, trust it — don't override
         // with standard metrics. For chars OUTSIDE the range (including the common case
         // where space U+0020 = 32 is below a FirstChar like 66) we prefer named-font
@@ -3260,7 +3250,7 @@ impl FontInfo {
         let covered = self.widths.as_ref().zip(self.first_char).is_some_and(|(widths, first)| {
             0x20u32.checked_sub(first).and_then(|i| usize::try_from(i).ok()).is_some_and(|i| i < widths.len())
         });
-        if core && self.widths.is_some() && !covered && self.get_standard_font_width(0x20).is_some() {
+        if core && self.widths.is_some() && !covered && self.width_assumed_from_name(0x20).is_some() {
             return 250.0;
         }
         // ── end pdf_manipulator patch ──
@@ -3611,11 +3601,11 @@ impl FontInfo {
             } else {
                 // Standard-14 fonts ship without /Widths arrays; per PDF
                 // spec (ISO 32000-1 §9.6.2.2) readers must use built-in
-                // metrics. get_standard_font_width returns Some(w) for
+                // metrics. width_assumed_from_name returns Some(w) for
                 // Helvetica/Times/Courier variants and None otherwise,
                 // so non-standard fonts retain the default_width fallback.
                 for byte_code in 0..256u16 {
-                    if let Some(w) = self.get_standard_font_width(byte_code) {
+                    if let Some(w) = self.width_assumed_from_name(byte_code) {
                         tbl[byte_code as usize] = w;
                     }
                 }
@@ -3659,7 +3649,9 @@ impl FontInfo {
     /// ([`Self::meaning_of_c1`]) is U+FFFD.
     fn text_without_c1_controls(&self, code: u32, text: String) -> String {
         let is_c1 = |c: char| ('\u{80}'..='\u{9F}').contains(&c);
-        if !text.contains(is_c1) {
+        // A composite font's codes are not WinAnsiEncoding's: its text is what
+        // its own maps say.
+        if self.subtype == "Type0" || !text.contains(is_c1) {
             return text;
         }
         text.chars()
@@ -10216,7 +10208,7 @@ mod tests {
     }
 
     // ==========================================
-    // get_standard_font_width tests
+    // width_assumed_from_name tests
     // ==========================================
 
     #[test]
@@ -10425,7 +10417,7 @@ mod tests {
 
     /// Pins the standard-14 fallback path in `get_byte_to_width_table`:
     /// when `widths` is `None`, the table must be populated from
-    /// `get_standard_font_width` (PDF spec Appendix D metrics), not
+    /// `width_assumed_from_name` (PDF spec Appendix D metrics), not
     /// from `default_width`. Also pins the fallback-within-the-fallback
     /// for byte codes that don't appear in the standard-14 table —
     /// those still use `default_width`.

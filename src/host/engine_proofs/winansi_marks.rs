@@ -151,3 +151,23 @@ fn a_wingdings_code_copied_into_unicode_is_the_font_s_character() {
     assert!(!numbered.contains('\u{FFFD}') && numbered.contains('\u{1F819}'), "{numbered:?}");
     assert_eq!(numbered.trim().chars().count(), 2, "{numbered:?}");
 }
+
+/// A composite font's codes are its own maps', whatever they give: none is read
+/// through WinAnsiEncoding. No Dart battery can hand the engine such a font.
+#[test]
+fn a_composite_font_s_text_is_what_its_map_says() {
+    let cmap = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /X def \
+                /CMapType 2 def 1 begincodespacerange <0000> <FFFF> endcodespacerange \
+                3 beginbfchar <0041> <0041> <0042> <0081> <0043> <0092> endbfchar endcmap end end";
+    let pdf = write_pdf(&[
+        obj(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+        obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+        obj(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>"),
+        (4, stream_object(4, "", b"BT /F1 12 Tf 72 700 Td <004100420043> Tj ET")),
+        obj(5, "<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+Body /Encoding /Identity-H /DescendantFonts [7 0 R] /ToUnicode 6 0 R >>"),
+        (6, stream_object(6, "", cmap.as_bytes())),
+        obj(7, "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /ABCDEF+Body /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 600 >>"),
+    ]);
+    let text = read(&mut PdfDocument::from_bytes(pdf).expect("opens"), "plainText");
+    assert_eq!(text.trim(), "A\u{81}\u{92}");
+}

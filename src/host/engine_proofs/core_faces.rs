@@ -5,6 +5,8 @@
 
 use super::support::{obj, stream_object, write_pdf};
 use crate::cancel::CancelCheck;
+use crate::fonts::FontInfo;
+use crate::object::ObjectRef;
 use crate::host::dispatch::extract_text;
 use crate::PdfDocument;
 
@@ -125,9 +127,9 @@ fn a_subset_without_a_space_keeps_its_narrow_word_gaps() {
     }
 }
 
+#[cfg(feature = "rendering")]
 /// A page draws a core face as it draws its standard one. No Dart battery pins
 /// the two renders to each other byte for byte.
-#[cfg(feature = "rendering")]
 #[test]
 fn a_render_places_a_core_face_as_its_standard_face() {
     use crate::host::render_stream::{render_pages_streamed, RenderFormat, RenderSize};
@@ -147,10 +149,10 @@ fn a_render_places_a_core_face_as_its_standard_face() {
     assert!(render("ArialNarrow") != render("Helvetica"), "other widths place the glyphs elsewhere");
 }
 
+#[cfg(feature = "rendering")]
 /// The face that may stand in for a name in a PDF/A file is one with the
 /// metrics the name is measured by, and no other name has one. No Dart battery
 /// can ask which face stands in.
-#[cfg(feature = "rendering")]
 #[test]
 fn the_stand_in_of_a_name_is_the_face_of_its_metrics() {
     let db = crate::host::font_env::current().db();
@@ -162,4 +164,26 @@ fn the_stand_in_of_a_name_is_the_face_of_its_metrics() {
     for name in OTHERS {
         assert_eq!(stand_in(name), None, "{name}");
     }
+}
+
+/// A width the file does not give is reported as not given, whatever the font
+/// is called; what the name lets us assume is asked apart. No Dart battery can
+/// ask either.
+#[test]
+fn a_code_outside_the_widths_is_one_the_file_does_not_state() {
+    let pdf = write_pdf(&[
+        obj(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+        obj(2, "<< /Type /Pages /Kids [] /Count 0 >>"),
+        obj(3, "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+ArialMT /Encoding /WinAnsiEncoding /FirstChar 65 /LastChar 66 /Widths [600 700] >>"),
+    ]);
+    let document = PdfDocument::from_bytes(pdf).expect("opens");
+    let dictionary = document.load_object(ObjectRef::new(3, 0)).expect("loads");
+    let font = FontInfo::from_dict(&dictionary, &document).expect("a font");
+    assert_eq!(font.width_the_file_states(65), Some(600.0));
+    for uncovered in [32, 64, 67] {
+        assert_eq!(font.width_the_file_states(uncovered), None, "code {uncovered}");
+    }
+    assert_eq!(font.width_assumed_from_name(32), Some(278.0));
+    assert_eq!(font.width_assumed_from_name(65), None);
+    assert_eq!(font.get_glyph_width(32), 278.0);
 }
