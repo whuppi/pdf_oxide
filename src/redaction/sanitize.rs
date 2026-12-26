@@ -31,12 +31,16 @@ pub struct SanitizeCounts {
     pub javascript: usize,
     /// `/Names/EmbeddedFiles` name-tree roots removed (0 or 1).
     pub embedded_files: usize,
+    // ── pdf_manipulator patch: a sanitize that strips the actions that reach outside ──
+    /// Actions that reach outside the document or run something.
+    pub actions: usize,
+    // ── end pdf_manipulator patch ──
 }
 
 impl SanitizeCounts {
     /// Total number of top-level constructs removed.
     pub fn total(&self) -> usize {
-        self.metadata_streams + self.javascript + self.embedded_files
+        self.metadata_streams + self.javascript + self.embedded_files + self.actions
     }
 }
 
@@ -295,6 +299,7 @@ mod tests {
                 metadata_streams: 0,
                 javascript: 0,
                 embedded_files: 1,
+                actions: 0,
             }
         );
         assert_eq!(scrub.counts.total(), 1);

@@ -1862,19 +1862,21 @@ pub fn edit_scrub_metadata(
     Ok(())
 }
 
-/// Sanitize the document per `PdfSanitizeOptions`: scrub metadata, strip
-/// JavaScript and/or drop embedded files.
+/// Sanitize the document: scrub metadata, strip JavaScript, drop embedded files
+/// and media, and strip the actions that reach outside the document.
 pub fn edit_sanitize(
     editor: &mut DocumentEditor,
     metadata: bool,
     javascript: bool,
     embedded_files: bool,
+    actions: bool,
     cancel: &crate::cancel::CancelCheck,
 ) -> Result<()> {
     let opts = crate::redaction::RedactionOptions {
         scrub_metadata: metadata,
         remove_javascript: javascript,
         remove_embedded_files: embedded_files,
+        remove_actions: actions,
         ..Default::default()
     };
     editor.sanitize_document_cancellable(opts, cancel)?;

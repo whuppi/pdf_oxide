@@ -26,6 +26,12 @@ pub struct RedactionOptions {
     /// Remove `/EmbeddedFiles`, file annotations and `/AF` arrays.
     /// Default `true`.
     pub remove_embedded_files: bool,
+    // ── pdf_manipulator patch: a sanitize that strips the actions that reach outside ──
+    /// Remove every action that is no script and reaches outside the document
+    /// or runs something: see [`crate::host::sanitize_objects::REACHING_ACTIONS`].
+    /// Default `false`.
+    pub remove_actions: bool,
+    // ── end pdf_manipulator patch ──
     /// Minimum region edge padding in points. Default
     /// [`DEFAULT_EDGE_PADDING`]; the effective padding is
     /// `max(this, 0.02 * region_height)` (feature plan §4.1).
@@ -44,6 +50,9 @@ impl Default for RedactionOptions {
             scrub_metadata: true,
             remove_javascript: true,
             remove_embedded_files: true,
+            // ── pdf_manipulator patch: a sanitize that strips the actions that reach outside ──
+            remove_actions: false,
+            // ── end pdf_manipulator patch ──
             edge_padding: DEFAULT_EDGE_PADDING,
             default_fill: [0.0, 0.0, 0.0],
             draw_overlay_when_no_ic: true,

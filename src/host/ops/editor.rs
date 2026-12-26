@@ -533,6 +533,7 @@ fn do_editor_mutate(
                 req.get_bool("metadata").unwrap_or(true),
                 req.get_bool("javascript").unwrap_or(true),
                 req.get_bool("embeddedFiles").unwrap_or(false),
+                req.get_bool("actions").unwrap_or(false),
                 cancel,
             )?;
             ok_response()

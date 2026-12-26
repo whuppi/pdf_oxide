@@ -1315,6 +1315,7 @@ struct Sanitized {
     metadata: bool,
     javascript: bool,
     embedded_files: bool,
+    actions: bool,
 }
 
 impl Sanitized {
@@ -1323,6 +1324,7 @@ impl Sanitized {
             metadata: opts.scrub_metadata,
             javascript: opts.remove_javascript,
             embedded_files: opts.remove_embedded_files,
+            actions: opts.remove_actions,
         }
     }
 
@@ -1331,6 +1333,7 @@ impl Sanitized {
             metadata: self.metadata || other.metadata,
             javascript: self.javascript || other.javascript,
             embedded_files: self.embedded_files || other.embedded_files,
+            actions: self.actions || other.actions,
         }
     }
 
@@ -1339,6 +1342,7 @@ impl Sanitized {
             scrub_metadata: self.metadata,
             remove_javascript: self.javascript,
             remove_embedded_files: self.embedded_files,
+            remove_actions: self.actions,
             ..Default::default()
         }
     }
@@ -5785,7 +5789,9 @@ impl DocumentEditor {
         // appearance of a dropped annotation. A redacted document is saved
         // with only the objects it still reaches, whatever the options say.
         let collected;
-        let options = if options.garbage_collect || self.redacted_pages.is_empty() {
+        let options = if options.garbage_collect
+            || (self.redacted_pages.is_empty() && self.sanitized.is_none())
+        {
             options
         } else {
             collected = SaveOptions { garbage_collect: true, ..options.clone() };
@@ -12737,7 +12743,7 @@ impl DocumentEditor {
             // its widget: neither is taken for the other.
             let page = source.load_object(source.get_page_ref(src)?)?;
             let Some(annots) = page.as_dict().and_then(|page| page.get("Annots")) else { continue };
-            let Ok(annots) = source.resolve_object(annots) else { continue };
+            let annots = source.resolve_object(annots)?;
             for annot in annots.as_array().into_iter().flatten() {
                 crate::cancel::poll()?;
                 let Some(dict) = annot.as_dict() else { continue };
@@ -13420,7 +13426,9 @@ impl DocumentEditor {
         let mut staged = Vec::new();
         let Some(Object::Dictionary(mut form)) = load(&entry) else { return Ok((catalog, Vec::new())) };
         let Some(xfa) = form.get("XFA").cloned() else { return Ok((catalog, Vec::new())) };
-        if opts.remove_javascript && has_script(&xfa, &load) {
+        if (opts.remove_javascript && runs_script(&xfa, &load))
+            || (opts.remove_actions && reaches_out(&xfa, &load))
+        {
             let fields = form.get("Fields").and_then(|fields| load(fields));
             if fields.as_ref().and_then(Object::as_array).is_none_or(|fields| fields.is_empty()) {
                 return Err(Error::Unsupported(
@@ -13741,29 +13749,36 @@ impl DocumentEditor {
                 Some(&[r, g, b, ..]) => [r, g, b],
                 _ => [0.0, 0.0, 0.0],
             };
-
-            // Also handle QuadPoints if present (multiple redaction areas)
-            if let Some(ref quad_points) = annotation.quad_points {
-                for quad in quad_points {
-                    // QuadPoints are 8 values: x1,y1,x2,y2,x3,y3,x4,y4
-                    // representing corners in a specific order
-                    // Convert to bounding box
-                    let xs = [quad[0], quad[2], quad[4], quad[6]];
-                    let ys = [quad[1], quad[3], quad[5], quad[7]];
-
-                    let min_x = xs.iter().cloned().fold(f64::INFINITY, f64::min) as f32;
-                    let max_x = xs.iter().cloned().fold(f64::NEG_INFINITY, f64::max) as f32;
-                    let min_y = ys.iter().cloned().fold(f64::INFINITY, f64::min) as f32;
-                    let max_y = ys.iter().cloned().fold(f64::NEG_INFINITY, f64::max) as f32;
-
-                    redactions.push(RedactionData {
-                        rect: [min_x, min_y, max_x, max_y],
-                        color,
-                    });
+            let bounds = |points: &[f32]| {
+                let along = |first: usize| points.iter().skip(first).step_by(2).copied();
+                [
+                    along(0).fold(f32::INFINITY, f32::min),
+                    along(1).fold(f32::INFINITY, f32::min),
+                    along(0).fold(f32::NEG_INFINITY, f32::max),
+                    along(1).fold(f32::NEG_INFINITY, f32::max),
+                ]
+            };
+            let quads = numbers("QuadPoints").unwrap_or_default();
+            let before = redactions.len();
+            for quad in quads.chunks_exact(8) {
+                redactions.push(RedactionData { rect: bounds(quad), color });
+            }
+            if redactions.len() == before {
+                match numbers("Rect").as_deref() {
+                    Some(rect @ [_, _, _, _]) => {
+                        redactions.push(RedactionData { rect: bounds(rect), color });
+                    },
+                    _ => {
+                        return Err(self.refused_on(
+                            page,
+                            Error::Unsupported(
+                                "a /Redact annotation has no place that can be read; refusing to \
+                                 apply the others as if it were not there"
+                                    .to_string(),
+                            ),
+                        ))
+                    },
                 }
-            } else {
-                // Just use the main Rect
-                redactions.push(RedactionData { rect, color });
             }
         }
         // ── end pdf_manipulator patch ──
