@@ -96,8 +96,30 @@ pub fn parse_object_stream_with_decryption(
     obj_num: u32,
     gen_num: u32,
 ) -> Result<HashMap<u32, Object>> {
-    Ok(decode_object_stream(stream_obj, decryption_fn, obj_num, gen_num)?.parse_all())
+    // ── pdf_manipulator patch: a limit met inside an object fails its load ──
+    let decoded = decode_object_stream(stream_obj, decryption_fn, obj_num, gen_num)?;
+    Ok(decoded.read_all().objects)
+    // ── end pdf_manipulator patch ──
 }
+
+// ── pdf_manipulator patch: a limit met inside an object fails its load ──
+/// What an object stream's members parsed to.
+#[derive(Default)]
+pub(crate) struct Members {
+    /// The members that parsed, by object number.
+    pub(crate) objects: HashMap<u32, Object>,
+    /// The members a limit stopped, with what it says. The rest of the stream
+    /// reads; a load of one of these is that error, never a null object.
+    pub(crate) refused: HashMap<u32, String>,
+}
+
+impl Members {
+    /// Whether the stream gave nothing that shows it was read the right way.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.objects.is_empty() && self.refused.is_empty()
+    }
+}
+// ── end pdf_manipulator patch ──
 
 /// An object stream decoded and its pairs read, ready to parse every object
 /// it holds ([`Self::parse_all`]) or one of them ([`Self::parse_member`]).
@@ -247,34 +269,73 @@ impl DecodedObjectStream {
 
     /// Every object the stream holds, by number: a number read twice keeps
     /// the later of its objects that parses.
-    pub(crate) fn parse_all(&self) -> HashMap<u32, Object> {
-        let mut result = HashMap::new();
+    // ── pdf_manipulator patch: a limit met inside an object fails its load ──
+    pub(crate) fn read_all(&self) -> Members {
+        let mut result = Members::default();
         for &(obj_num, start, end) in &self.spans {
-            if let Some(obj) = self.parse_span(obj_num, start, end) {
-                result.insert(obj_num, obj);
+            match self.parse_span(obj_num, start, end) {
+                Ok(Some(obj)) => {
+                    result.refused.remove(&obj_num);
+                    result.objects.insert(obj_num, obj);
+                },
+                Ok(None) => {},
+                Err(limit) => {
+                    result.objects.remove(&obj_num);
+                    result.refused.insert(obj_num, limit);
+                },
             }
         }
         result
     }
+    // ── end pdf_manipulator patch ──
 
     /// The object numbered `target`, as [`Self::parse_all`] gives it: the
     /// last of its pairs that parses. Only that object's bytes are parsed.
-    pub(crate) fn parse_member(&self, target: u32) -> Option<Object> {
-        let positions = self.by_number.get(&target)?;
-        positions.iter().rev().find_map(|&i| {
-            let (obj_num, start, end) = self.spans[i];
-            self.parse_span(obj_num, start, end)
-        })
+    // ── pdf_manipulator patch: a limit met inside an object fails its load ──
+    #[cfg(test)]
+    pub(crate) fn parse_all(&self) -> HashMap<u32, Object> {
+        self.read_all().objects
     }
 
-    fn parse_span(&self, obj_num: u32, start: usize, end: usize) -> Option<Object> {
+    /// [`Self::read_member`] of a member no limit stops.
+    #[cfg(test)]
+    pub(crate) fn parse_member(&self, target: u32) -> Option<Object> {
+        self.read_member(target).expect("no limit is met")
+    }
+
+    pub(crate) fn read_member(&self, target: u32) -> Result<Option<Object>> {
+        let positions = self.by_number.get(&target).map_or(&[][..], Vec::as_slice);
+        for &i in positions.iter().rev() {
+            let (obj_num, start, end) = self.spans[i];
+            let parsed = self.parse_span(obj_num, start, end);
+            if let Some(obj) = parsed.map_err(Error::ResourceLimit)? {
+                return Ok(Some(obj));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The object of one span; `None` when it is damaged, the text of the
+    /// limit when one stopped it.
+    fn parse_span(
+        &self,
+        obj_num: u32,
+        start: usize,
+        end: usize,
+    ) -> std::result::Result<Option<Object>, String> {
+        // ── end pdf_manipulator patch ──
         let obj_data = &self.data[self.first + start..self.first + end];
         match parse_object(obj_data) {
-            Ok((_remaining, obj)) => Some(obj),
+            // ── pdf_manipulator patch: a limit met inside an object fails its load ──
+            Ok((_remaining, obj)) => Ok(Some(obj)),
             Err(e) => {
+                if let Some(Error::ResourceLimit(limit)) = crate::parser::limit_of(&e) {
+                    return Err(limit);
+                }
                 log::warn!("Failed to parse object {obj_num} from stream at offset {start}: {e:?}");
-                None
+                Ok(None)
             },
+            // ── end pdf_manipulator patch ──
         }
     }
 }
@@ -293,7 +354,10 @@ impl DecodedObjectStream {
 ///
 /// A vector of (object_number, offset) tuples.
 fn parse_object_number_pairs(data: &[u8], count: usize) -> Result<Vec<(u32, usize)>> {
-    let mut pairs = Vec::with_capacity(count);
+    // ── pdf_manipulator patch: sizes a file declares are checked before they size anything ──
+    // A pair is two integers and what parts them, three bytes at the least.
+    let mut pairs = Vec::with_capacity(count.min(data.len() / 3 + 1));
+    // ── end pdf_manipulator patch ──
     let mut remaining = data;
 
     for i in 0..count {
@@ -380,3 +444,9 @@ fn read_integer_string(data: &[u8]) -> Option<(&[u8], String)> {
 #[cfg(test)]
 #[path = "_tests/objstm__tests.rs"]
 mod tests;
+
+// ── pdf_manipulator patch: a limit met inside an object fails its load ──
+#[cfg(test)]
+#[path = "_tests/objstm__limit_tests.rs"]
+mod limit_tests;
+// ── end pdf_manipulator patch ──

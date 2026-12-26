@@ -7203,7 +7203,9 @@ impl PdfDocument {
             // does.
             let objects_map = match self.parse_object_stream_decrypted(&stream_obj, *stream_obj_num)
             {
-                Ok(m) => m,
+                // ── pdf_manipulator patch: a limit met inside an object fails its load ──
+                Ok(m) => m.objects,
+                // ── end pdf_manipulator patch ──
                 Err(e) => {
                     log::debug!(
                         "Skipping ObjStm {} during recovery sweep (parse failed: {})",
@@ -7306,7 +7308,9 @@ impl PdfDocument {
         let body = self
             .load_uncompressed_object(ObjectRef::new(stream, 0), offset)
             .ok()?;
-        let objects = self.parse_object_stream_decrypted(&body, stream).ok()?;
+        // ── pdf_manipulator patch: a limit met inside an object fails its load ──
+        let objects = self.parse_object_stream_decrypted(&body, stream).ok()?.objects;
+        // ── end pdf_manipulator patch ──
         let found = objects.get(&id).cloned();
         *self.last_copy_stream.lock_or_recover() = Some((offset, objects.into_iter().collect()));
         found
@@ -9057,13 +9061,20 @@ impl PdfDocument {
         &self,
         stream_obj: &Object,
         stream_obj_num: u32,
-    ) -> Result<HashMap<u32, Object>> {
-        use crate::objstm::parse_object_stream_with_decryption;
+        // ── pdf_manipulator patch: a limit met inside an object fails its load ──
+    ) -> Result<crate::objstm::Members> {
+        let members = |stream: &Object| {
+            crate::objstm::decode_object_stream(stream, None, stream_obj_num, 0)
+                .map(|decoded| decoded.read_all())
+        };
+        // ── end pdf_manipulator patch ──
 
         // ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
-        let deciphered = parse_object_stream_with_decryption(stream_obj, None, stream_obj_num, 0);
+        let deciphered = members(stream_obj);
         let clear = match (&deciphered, stream_obj) {
-            (Ok(map), _) if !map.is_empty() => return deciphered,
+            (Ok(read), _) if !read.is_empty() => return deciphered,
+            // A limit is no sign of the wrong reading.
+            (Err(Error::ResourceLimit(_)), _) => return deciphered,
             (_, Object::Stream { dict, body })
                 if self.encryption_handler.lock_or_recover().is_some() =>
             {
@@ -9074,10 +9085,11 @@ impl PdfDocument {
             },
             _ => return deciphered,
         };
-        // No key yet, a stream the producer left in clear text, or a
-        // decryption that recovered nothing.
-        match parse_object_stream_with_decryption(&clear, None, stream_obj_num, 0) {
-            Ok(map) if !map.is_empty() => Ok(map),
+        // No key yet, or a decryption that recovered nothing. This serves the
+        // producer that encrypts a file and leaves its object streams in the
+        // clear.
+        match members(&clear) {
+            Ok(read) if !read.is_empty() => Ok(read),
             clear => deciphered.or(clear),
         }
         // ── end pdf_manipulator patch ──
@@ -9122,7 +9134,9 @@ impl PdfDocument {
             .get(&stream_obj_num)
             .cloned();
         if let Some(decoded) = kept {
-            return Ok(self.member_of_decoded_stream(&decoded, obj_ref, stream_obj_num));
+            // ── pdf_manipulator patch: a limit met inside an object fails its load ──
+            return self.member_of_decoded_stream(&decoded, obj_ref, stream_obj_num);
+            // ── end pdf_manipulator patch ──
         }
 
         // Load the object stream
@@ -9176,16 +9190,26 @@ impl PdfDocument {
                 self.decoded_object_streams
                     .lock_or_recover()
                     .insert(stream_obj_num, std::sync::Arc::clone(&decoded));
-                return Ok(self.member_of_decoded_stream(&decoded, obj_ref, stream_obj_num));
+                // ── pdf_manipulator patch: a limit met inside an object fails its load ──
+                return self.member_of_decoded_stream(&decoded, obj_ref, stream_obj_num);
+                // ── end pdf_manipulator patch ──
             }
-            decoded.parse_all()
+            // ── pdf_manipulator patch: a limit met inside an object fails its load ──
+            decoded.read_all()
+            // ── end pdf_manipulator patch ──
         } else {
             self.parse_object_stream_decrypted(&stream_obj, stream_obj_num)?
         };
+        // ── pdf_manipulator patch: a limit met inside an object fails its load ──
+        let refused = objects_map.refused.get(&obj_ref.id).cloned();
+        let objects_map = objects_map.objects;
+        // ── end pdf_manipulator patch ──
 
         // The requested object, shared with the cache below.
         let mut obj = None;
-        if !objects_map.contains_key(&obj_ref.id) {
+        // ── pdf_manipulator patch: a limit met inside an object fails its load ──
+        if !objects_map.contains_key(&obj_ref.id) && refused.is_none() {
+            // ── end pdf_manipulator patch ──
             // PDF Spec §7.3.10: treat as null
             log::warn!(
                 "Object {} not found in object stream {}, treating as Null",
@@ -9229,6 +9253,12 @@ impl PdfDocument {
             }
         }
 
+        // ── pdf_manipulator patch: a limit met inside an object fails its load ──
+        // The members beside it are kept; this one is there and was not read.
+        if let Some(limit) = refused {
+            return Err(Error::ResourceLimit(limit));
+        }
+        // ── end pdf_manipulator patch ──
         Ok(obj.unwrap_or_else(|| std::sync::Arc::new(Object::Null)))
     }
 
@@ -9241,14 +9271,18 @@ impl PdfDocument {
         decoded: &crate::objstm::DecodedObjectStream,
         obj_ref: ObjectRef,
         stream_obj_num: u32,
-    ) -> std::sync::Arc<Object> {
-        let Some(obj) = decoded.parse_member(obj_ref.id) else {
+        // ── pdf_manipulator patch: a limit met inside an object fails its load ──
+    ) -> Result<std::sync::Arc<Object>> {
+        let Some(obj) = decoded.read_member(obj_ref.id)? else {
+            // ── end pdf_manipulator patch ──
             log::warn!(
                 "Object {} not found in object stream {}, treating as Null",
                 obj_ref.id,
                 stream_obj_num
             );
-            return std::sync::Arc::new(Object::Null);
+            // ── pdf_manipulator patch: a limit met inside an object fails its load ──
+            return Ok(std::sync::Arc::new(Object::Null));
+            // ── end pdf_manipulator patch ──
         };
         let obj = std::sync::Arc::new(obj);
         let in_this_stream = self.xref.get(obj_ref.id).is_none_or(|entry| {
@@ -9260,7 +9294,9 @@ impl PdfDocument {
                 .lock_or_recover()
                 .insert_shared(ObjectRef::new(obj_ref.id, 0), std::sync::Arc::clone(&obj));
         }
-        obj
+        // ── pdf_manipulator patch: a limit met inside an object fails its load ──
+        Ok(obj)
+        // ── end pdf_manipulator patch ──
     }
 
     /// Where a scan of the whole file finds `obj_ref`'s `N G obj` header,
