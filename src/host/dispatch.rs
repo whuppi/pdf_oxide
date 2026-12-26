@@ -1816,6 +1816,8 @@ pub struct RedactionReportRow {
     pub has_attachments: bool,
     /// A form field that is left has a text value.
     pub has_form_values: bool,
+    /// The document has a page that is in no page tree.
+    pub has_hidden_pages: bool,
 }
 
 impl From<crate::redaction::RedactionReport> for RedactionReportRow {
@@ -1831,6 +1833,7 @@ impl From<crate::redaction::RedactionReport> for RedactionReportRow {
             has_metadata: r.has_metadata,
             has_attachments: r.has_attachments,
             has_form_values: r.has_form_values,
+            has_hidden_pages: r.has_hidden_pages,
         }
     }
 }

@@ -357,6 +357,7 @@ fn redaction_report(report: &dispatch::RedactionReportRow) -> Vec<u8> {
     w.put_bool("hasMetadata", report.has_metadata);
     w.put_bool("hasAttachments", report.has_attachments);
     w.put_bool("hasFormValues", report.has_form_values);
+    w.put_bool("hasHiddenPages", report.has_hidden_pages);
     w.finish()
 }
 
