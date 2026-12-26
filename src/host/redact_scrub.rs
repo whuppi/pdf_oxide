@@ -382,7 +382,7 @@ impl Counter<'_> {
         }
         for form in &scope.forms {
             let dict = forms.load(form.source)?.as_dict().cloned().unwrap_or_default();
-            let inner = forms.resources_of(&dict)?;
+            let inner = forms.resources_of(&dict, form.enclosing.as_ref())?;
             self.count_kept(&form.scope, &inner, forms)?;
         }
         Ok(())
@@ -1368,7 +1368,7 @@ impl DocumentEditor {
         }
         for form in &scope.forms {
             let dict = forms.load(form.source)?.as_dict().cloned().unwrap_or_default();
-            let inner = forms.resources_of(&dict)?;
+            let inner = forms.resources_of(&dict, form.enclosing.as_ref())?;
             key.1.push(form.source.id);
             self.collect_font_use(forms, key, &form.scope, &inner, states, directs, names)?;
             key.1.pop();
@@ -1413,7 +1413,7 @@ impl DocumentEditor {
                 self.push_flat_set(&mut flat, drawn.appearances, "FlatForm");
             }
             let flat = (!flat.sets.is_empty()).then_some(flat);
-            let (outcome, fonts) = {
+            let decided = (|| {
                 let _staged = self.staged_view();
                 let page = &self.redacted_pages[&src];
                 let resources = Self::inherited_resources(&self.source, src)?;
@@ -1438,8 +1438,9 @@ impl DocumentEditor {
                 )?;
                 #[cfg(feature = "rendering")]
                 self.validate_scope(&outcome.scope, &forms, &forms.page_resources)?;
-                (outcome, fonts)
-            };
+                Ok((outcome, fonts))
+            })();
+            let (outcome, fonts) = decided.map_err(|e| self.refused_on(src, e))?;
             if let Some(page) = self.redacted_pages.get_mut(&src) {
                 page.fonts = fonts;
                 page.scope = outcome.scope;

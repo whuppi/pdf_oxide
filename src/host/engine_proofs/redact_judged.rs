@@ -63,7 +63,133 @@ fn a_code_outside_widths_is_not_as_wide_as_a_standard_face() {
     }
 }
 
+/// A form without resources reads those of the stream that draws it. The image
+/// it draws under the box is cut; a name that stream does not hold either is
+/// refused, since a reader may find it elsewhere.
+#[test]
+fn a_form_without_resources_reads_those_of_the_form_that_draws_it() {
+    let picture = |inner: &str| {
+        pages(
+            "",
+            "",
+            &[("/Resources << /Font << /F1 5 0 R >> /XObject << /F1 8 0 R >> >>", &format!("/F1 Do {TEXT}"))],
+            vec![
+                data(8, &format!("/Type /XObject /Subtype /Form /BBox [0 0 300 300] {inner}"), b"/F2 Do"),
+                data(
+                    9,
+                    "/Type /XObject /Subtype /Form /BBox [0 0 300 300]",
+                    b"q 100 0 0 20 20 145 cm /Im0 Do Q 0 0 5 5 re f",
+                ),
+                data(10, IMAGE, b"SECRETIMAG"),
+            ],
+        )
+    };
+    let rect = [10.0, 140.0, 140.0, 170.0];
+    let out = redact(&picture("/Resources << /XObject << /F2 9 0 R /Im0 10 0 R >> >>"), rect).unwrap();
+    assert!(!contains(&out, b"SECRETIMAG"));
+    assert_refused("a name nothing holds", &picture("/Resources << /XObject << /F2 9 0 R >> >>"), rect);
+}
+
 const BOX: [f32; 4] = [15.0, 135.0, 130.0, 170.0];
+
+/// A shading that is a function of the place can be a picture. Painted under
+/// the box, by itself or through a pattern, it refuses the page. A gradient
+/// along a line or between circles shows no word and passes, and so does a
+/// picture away from the box.
+#[test]
+fn a_shading_that_can_be_a_picture_is_refused_under_the_box() {
+    let function = |id| data(id, "/FunctionType 0 /Domain [0 1 0 1] /Range [0 1] /Size [2 2] /BitsPerSample 8", b"SECR");
+    let picture = "/ShadingType 1 /ColorSpace /DeviceGray /Function 9 0 R /Matrix [100 0 0 30";
+    let axial = "/ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 300 300] /Function << /FunctionType 2 /Domain [0 1] /N 1 >>";
+    let with = |shading: &str, content: &str| {
+        let keys = "/Resources << /Font << /F1 5 0 R >> /Shading << /S0 8 0 R >> \
+                    /Pattern << /P0 << /PatternType 2 /Shading 8 0 R >> /P1 7 0 R >> >>";
+        pages(
+            "",
+            "",
+            &[(keys, &format!("{content}\n{TEXT}"))],
+            vec![
+                obj(7, "<< /PatternType 2 /Shading 8 0 R >>"),
+                obj(8, &format!("<< {shading} >>")),
+                function(9),
+            ],
+        )
+    };
+    let over = format!("{picture} 20 140]");
+    for content in [
+        "/S0 sh",
+        "/Pattern cs /P0 scn 0 0 300 300 re f",
+        "/Pattern cs /P1 scn 0 0 300 300 re f",
+    ] {
+        assert_refused(content, &with(&over, content), BOX);
+        redact(&with(axial, content), BOX).unwrap_or_else(|e| panic!("a gradient, {content}: {e}"));
+    }
+    redact(&with(&format!("{picture} 180 20]"), "/S0 sh"), BOX).unwrap();
+    // A kind that cannot be read is not taken for one that passes.
+    assert_refused("no kind", &with("/ColorSpace /DeviceGray /ShadingType /None", "/S0 sh"), BOX);
+}
+
+/// A pattern's cell and a soft mask are not rewritten, so what they show under
+/// the box refuses the page: an image, an inline one, letters drawn as paths.
+/// The hatching of a chart, whose cell repeats under the box, does not.
+#[test]
+fn a_picture_in_a_pattern_or_a_mask_is_refused_under_the_box() {
+    let glyph = "20 140 m 30 160 l 40 140 l 35 140 l 30 150 l 25 140 l h f 50 140 m 50 160 60 160 60 140 c f";
+    let resources = "/Resources << /XObject << /Im0 9 0 R >> >>";
+    let inline = "q 200 0 0 200 0 100 cm BI /W 2 /H 2 /CS /G /BPC 8 ID ABCD EI Q";
+    let image = "q 200 0 0 200 0 100 cm /Im0 Do Q";
+    let cell = |step: u32, content: &str| {
+        data(
+            8,
+            &format!("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 {step} {step}] /XStep {step} /YStep {step} {resources}"),
+            content.as_bytes(),
+        )
+    };
+    let painted = |pattern: (u32, Vec<u8>)| {
+        pages(
+            "",
+            "",
+            &[(
+                "/Resources << /Font << /F1 5 0 R >> /Pattern << /P0 8 0 R >> >>",
+                &format!("/Pattern cs /P0 scn 0 0 300 300 re f\n0 g {TEXT}"),
+            )],
+            vec![pattern, data(9, IMAGE, b"SECRETIMAG")],
+        )
+    };
+    for (case, content) in [("an image", image), ("an inline image", inline), ("letters as paths", glyph)] {
+        assert_refused(case, &painted(cell(300, content)), BOX);
+    }
+    redact(&painted(cell(6, "0 0 m 6 6 l S")), BOX).unwrap();
+    let masked = |content: &str| {
+        pages(
+            "",
+            "",
+            &[(
+                "/Resources << /Font << /F1 5 0 R >> /ExtGState << /G0 << /SMask << /S /Luminosity /G 8 0 R >> >> >> >>",
+                &format!("q /G0 gs 0 0 300 300 re f Q\n{TEXT}"),
+            )],
+            vec![
+                data(8, &format!("/Type /XObject /Subtype /Form /BBox [0 0 300 300] /Group << /S /Transparency /CS /DeviceGray >> {resources}"), content.as_bytes()),
+                data(9, IMAGE, b"SECRETIMAG"),
+            ],
+        )
+    };
+    for (case, content) in [("a mask of an image", image), ("a mask of an inline image", inline), ("a mask of letters", glyph)] {
+        assert_refused(case, &masked(content), BOX);
+    }
+    redact(&masked("1 g 0 0 300 300 re f"), BOX).unwrap();
+    // A pattern that cannot be read is not taken for one that passes.
+    let unread = pages(
+        "",
+        "",
+        &[(
+            "/Resources << /Font << /F1 5 0 R >> /Pattern << /P0 << /PatternType 9 >> >> >>",
+            &format!("/Pattern cs /P0 scn 0 0 300 300 re f\n0 g {TEXT}"),
+        )],
+        vec![],
+    );
+    assert_refused("an unknown pattern", &unread, BOX);
+}
 
 /// A glyph that states no box of its own (`d0`) is as large as what it draws,
 /// whatever the font's box says. One that draws what cannot be measured is
@@ -128,4 +254,18 @@ fn tagged(content: &str, keys: &str, element: &str, root: &str, extra: Vec<(u32,
     objects.extend(extra);
     let keys = format!("/Resources << /Font << /F1 5 0 R >> /XObject << /Fm0 9 0 R /Im0 10 0 R >> >> {keys}");
     pages("/StructTreeRoot 7 0 R", "", &[(&keys, content)], objects)
+}
+
+/// Every refusal says which page it is about: a caller marks many at once.
+#[test]
+fn a_refusal_names_its_page() {
+    let bad = "/Resources << /Font << /F1 5 0 R /F9 << /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Odd >> >> >>";
+    let good = "/Resources << /Font << /F1 5 0 R >> >>";
+    let source = pages("", "", &[(good, TEXT), (bad, "BT /F9 12 Tf 1 0 0 1 20 150 Tm (QXZ) Tj ET")], vec![]);
+    let mut editor = open_editor_from_bytes(&source, "redact_judged");
+    for page in [0, 1] {
+        editor.add_redaction(page, BOX, None).unwrap();
+    }
+    let refused = editor.apply_redactions_destructive(Default::default()).unwrap_err();
+    assert!(refused.to_string().contains("page 1"), "{refused}");
 }

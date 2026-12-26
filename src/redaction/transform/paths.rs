@@ -196,6 +196,19 @@ fn for_each_point(sub: &Sub, mut f: impl FnMut(Point)) {
     }
 }
 
+/// Whether the path `ops` can be a letter: it holds a curve, or more straight
+/// lines than the four sides of a box.
+pub(super) fn can_be_a_letter(ops: &[Operator]) -> bool {
+    let lines = ops.iter().filter(|op| matches!(op, Operator::LineTo { .. })).count();
+    lines > 4
+        || ops.iter().any(|op| {
+            matches!(
+                op,
+                Operator::CurveTo { .. } | Operator::CurveToV { .. } | Operator::CurveToY { .. }
+            )
+        })
+}
+
 /// The box of every point of `subs`; `None` when there is no point. A point
 /// that is not finite is refused: no box can bound it.
 fn bounds(subs: &[Sub]) -> Result<Option<Rect>> {

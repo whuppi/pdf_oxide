@@ -16,7 +16,7 @@ pub use meshes::{MeshPattern, MeshSource};
 #[cfg(feature = "rendering")]
 pub(crate) use meshes::{filtered_dict, write_filtered};
 
-use paths::{is_path_op, paint_of, redact_path, PathRedaction};
+use paths::{can_be_a_letter, is_path_op, paint_of, redact_path, PathRedaction};
 use super::classify::{classify, Classification};
 use super::font_scrub::FontCodes;
 #[cfg(feature = "rendering")]
@@ -58,9 +58,17 @@ pub struct ImageResources {
     pub meshes: HashMap<String, MeshSource>,
     /// Resource name → the shading pattern whose shading is a mesh.
     pub patterns: HashMap<String, MeshPattern>,
-    /// Resource name → the pattern's reference, for every other pattern that is
-    /// no shading: the tilings.
-    pub tilings: HashMap<String, ObjectRef>,
+    /// Resource name → the box in user space of a shading that is a function of
+    /// the place (type 1), which can be a picture. The gradients along a line
+    /// or between circles (types 2 and 3) show no word and are in no table.
+    pub pictures: HashMap<String, Rect>,
+    /// The names of the shadings whose kind or place cannot be read.
+    pub unread_shadings: HashSet<String>,
+    /// Resource name → the tiling pattern.
+    pub tilings: HashMap<String, Tiling>,
+    /// The names of the patterns that paint a picture or cannot be read: a mark
+    /// one paints under a region refuses.
+    pub unread_patterns: HashSet<String>,
     /// Resource name → what the pass reads of an ExtGState the page names. A
     /// name whose dictionary cannot be read maps to `None`, and a `gs` of it
     /// refuses.
@@ -70,6 +78,16 @@ pub struct ImageResources {
     pub mcids: HashMap<String, u32>,
     /// Resource name → the marked-content property list a `BDC` names.
     pub properties: HashMap<String, PropertyList>,
+}
+
+/// A tiling pattern as the pass reads it.
+#[derive(Clone, Copy, Debug)]
+pub struct Tiling {
+    /// The pattern, whose content is one cell.
+    pub reference: ObjectRef,
+    /// How far apart the cells stand, by the pattern's matrix; `None` when it
+    /// cannot be read.
+    pub step: Option<[f32; 2]>,
 }
 
 /// The entries of a page, a form or an image that hold its content a second
@@ -116,6 +134,15 @@ fn property_copy_name(images: &ImageResources, name: &str) -> String {
     copy
 }
 
+/// What a stream that is not rewritten shows.
+#[derive(Clone, Copy, Default)]
+struct Shown {
+    /// Text, an image or a shading that can be one.
+    picture: bool,
+    /// A path that can be a letter.
+    letters: bool,
+}
+
 /// A marked-content sequence open at the operator being read.
 struct MarkedSeq {
     mcid: Option<u32>,
@@ -136,7 +163,10 @@ impl ImageResources {
             unread: HashSet::new(),
             meshes: HashMap::new(),
             patterns: HashMap::new(),
+            pictures: HashMap::new(),
+            unread_shadings: HashSet::new(),
             tilings: HashMap::new(),
+            unread_patterns: HashSet::new(),
             states: HashMap::new(),
             mcids: HashMap::new(),
             properties: HashMap::new(),
@@ -154,24 +184,30 @@ pub struct FormView {
     pub resources: ImageResources,
     /// The metrics of the fonts the form's resources name.
     pub fonts: Box<dyn FontMetrics>,
+    /// The resource dictionary itself: what a form it draws without one reads.
+    pub dictionary: Object,
+    /// Whether that dictionary is the form's own, not one it fell back to.
+    pub own: bool,
 }
 
 /// Opens the forms a pass meets. The document supplies it; the pass holds no
 /// document of its own.
 pub trait FormLoader {
-    /// The form's matrix, box, resources and fonts.
+    /// The form's matrix, box, resources and fonts. A form without resources
+    /// reads `enclosing`, those of the stream that draws it (`None` for the
+    /// page).
     ///
     /// # Errors
     /// [`Error::Unsupported`] when the form cannot be read in full: a form
     /// that cannot be read cannot be shown to be outside a region.
-    fn view(&self, form: ObjectRef) -> Result<FormView>;
+    fn view(&self, form: ObjectRef, enclosing: Option<&Object>) -> Result<FormView>;
 
     /// The resources of a stream that need not be a form: a tiling pattern has
     /// no matrix a pass reads.
     ///
     /// # Errors
     /// When the resources cannot be read.
-    fn resources(&self, stream: ObjectRef) -> Result<ImageResources>;
+    fn resources(&self, stream: ObjectRef, enclosing: Option<&Object>) -> Result<ImageResources>;
 
     /// The form's content operators.
     ///
@@ -245,6 +281,9 @@ pub struct FormCopy {
     pub name: String,
     /// The source form.
     pub source: ObjectRef,
+    /// The resources of the form that draws it, which it reads when it has none
+    /// of its own; `None` for a form the page draws.
+    pub enclosing: Option<Object>,
     /// The form's matrix composed with the CTM at its `Do`: the matrix the
     /// form's content was decided under.
     pub ctm: Matrix,
@@ -272,6 +311,7 @@ pub fn redact_form<R: Read, W: Write>(
 ) -> Result<PassOutcome> {
     RedactPass::new(regions, opts, &*view.fonts, &view.resources)
         .with_forms(loader)
+        .reading(view)
         .with_marked_plan(&form.scope.tainted_marked)
         .starting(form.ctm, vec![form.source], &form.style, &form.text)
         .run_form(content, out)
@@ -289,6 +329,11 @@ pub struct Scope {
     pub patterns: Vec<PatternCopy>,
     /// One per form copy.
     pub forms: Vec<FormCopy>,
+    /// The forms and images that went whole: the structure tree may name them,
+    /// or marks inside a form, as what an element owns.
+    pub dropped_forms: Vec<ObjectRef>,
+    /// See [`Scope::dropped_forms`].
+    pub dropped_images: Vec<ObjectRef>,
     /// The resource names the operators the stream keeps use, of every kind:
     /// the rewritten resources hold these and the copies, and nothing else.
     pub(crate) used: crate::host::resource_prune::Names,
@@ -425,6 +470,13 @@ pub struct RedactPass<'a> {
     /// The CTM the stream starts under: the page's identity, or the matrix
     /// a form copy is specialized for. Shading patterns map through it.
     base: Matrix,
+    /// The resources of the form this pass reads, `None` for the page.
+    dictionary: Option<Object>,
+    /// Whether the form has none of its own: a name they do not hold may be one
+    /// a reader finds elsewhere.
+    borrows: bool,
+    /// How many paths that can be letters lost something.
+    letters_cut: usize,
     /// The forms being redacted above this stream, for the cycle guard.
     active: Vec<ObjectRef>,
     /// The copies the pass queues and the names it keeps.
@@ -446,8 +498,8 @@ pub struct RedactPass<'a> {
     nested: RedactionReport,
     /// The soft masks checked so far, by form and matrix.
     masks_seen: HashSet<CopyKey>,
-    /// By object id, whether a pattern's cell or a mask's form shows text.
-    text_streams: HashMap<u32, bool>,
+    /// By object id, what a pattern's cell or a mask's form shows.
+    shown_streams: HashMap<u32, Shown>,
     /// The names handed out so far, so each copy's name is new.
     names_made: usize,
     imgs_removed: usize,
@@ -488,6 +540,9 @@ impl<'a> RedactPass<'a> {
             images,
             loader: None,
             base: Matrix::identity(),
+            dictionary: None,
+            borrows: false,
+            letters_cut: 0,
             active: Vec::new(),
             scope: Scope::default(),
             #[cfg(feature = "rendering")]
@@ -499,7 +554,7 @@ impl<'a> RedactPass<'a> {
             mesh_copies: HashMap::new(),
             nested: RedactionReport::default(),
             masks_seen: HashSet::new(),
-            text_streams: HashMap::new(),
+            shown_streams: HashMap::new(),
             names_made: 0,
             imgs_removed: 0,
             imgs_modified: 0,
@@ -518,6 +573,13 @@ impl<'a> RedactPass<'a> {
     /// Lets the pass redact the forms its content draws, opened by `loader`.
     pub fn with_forms(mut self, loader: &'a dyn FormLoader) -> Self {
         self.loader = Some(loader);
+        self
+    }
+
+    /// Makes the pass one over the content of the form `view`.
+    fn reading(mut self, view: &FormView) -> Self {
+        self.dictionary = Some(view.dictionary.clone());
+        self.borrows = !view.own;
         self
     }
 
@@ -638,6 +700,7 @@ impl<'a> RedactPass<'a> {
                     PathRedaction::Rewritten(written) => {
                         self.check_tiling()?;
                         self.paths_pruned += 1;
+                        self.letters_cut += usize::from(can_be_a_letter(&pending));
                         self.touch_marked();
                         for written in &written {
                             self.emit(out, written)?;
@@ -719,7 +782,14 @@ impl<'a> RedactPass<'a> {
                             "the XObject /{name} cannot be read; refusing to redact a page that \
                              may draw it under a redaction box"
                         )));
+                    } else if self.borrows {
+                        return Err(Error::Unsupported(format!(
+                            "a form without resources draws the XObject /{name}, which the \
+                             stream around it does not hold; refusing to redact a page where a \
+                             reader may find it elsewhere"
+                        )));
                     } else {
+                        // A name of nothing draws nothing.
                         None
                     }
                 },
@@ -956,6 +1026,7 @@ impl<'a> RedactPass<'a> {
             ImageRedaction::Keep => Ok(None),
             ImageRedaction::DeleteFull => {
                 self.imgs_removed += 1;
+                self.scope.dropped_images.push(source);
                 Ok(Some(Decision::Dropped))
             },
             ImageRedaction::Overwrite { u0, v0, u1, v1 } => {
@@ -1020,12 +1091,13 @@ impl<'a> RedactPass<'a> {
                     .to_string(),
             ));
         };
-        let view = loader.view(source)?;
+        let view = loader.view(source, self.dictionary.as_ref())?;
         let composed = view.matrix.multiply(&self.text.ctm());
         match classify(&view.bbox, &composed, self.regions, self.opts.edge_padding) {
             Classification::Outside => Ok(None),
             Classification::Inside => {
                 self.paths_pruned += 1;
+                self.scope.dropped_forms.push(source);
                 Ok(Some(Decision::Dropped))
             },
             Classification::Straddle => {
@@ -1068,6 +1140,7 @@ impl<'a> RedactPass<'a> {
                 active.push(source);
                 let inner = RedactPass::new(self.regions, self.opts, &*view.fonts, &view.resources)
                     .with_forms(loader)
+                    .reading(&view)
                     .starting(composed, active, &style, &text)
                     .run_form(loader.content(source)?, &mut std::io::sink())?;
                 if inner.is_unchanged() {
@@ -1080,6 +1153,7 @@ impl<'a> RedactPass<'a> {
                 self.scope.forms.push(FormCopy {
                     name: copy_name.clone(),
                     source,
+                    enclosing: self.dictionary.clone(),
                     ctm: composed,
                     style,
                     text,
@@ -1090,25 +1164,28 @@ impl<'a> RedactPass<'a> {
         }
     }
 
-    /// Refuses a soft mask whose form shows text under a region: the mask is
-    /// drawn as the shape of whatever is painted through it, and its form is not
-    /// rewritten.
+    /// Refuses a soft mask whose form shows text, an image or a letter drawn as
+    /// a path under a region: the mask is drawn as the shape of whatever is
+    /// painted through it, and its form is not rewritten.
     fn check_mask(&mut self, mask: ObjectRef) -> Result<()> {
         let refusal = || {
             Error::Unsupported(
-                "a soft mask shows text under a redaction box; refusing to redact a page whose \
-                 mask would keep it"
+                "a soft mask shows text or a picture under a redaction box; refusing to redact a \
+                 page whose mask would keep it"
                     .to_string(),
             )
         };
         let loader = self.loader.ok_or_else(refusal)?;
-        let view = loader.view(mask)?;
+        let view = loader.view(mask, self.dictionary.as_ref())?;
         let composed = view.matrix.multiply(&self.text.ctm());
         if !self.masks_seen.insert(copy_key(mask, &composed)) {
             return Ok(());
         }
-        let affected = classify(&view.bbox, &composed, self.regions, self.opts.edge_padding).is_affected();
-        if !affected || !self.shows_text(mask, 0)? {
+        if !classify(&view.bbox, &composed, self.regions, self.opts.edge_padding).is_affected() {
+            return Ok(());
+        }
+        let shown = self.shows(mask, self.dictionary.clone(), 0)?;
+        if !shown.picture && !shown.letters {
             return Ok(());
         }
         if self.active.len() >= MAX_FORM_DEPTH {
@@ -1118,11 +1195,17 @@ impl<'a> RedactPass<'a> {
         active.push(mask);
         let gs = self.text.gstate();
         let style = LineStyle { lw: None, lj: None, ml: None, lc: None };
-        let inner = RedactPass::new(self.regions, self.opts, &*view.fonts, &view.resources)
+        let mut inner = RedactPass::new(self.regions, self.opts, &*view.fonts, &view.resources)
             .with_forms(loader)
-            .starting(composed, active, &style, &TextParameters::of(gs))
-            .run_form(loader.content(mask)?, &mut std::io::sink())?;
-        if inner.report.glyphs_removed > 0 {
+            .reading(&view)
+            .starting(composed, active, &style, &TextParameters::of(gs));
+        inner.process(loader.content(mask)?, &mut std::io::sink())?;
+        let letters = inner.letters_cut;
+        let inner = inner.finish();
+        let report = &inner.report;
+        if report.glyphs_removed + report.images_modified + report.images_removed + letters > 0
+            || inner.scope.lost
+        {
             return Err(refusal());
         }
         Ok(())
@@ -1132,7 +1215,13 @@ impl<'a> RedactPass<'a> {
     /// state `q` saves.
     fn track_tiling(&mut self, op: &Operator) {
         let tiling = |name: &Option<Box<String>>| {
-            name.as_ref().filter(|name| self.images.tilings.contains_key(name.as_str())).map(|name| (**name).clone())
+            name
+                .as_ref()
+                .filter(|name| {
+                    self.images.tilings.contains_key(name.as_str())
+                        || self.images.unread_patterns.contains(name.as_str())
+                })
+                .map(|name| (**name).clone())
         };
         match op {
             Operator::SetFillColorN { name, .. } => {
@@ -1157,42 +1246,70 @@ impl<'a> RedactPass<'a> {
         }
     }
 
-    /// Refuses a mark that lost something to a region while a tiling pattern
-    /// that shows text paints it: the pattern's cell is not rewritten.
+    /// Refuses a mark that lost something to a region while a pattern that shows
+    /// text or a picture paints it: the pattern's cell is not rewritten. A cell
+    /// of paths repeats what a region hides unless one cell is as large as the
+    /// region, and then a letter among them is refused.
     fn check_tiling(&mut self) -> Result<()> {
+        let refusal = |what: &str| {
+            Err(Error::Unsupported(format!(
+                "a pattern that {what} is painted under a redaction box; refusing to redact a \
+                 page whose pattern would keep it"
+            )))
+        };
         let gs = self.text.gstate();
-        let named: Vec<ObjectRef> = [&gs.fill_pattern_name, &gs.stroke_pattern_name]
+        let named: Vec<String> = [&gs.fill_pattern_name, &gs.stroke_pattern_name]
             .into_iter()
             .flatten()
-            .filter_map(|name| self.images.tilings.get(name.as_str()).copied())
+            .cloned()
             .collect();
-        for pattern in named {
-            if self.shows_text(pattern, 0)? {
-                return Err(Error::Unsupported(
-                    "a pattern that shows text is painted under a redaction box; refusing to \
-                     redact a page whose pattern would keep it"
-                        .to_string(),
-                ));
+        for name in named {
+            if self.images.unread_patterns.contains(&name) {
+                return refusal("paints a picture or cannot be read");
+            }
+            let Some(tiling) = self.images.tilings.get(&name).copied() else { continue };
+            let shown = self.shows(tiling.reference, self.dictionary.clone(), 0)?;
+            if shown.picture {
+                return refusal("shows text or an image");
+            }
+            if shown.letters && self.a_cell_hides_a_region(&tiling) {
+                return refusal("draws letters");
             }
         }
         Ok(())
     }
 
-    /// Whether the content of `stream` (a pattern's cell, a mask's form) shows
-    /// text, itself or in a form it draws. A stream that cannot be read is taken
-    /// to.
-    fn shows_text(&mut self, stream: ObjectRef, depth: usize) -> Result<bool> {
-        if let Some(known) = self.text_streams.get(&stream.id) {
+    /// Whether one cell of `tiling` is as large as a region.
+    fn a_cell_hides_a_region(&self, tiling: &Tiling) -> bool {
+        let Some([x, y]) = tiling.step else { return true };
+        let length = |a: f32, b: f32| (a * a + b * b).sqrt();
+        let (x, y) = (x * length(self.base.a, self.base.b), y * length(self.base.c, self.base.d));
+        !x.is_finite()
+            || !y.is_finite()
+            || self.regions.regions.iter().any(|region| {
+                let [x0, y0, x1, y1] = region.bbox;
+                (x1 - x0).abs() <= x && (y1 - y0).abs() <= y
+            })
+    }
+
+    /// What the content of `stream` (a pattern's cell, a mask's form) shows,
+    /// itself or in a form it draws. A stream that cannot be read is taken to
+    /// show a picture.
+    fn shows(&mut self, stream: ObjectRef, enclosing: Option<Object>, depth: usize) -> Result<Shown> {
+        const PICTURE: Shown = Shown { picture: true, letters: true };
+        if let Some(known) = self.shown_streams.get(&stream.id) {
             return Ok(*known);
         }
-        let Some(loader) = self.loader else { return Ok(true) };
+        let Some(loader) = self.loader else { return Ok(PICTURE) };
         if depth > MAX_FORM_DEPTH {
-            return Ok(true);
+            return Ok(PICTURE);
         }
         // A stream met again below itself adds nothing to its own answer.
-        self.text_streams.insert(stream.id, false);
-        let mut found = false;
+        self.shown_streams.insert(stream.id, Shown::default());
+        let mut found = Shown::default();
         let mut drawn = Vec::new();
+        let mut shadings = Vec::new();
+        let mut path = Vec::new();
         let mut content = loader.content(stream)?;
         for op in content.by_ref() {
             crate::cancel::poll()?;
@@ -1201,27 +1318,47 @@ impl<'a> RedactPass<'a> {
                     Operator::Tj { .. }
                     | Operator::TJ { .. }
                     | Operator::Quote { .. }
-                    | Operator::DoubleQuote { .. },
+                    | Operator::DoubleQuote { .. }
+                    | Operator::InlineImage { .. },
                 )
                 | Err(_) => {
-                    found = true;
+                    found = PICTURE;
                     break;
                 },
                 Ok(Operator::Do { name }) => drawn.push(name),
+                Ok(Operator::PaintShading { name }) => shadings.push(name),
+                Ok(op) if is_path_op(&op) => path.push(op),
+                Ok(op) if paint_of(&op).is_some() => {
+                    let clips = path.iter().any(|op| {
+                        matches!(op, Operator::ClipNonZero | Operator::ClipEvenOdd)
+                    });
+                    let paints = clips || !matches!(op, Operator::EndPath);
+                    found.letters |= paints && can_be_a_letter(&path);
+                    path.clear();
+                },
                 Ok(_) => {},
             }
         }
-        if !found && !drawn.is_empty() {
-            let resources = loader.resources(stream)?;
+        found.picture |= !content.damage().is_clean();
+        if !found.picture && !(drawn.is_empty() && shadings.is_empty()) {
+            let resources = loader.resources(stream, enclosing.as_ref())?;
+            found.picture |= shadings.iter().any(|name| {
+                resources.pictures.contains_key(name)
+                    || resources.unread_shadings.contains(name)
+                    || resources.meshes.contains_key(name)
+            });
             for name in drawn {
-                if resources.unread.contains(&name) {
-                    found = true;
+                if resources.unread.contains(&name) || resources.images.contains_key(&name) {
+                    found.picture = true;
                 } else if let Some(form) = resources.forms.get(&name) {
-                    found |= self.shows_text(*form, depth + 1)?;
+                    // A form below without resources is read as the cell's own.
+                    let below = self.shows(*form, enclosing.clone(), depth + 1)?;
+                    found.picture |= below.picture;
+                    found.letters |= below.letters;
                 }
             }
         }
-        self.text_streams.insert(stream.id, found);
+        self.shown_streams.insert(stream.id, found);
         Ok(found)
     }
 
@@ -1236,12 +1373,33 @@ impl<'a> RedactPass<'a> {
         self.nested.fonts_scrubbed += report.fonts_scrubbed;
     }
 
+    /// Refuses a `sh` that paints a picture, or what cannot be read, where a
+    /// region may be. The clip it is drawn under is not asked: it may be wider
+    /// than what the page shows of it.
+    fn refuse_picture(&self, name: &str) -> Result<()> {
+        let met = match self.images.pictures.get(name) {
+            Some(place) => classify(place, &self.text.ctm(), self.regions, self.opts.edge_padding)
+                .is_affected(),
+            None => {
+                self.images.unread_shadings.contains(name) && !self.regions.regions.is_empty()
+            },
+        };
+        if met {
+            return Err(Error::Unsupported(format!(
+                "the shading /{name} paints a picture under a redaction box or cannot be read; \
+                 refusing to redact a page that would keep it"
+            )));
+        }
+        Ok(())
+    }
+
     /// Decides a `sh` of the mesh `name` under the CTM: it passes when no
     /// primitive meets a region, is dropped when every one does, and
     /// otherwise names a copy without the primitives that do.
     #[cfg(feature = "rendering")]
     fn decide_shading(&mut self, name: &str) -> Result<Option<Decision>> {
         let images = self.images;
+        self.refuse_picture(name)?;
         let Some(mesh) = images.meshes.get(name) else {
             return Ok(None);
         };
@@ -1266,6 +1424,7 @@ impl<'a> RedactPass<'a> {
     #[cfg(not(feature = "rendering"))]
     fn decide_shading(&mut self, name: &str) -> Result<Option<Decision>> {
         let images = self.images;
+        self.refuse_picture(name)?;
         let Some(mesh) = images.meshes.get(name) else {
             return Ok(None);
         };

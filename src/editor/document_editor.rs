@@ -754,6 +754,19 @@ struct DroppedAnnotation {
     dict: HashMap<String, Object>,
 }
 
+/// A shading as a redaction tells them apart.
+enum Shading {
+    /// The name of nothing.
+    Nothing,
+    /// Colours along a line or between two circles: no word can stand in it.
+    Gradient,
+    /// Triangles or patches, cut one by one.
+    Mesh(Box<crate::redaction::transform::MeshSource>),
+    /// A function of the place over this box, which can be a picture.
+    Picture(Rect),
+    Unread,
+}
+
 // ── pdf_manipulator patch: a page's destruction, planned before it is recorded ──
 /// What destroying regions on one page records in the editor, worked out
 /// without changing it.
@@ -838,11 +851,16 @@ impl DocForms<'_> {
         }
     }
 
-    /// The resources a form is drawn with, resolved.
-    fn resources_of(&self, dict: &HashMap<String, Object>) -> Result<Object> {
+    /// The resources the form `dict` is drawn with, resolved: its own, or as
+    /// readers do, those of the form that draws it, `None` for the page.
+    fn resources_of(
+        &self,
+        dict: &HashMap<String, Object>,
+        enclosing: Option<&Object>,
+    ) -> Result<Object> {
         match dict.get("Resources") {
             Some(resources) => self.source.resolve_object(resources),
-            None => Ok(self.page_resources.clone()),
+            None => Ok(enclosing.unwrap_or(&self.page_resources).clone()),
         }
     }
 }
@@ -861,7 +879,11 @@ impl crate::host::resource_prune::Drawn for DocForms<'_> {
 }
 
 impl crate::redaction::transform::FormLoader for DocForms<'_> {
-    fn view(&self, form: ObjectRef) -> Result<crate::redaction::transform::FormView> {
+    fn view(
+        &self,
+        form: ObjectRef,
+        enclosing: Option<&Object>,
+    ) -> Result<crate::redaction::transform::FormView> {
         let object = self.load(form)?;
         let unreadable = |what: &str| {
             Error::Unsupported(format!(
@@ -903,19 +925,25 @@ impl crate::redaction::transform::FormLoader for DocForms<'_> {
             None => crate::content::graphics_state::Matrix::identity(),
         };
         let b = numbers("BBox", 4)?.ok_or_else(|| unreadable("no /BBox"))?;
-        let resources = self.resources_of(dict)?;
+        let resources = self.resources_of(dict, enclosing)?;
         Ok(crate::redaction::transform::FormView {
             matrix,
             bbox: Rect::from_points(b[0].min(b[2]), b[1].min(b[3]), b[0].max(b[2]), b[1].max(b[3])),
             resources: DocumentEditor::image_resources_of(self.source, &resources, None)?,
             fonts: Box::new(DocumentEditor::font_metrics_of(self.source, &resources, self.flat, true)?),
+            own: dict.contains_key("Resources"),
+            dictionary: resources,
         })
     }
 
-    fn resources(&self, stream: ObjectRef) -> Result<crate::redaction::transform::ImageResources> {
+    fn resources(
+        &self,
+        stream: ObjectRef,
+        enclosing: Option<&Object>,
+    ) -> Result<crate::redaction::transform::ImageResources> {
         let object = self.load(stream)?;
         let dict = object.as_dict().cloned().unwrap_or_default();
-        DocumentEditor::image_resources_of(self.source, &self.resources_of(&dict)?, None)
+        DocumentEditor::image_resources_of(self.source, &self.resources_of(&dict, enclosing)?, None)
     }
 
     fn content(
@@ -4849,6 +4877,67 @@ impl DocumentEditor {
         Ok(Object::Null)
     }
 
+    /// What the shading `value` of a resource dictionary or a pattern is.
+    fn shading_of(source: &PdfDocument, value: &Object) -> Shading {
+        let Ok(object) = source.resolve_object(value) else { return Shading::Unread };
+        if matches!(object, Object::Null) {
+            return Shading::Nothing;
+        }
+        let entry = |key: &str| {
+            object.as_dict().and_then(|dict| source.resolve_object(dict.get(key)?).ok())
+        };
+        match entry("ShadingType").and_then(|kind| kind.as_integer()) {
+            Some(1) => {
+                let numbers = |key: &str| -> Option<Vec<f32>> {
+                    let array = entry(key)?;
+                    let items = array.as_array()?.iter().map(|item| {
+                        let item = source.resolve_object(item).ok()?;
+                        let number = item.as_real().or_else(|| item.as_integer().map(|i| i as f64));
+                        number.map(|n| n as f32).filter(|n| n.is_finite())
+                    });
+                    items.collect()
+                };
+                let given = |key: &str| object.as_dict().is_some_and(|dict| dict.contains_key(key));
+                let domain = if given("Domain") { numbers("Domain") } else { Some(vec![0.0, 1.0, 0.0, 1.0]) };
+                let matrix =
+                    if given("Matrix") { numbers("Matrix") } else { Some(vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0]) };
+                let (Some(&[x0, x1, y0, y1]), Some(&[a, b, c, d, e, f])) =
+                    (domain.as_deref(), matrix.as_deref())
+                else {
+                    return Shading::Unread;
+                };
+                let place = Rect::from_points(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
+                let matrix = crate::content::graphics_state::Matrix { a, b, c, d, e, f };
+                Shading::Picture(crate::redaction::classify::transform_bbox(&place, &matrix))
+            },
+            Some(2 | 3) => Shading::Gradient,
+            Some(4..=7) => value
+                .as_reference()
+                .and_then(|reference| Self::mesh_source_of(source, reference))
+                .map_or(Shading::Unread, |mesh| Shading::Mesh(Box::new(mesh))),
+            _ => Shading::Unread,
+        }
+    }
+
+    /// How far apart the cells of the tiling pattern `dict` stand, by its
+    /// matrix; `None` when it does not say.
+    fn tiling_step(source: &PdfDocument, dict: &HashMap<String, Object>) -> Option<[f32; 2]> {
+        let number = |value: &Object| -> Option<f32> {
+            let value = source.resolve_object(value).ok()?;
+            value.as_real().or_else(|| value.as_integer().map(|i| i as f64)).map(|n| n as f32)
+        };
+        let [a, b, c, d] = match dict.get("Matrix") {
+            Some(matrix) => {
+                let matrix = source.resolve_object(matrix).ok()?;
+                let items: Option<Vec<f32>> = matrix.as_array()?.iter().map(number).collect();
+                *items?.first_chunk::<4>()?
+            },
+            None => [1.0, 0.0, 0.0, 1.0],
+        };
+        let (x, y) = (number(dict.get("XStep")?)?.abs(), number(dict.get("YStep")?)?.abs());
+        Some([x * (a * a + b * b).sqrt(), y * (c * c + d * d).sqrt()])
+    }
+
     /// The mesh shading (types 4 to 7) at `reference`, with the entries its
     /// decoder reads resolved to direct values; `None` for any other shading.
     fn mesh_source_of(
@@ -4884,7 +4973,7 @@ impl DocumentEditor {
         resources: &Object,
         flat: Option<&FlatPage>,
     ) -> Result<crate::redaction::transform::ImageResources> {
-        use crate::redaction::transform::{ImageResources, MeshPattern};
+        use crate::redaction::transform::{ImageResources, MeshPattern, Tiling};
         let mut images = std::collections::HashMap::new();
         let mut forms = std::collections::HashMap::new();
         let mut unread = std::collections::HashSet::new();
@@ -4924,22 +5013,56 @@ impl DocumentEditor {
                 unread.insert(name.clone());
             }
         }
+        let mut pictures = std::collections::HashMap::new();
+        let mut unread_shadings = std::collections::HashSet::new();
         for (name, value) in &entries("Shading")? {
-            let Some(reference) = value.as_reference() else { continue };
-            if let Some(mesh) = Self::mesh_source_of(source, reference) {
-                meshes.insert(name.clone(), mesh);
+            match Self::shading_of(source, value) {
+                Shading::Nothing | Shading::Gradient => {},
+                Shading::Mesh(mesh) => {
+                    meshes.insert(name.clone(), *mesh);
+                },
+                Shading::Picture(place) => {
+                    pictures.insert(name.clone(), place);
+                },
+                Shading::Unread => {
+                    unread_shadings.insert(name.clone());
+                },
             }
         }
+        let mut unread_patterns = std::collections::HashSet::new();
         for (name, value) in &entries("Pattern")? {
-            let Some(reference) = value.as_reference() else { continue };
-            let Ok(obj) = source.load_object(reference) else { continue };
-            let Some(dict) = obj.as_dict() else { continue };
-            if dict.get("PatternType").and_then(|o| o.as_integer()) != Some(2) {
-                tilings.insert(name.clone(), reference);
+            // A pattern that cannot be told apart is never taken for one that
+            // passes; a name of nothing paints nothing.
+            let obj = source.resolve_object(value).ok();
+            if matches!(obj, Some(Object::Null)) {
                 continue;
             }
-            let Some(shading) = dict.get("Shading").and_then(|o| o.as_reference()) else { continue };
-            let Some(mesh) = Self::mesh_source_of(source, shading) else { continue };
+            let dict = obj.as_ref().and_then(Object::as_dict);
+            let kind = dict
+                .and_then(|dict| source.resolve_object(dict.get("PatternType")?).ok())
+                .and_then(|kind| kind.as_integer());
+            let (Some(dict), Some(kind)) = (dict, kind) else {
+                unread_patterns.insert(name.clone());
+                continue;
+            };
+            let reference = value.as_reference();
+            if let (1, Some(reference)) = (kind, reference) {
+                let step = Self::tiling_step(source, dict);
+                tilings.insert(name.clone(), Tiling { reference, step });
+                continue;
+            }
+            let shading = match dict.get("Shading") {
+                Some(shading) if kind == 2 => Self::shading_of(source, shading),
+                _ => Shading::Unread,
+            };
+            let (mesh, reference) = match (shading, reference) {
+                (Shading::Nothing | Shading::Gradient, _) => continue,
+                (Shading::Mesh(mesh), Some(reference)) => (*mesh, reference),
+                _ => {
+                    unread_patterns.insert(name.clone());
+                    continue;
+                },
+            };
             let matrix = match dict.get("Matrix") {
                 None => crate::content::graphics_state::Matrix::identity(),
                 Some(m) => {
@@ -4999,7 +5122,10 @@ impl DocumentEditor {
             unread,
             meshes,
             patterns,
+            pictures,
+            unread_shadings,
             tilings,
+            unread_patterns,
             states,
             mcids,
             properties,
@@ -5345,7 +5471,7 @@ impl DocumentEditor {
         }
         for form in &scope.forms {
             let dict = self.source.load_object(form.source)?.as_dict().cloned().unwrap_or_default();
-            let inner = forms.resources_of(&dict)?;
+            let inner = forms.resources_of(&dict, form.enclosing.as_ref())?;
             self.validate_scope(&form.scope, forms, &inner)?;
         }
         Ok(())
@@ -5382,7 +5508,7 @@ impl DocumentEditor {
         }
         for form in &scope.forms {
             let mut dict = forms.load(form.source)?.as_dict().cloned().unwrap_or_default();
-            let resources = forms.resources_of(&dict)?;
+            let resources = forms.resources_of(&dict, form.enclosing.as_ref())?;
             dict.remove("Resources");
             out.push(Object::Dictionary(dict));
             out.push(Self::rewritten_resources(forms, &resources, &form.scope, &ScopeIds::default(), Vec::new())?);
@@ -5454,7 +5580,7 @@ impl DocumentEditor {
         }
         for (form, form_ids) in scope.forms.iter().zip(&ids.forms) {
             let dict = forms.load(form.source)?.as_dict().cloned().unwrap_or_default();
-            let inner = forms.resources_of(&dict)?;
+            let inner = forms.resources_of(&dict, form.enclosing.as_ref())?;
             Self::collect_copy_work(source, forms, &form.scope, &form_ids.inner, &inner, work)?;
             work.forms.push((form, form_ids));
         }
@@ -5575,12 +5701,12 @@ impl DocumentEditor {
         for key in crate::redaction::transform::BESIDE_CONTENT {
             dict.remove(key);
         }
-        let resources = forms.resources_of(&dict)?;
+        let resources = forms.resources_of(&dict, form.enclosing.as_ref())?;
         dict.insert(
             "Resources".to_string(),
             Self::rewritten_resources(forms, &resources, &form.scope, &ids.inner, Vec::new())?,
         );
-        let view = forms.view(form.source)?;
+        let view = forms.view(form.source, form.enclosing.as_ref())?;
         let content = forms.content(form.source)?;
         let mut outcome = None;
         Self::write_pass_stream(ids.stream, dict, writer, serializer, handler, deflate, xref_entries, |out| {
@@ -12579,6 +12705,7 @@ impl DocumentEditor {
         let mut boxes: Vec<Object> = Vec::new();
         let mut shown: HashSet<u32> = HashSet::new();
         for slot in &self.page_order {
+            crate::cancel::poll()?;
             let PageKey::Source(src) = slot.key() else { continue };
             let Ok(page) = source.get_page_ref(src).and_then(|page| source.load_object(page)) else {
                 continue;
@@ -12586,6 +12713,7 @@ impl DocumentEditor {
             let Some(annots) = page.as_dict().and_then(|page| page.get("Annots")) else { continue };
             let Ok(annots) = source.resolve_object(annots) else { continue };
             for annot in annots.as_array().into_iter().flatten() {
+                crate::cancel::poll()?;
                 let Some(dict) = annot.as_dict() else { continue };
                 let parent = parent_of(annot).map(|parent| parent.id);
                 let gone = self
@@ -12871,7 +12999,9 @@ impl DocumentEditor {
         for src in pages {
             cancel.check()?;
             let rs = self.page_redaction_regions(src, &[])?;
-            let plan = self.plan_destruction(src, &rs, &opts, cancel)?;
+            let plan = self
+                .plan_destruction(src, &rs, &opts, cancel)
+                .map_err(|e| self.refused_on(src, e))?;
             planned.push((src, plan));
         }
 
@@ -12965,7 +13095,9 @@ impl DocumentEditor {
         rs: &crate::redaction::RegionSet,
         opts: &crate::redaction::RedactionOptions,
     ) -> Result<crate::redaction::RedactionReport> {
-        let plan = self.plan_destruction(src, rs, opts, &crate::cancel::CancelCheck::none())?;
+        let plan = self
+            .plan_destruction(src, rs, opts, &crate::cancel::CancelCheck::none())
+            .map_err(|e| self.refused_on(src, e))?;
         Ok(self.record_destruction(src, plan))
     }
 
@@ -13127,7 +13259,8 @@ impl DocumentEditor {
         for r in rects {
             rs.push(RedactionRegion::from_rect(r[0], r[1], r[2], r[3], fill));
         }
-        let plan = self.plan_destruction(src, &rs, opts, cancel)?;
+        let plan =
+            self.plan_destruction(src, &rs, opts, cancel).map_err(|e| self.refused_on(src, e))?;
         let mut report = self.record_destruction(src, plan);
         self.edit.record_edit();
         self.name_text_elsewhere(&mut report)?;
@@ -13238,7 +13371,7 @@ impl DocumentEditor {
     // form's second copy; the host refuses a form that is nothing else.
     /// The catalog `catalog` with what `opts` strips of the form's `/XFA`
     /// layer gone. The layer is a second form over the one the fields hold, so
-    /// one with a script goes whole; its metadata packet goes alone. Beside the
+    /// one that runs what the switches name goes whole; its metadata packet goes alone. Beside the
     /// catalog come the objects to stage; what was cut off goes to `roots`.
     ///
     /// # Errors
@@ -13250,7 +13383,7 @@ impl DocumentEditor {
         opts: &crate::redaction::RedactionOptions,
         roots: &mut Vec<u32>,
     ) -> Result<(HashMap<String, Object>, Vec<(u32, Object)>)> {
-        use crate::host::sanitize_xfa::{has_script, without_metadata};
+        use crate::host::sanitize_xfa::{reaches_out, runs_script, without_metadata};
 
         let Some(entry) = catalog.get("AcroForm").cloned() else { return Ok((catalog, Vec::new())) };
         let form_ref = entry.as_reference();
@@ -13262,9 +13395,9 @@ impl DocumentEditor {
             let fields = form.get("Fields").and_then(|fields| load(fields));
             if fields.as_ref().and_then(Object::as_array).is_none_or(|fields| fields.is_empty()) {
                 return Err(Error::Unsupported(
-                    "the form is XFA only: its fields and its scripts are one, so taking out the \
-                     scripts would leave no form. Convert it with convertXfaToAcroForm first, then \
-                     sanitize the result"
+                    "the form is XFA only: its fields and what they run are one, so taking that out \
+                     would leave no form. Convert it with convertXfaToAcroForm first, then sanitize \
+                     the result"
                         .to_string(),
                 ));
             }
@@ -13549,20 +13682,20 @@ impl DocumentEditor {
 
         let annotations = self.source.get_annotations(page)?;
         let mut redactions = Vec::new();
-
-        for annotation in annotations {
-            // ── pdf_manipulator patch: a cancel stops the annotations within one annotation ──
+        for entry in annots.as_array().into_iter().flatten() {
             crate::cancel::poll()?;
             // ── end pdf_manipulator patch ──
             // Only process Redact annotations
             if annotation.subtype_enum != AnnotationSubtype::Redact {
                 continue;
             }
-
-            // Get the redaction rectangle
-            let rect = match annotation.rect {
-                Some(r) => [r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32],
-                None => continue,
+            let numbers = |key: &str| -> Option<Vec<f32>> {
+                let array = source.resolve_references(dict.get(key)?, 2).ok()?;
+                let items = array.as_array()?.iter().map(|item| {
+                    let number = item.as_real().or_else(|| item.as_integer().map(|i| i as f64));
+                    number.map(|n| n as f32).filter(|n| n.is_finite())
+                });
+                items.collect()
             };
 
             // Get interior color (IC entry) - the fill color for the redaction
@@ -13598,6 +13731,7 @@ impl DocumentEditor {
                 redactions.push(RedactionData { rect, color });
             }
         }
+        // ── end pdf_manipulator patch ──
 
         Ok(redactions)
     }
