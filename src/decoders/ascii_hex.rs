@@ -77,7 +77,9 @@ fn recovered_prefix(output: Vec<u8>, bad: u8) -> Result<Vec<u8>> {
 }
 
 /// Convert a hexadecimal ASCII character to its numeric value.
-fn hex_digit_to_value(digit: u8) -> Option<u8> {
+// ── pdf_manipulator patch: every filter is a reader ──
+pub(super) fn hex_digit_to_value(digit: u8) -> Option<u8> {
+    // ── end pdf_manipulator patch ──
     match digit {
         b'0'..=b'9' => Some(digit - b'0'),
         b'A'..=b'F' => Some(digit - b'A' + 10),

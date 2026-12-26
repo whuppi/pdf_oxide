@@ -32,6 +32,9 @@ pub(crate) mod jpx;
 mod lzw;
 mod predictor;
 mod runlength;
+// ── pdf_manipulator patch: every filter is a reader ──
+pub(crate) mod stream;
+// ── end pdf_manipulator patch ──
 
 pub use ascii85::Ascii85Decoder;
 pub use ascii_hex::AsciiHexDecoder;

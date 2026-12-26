@@ -513,7 +513,9 @@ impl Object {
 
 /// Whether a stream dictionary describes an image: an image XObject or
 /// soft mask, a thumbnail, or an inline image's expanded dictionary.
-fn is_image_stream(dict: &std::collections::HashMap<String, Object>) -> bool {
+// ── pdf_manipulator patch: every filter is a reader ──
+pub(crate) fn is_image_stream(dict: &std::collections::HashMap<String, Object>) -> bool {
+    // ── end pdf_manipulator patch ──
     dict.get("Subtype").and_then(Object::as_name) == Some("Image")
         || dict.contains_key("ImageMask")
         || (dict.contains_key("Width") && dict.contains_key("Height"))
@@ -624,7 +626,9 @@ pub(crate) fn filter_chain(
 /// The `/EarlyChange` of each filter of a stream dictionary, in order
 /// (ISO 32000-1:2008 Table 8: 0 or 1, default 1; only LZW reads it). A
 /// value other than 0 is taken as the default.
-fn lzw_early_changes(dict: &std::collections::HashMap<String, Object>) -> Vec<bool> {
+// ── pdf_manipulator patch: every filter is a reader ──
+pub(crate) fn lzw_early_changes(dict: &std::collections::HashMap<String, Object>) -> Vec<bool> {
+    // ── end pdf_manipulator patch ──
     let names: Vec<&str> = match dict.get("Filter") {
         Some(Object::Name(name)) => vec![name.as_str()],
         Some(Object::Array(arr)) => arr.iter().filter_map(Object::as_name).collect(),
