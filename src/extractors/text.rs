@@ -2426,6 +2426,39 @@ impl GlyphRow for AlignedChar {
 }
 // ── end pdf_manipulator patch ──
 
+// ── pdf_manipulator patch: one hold of large fonts for a page, shared by every read of it ──
+/// The large fonts read for one page, held until the page's extraction ends.
+/// Every read of the page shares it, so a font is read once for the page.
+#[derive(Clone, Debug)]
+pub(crate) struct PageFonts(Arc<std::sync::Mutex<crate::host::font_budget::ByteCache<ObjectRef, Arc<FontInfo>>>>);
+
+impl Default for PageFonts {
+    fn default() -> Self {
+        Self(Arc::new(std::sync::Mutex::new(crate::host::font_budget::ByteCache::fifo(
+            crate::host::font_budget::PAGE_HELD_FONT_BYTES,
+        ))))
+    }
+}
+
+impl PageFonts {
+    pub(crate) fn get(&self, font_ref: ObjectRef) -> Option<Arc<FontInfo>> {
+        use crate::cache::MutexExt;
+        self.0.lock_or_recover().get(&font_ref).map(Arc::clone)
+    }
+
+    /// Holds `font` when it is large and there is room; says whether it is large.
+    pub(crate) fn keep(&self, font_ref: ObjectRef, font: &Arc<FontInfo>) -> bool {
+        use crate::cache::MutexExt;
+        use crate::host::font_budget::{Charge, PAGE_HELD_FONT_MIN};
+        let large = font.charge() >= PAGE_HELD_FONT_MIN;
+        if large {
+            self.0.lock_or_recover().put_if_room(font_ref, Arc::clone(font));
+        }
+        large
+    }
+}
+// ── end pdf_manipulator patch ──
+
 /// Text extractor that processes content streams.
 ///
 /// This structure maintains the graphics state stack and font information
@@ -2446,7 +2479,8 @@ pub struct TextExtractor<'doc> {
     /// than `PAGE_FONT_BYTES` of fonts at once.
     deferred_fonts: HashMap<String, ObjectRef>,
     /// The deferred fonts read so far, the newest within `PAGE_FONT_BYTES`.
-    resident_fonts: std::sync::Mutex<crate::host::font_budget::ByteCache<ObjectRef, Arc<FontInfo>>>,
+    page_fonts: PageFonts,
+    small_fonts: std::sync::Mutex<crate::host::font_budget::ByteCache<ObjectRef, Arc<FontInfo>>>,
     /// The names of the fonts the spans carry, each held once.
     font_names: crate::layout::text_block::FontNames,
     /// The `/BaseFont` of each deferred font read so far, which the spans are
@@ -2681,7 +2715,8 @@ impl<'doc> TextExtractor<'doc> {
             fonts: HashMap::new(),
             // ── pdf_manipulator patch: no font is deferred until a loader asks ──
             deferred_fonts: HashMap::new(),
-            resident_fonts: std::sync::Mutex::new(crate::host::font_budget::ByteCache::lru(
+            page_fonts: PageFonts::default(),
+            small_fonts: std::sync::Mutex::new(crate::host::font_budget::ByteCache::lru(
                 crate::host::font_budget::PAGE_FONT_BYTES,
             )),
             deferred_base_fonts: std::sync::Mutex::new(HashMap::new()),
@@ -3551,11 +3586,21 @@ impl<'doc> TextExtractor<'doc> {
     }
 
     /// Names font object `font_ref` as `name` without reading it: it is read
-    /// when the content selects `name`, and released when the page has read
-    /// more than `PAGE_FONT_BYTES` of other fonts since.
+    /// when the content selects `name`, and held until the page ends where it
+    /// fits in `PAGE_HELD_FONT_BYTES` beside those read before it.
     pub(crate) fn defer_font(&mut self, name: String, font_ref: ObjectRef) {
         self.fonts.remove(&name);
         self.deferred_fonts.insert(name, font_ref);
+    }
+
+    /// Takes the hold the page's other reads share.
+    pub(crate) fn set_page_fonts(&mut self, fonts: PageFonts) {
+        self.page_fonts = fonts;
+    }
+
+    /// The large fonts held for the page being read.
+    pub(crate) fn page_fonts(&self) -> &PageFonts {
+        &self.page_fonts
     }
 
     /// The font the resource `name` names: a loaded one, or a deferred one
@@ -3566,12 +3611,17 @@ impl<'doc> TextExtractor<'doc> {
             return Some(Arc::clone(font));
         }
         let font_ref = *self.deferred_fonts.get(name)?;
-        if let Some(font) = self.resident_fonts.lock_or_recover().get(&font_ref) {
+        if let Some(font) = self.page_fonts.get(font_ref) {
+            return Some(font);
+        }
+        if let Some(font) = self.small_fonts.lock_or_recover().get(&font_ref) {
             return Some(Arc::clone(font));
         }
         let font = self.document?.deferred_font(name, font_ref)?;
         self.deferred_base_fonts.lock_or_recover().insert(font_ref, font.base_font.clone());
-        self.resident_fonts.lock_or_recover().put(font_ref, Arc::clone(&font));
+        if !self.page_fonts.keep(font_ref, &font) {
+            self.small_fonts.lock_or_recover().put(font_ref, Arc::clone(&font));
+        }
         Some(font)
     }
 

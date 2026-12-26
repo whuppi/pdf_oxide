@@ -596,6 +596,10 @@ impl FontInfo {
     /// # }
     /// ```
     pub fn from_dict(dict: &Object, doc: &PdfDocument) -> Result<Self> {
+        // ── pdf_manipulator patch: the font parses a proof counts ──
+        #[cfg(test)]
+        doc.count_font_parse();
+        // ── end pdf_manipulator patch ──
         let font_dict = dict.as_dict().ok_or_else(|| Error::ParseError {
             offset: 0,
             reason: "Font object is not a dictionary".to_string(),

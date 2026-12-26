@@ -300,3 +300,7 @@ mod soft_mask_matrix;
 mod type3_state;
 #[cfg(all(feature = "rendering", feature = "pdfa"))]
 mod text_scaling;
+mod font_reparse;
+mod form_images_reread;
+#[cfg(feature = "rendering")]
+mod caller_face_reads;
