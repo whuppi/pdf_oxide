@@ -13,6 +13,7 @@ mod alone;
 mod builder_page_fonts;
 mod cancel_job;
 mod cancel_polls;
+mod cmap_bytes;
 mod content_inline;
 mod content_stream;
 mod deep_page_tree;

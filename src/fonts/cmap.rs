@@ -859,6 +859,12 @@ fn parse_bfchar_line(line: &str) -> Vec<(u32, String)> {
                         result
                     }
                 } else {
+                    // ── pdf_manipulator patch: backport of upstream 0.3.81: a destination that is not hex maps nothing ──
+                    // The string is the file's bytes: any other byte would cut the slices.
+                    if !dst_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return None;
+                    }
+                    // ── end pdf_manipulator patch ──
                     let mut result = String::new();
                     for i in (0..dst_hex.len()).step_by(4) {
                         let end = (i + 4).min(dst_hex.len());
@@ -1014,6 +1020,12 @@ fn parse_bfrange_line(line: &str) -> Option<Vec<(u32, String)>> {
             } else {
                 // Multi-character mapping (e.g., "ffi", "ffl" for ligatures)
                 // Split into 4-char chunks, each representing one Unicode code point
+                // ── pdf_manipulator patch: backport of upstream 0.3.81: a destination that is not hex maps nothing ──
+                // The string is the file's bytes: any other byte would cut the slices.
+                if !dst_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    continue;
+                }
+                // ── end pdf_manipulator patch ──
                 let mut unicode_string = String::new();
                 for chunk_start in (0..dst_hex.len()).step_by(4) {
                     let chunk_end = (chunk_start + 4).min(dst_hex.len());
