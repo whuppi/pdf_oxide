@@ -125,7 +125,9 @@ const OPS: [(&str, Option<Edit>, Edit); 42] = [
     ("redact", None, |e| {
         dispatch::edit_redact(e, 0, &[[0.0, 690.0, 100.0, 720.0]], None, &CancelCheck::none()).expect("redacts");
     }),
-    ("sanitize", None, |e| dispatch::edit_sanitize(e, true, true, false, &CancelCheck::none()).expect("sanitizes")),
+    ("sanitize", None, |e| {
+        dispatch::edit_sanitize(e, &["metadata", "scripts"], &CancelCheck::none()).expect("sanitizes");
+    }),
     ("setMediaBox", None, |e| dispatch::edit_set_media_box(e, &[0], [0.0, 0.0, 500.0, 700.0]).expect("sets")),
     ("setCropBox", None, |e| dispatch::edit_set_crop_box(e, &[0], Some([0.0, 0.0, 500.0, 700.0])).expect("sets")),
     ("reduceImages", None, |e| {

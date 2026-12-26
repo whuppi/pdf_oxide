@@ -26,6 +26,19 @@ pub struct RedactionOptions {
     /// Remove `/EmbeddedFiles`, file annotations and `/AF` arrays.
     /// Default `true`.
     pub remove_embedded_files: bool,
+    // ── pdf_manipulator patch: a sanitize removes what each category names and nothing else ──
+    /// Remove the private data programs keep in the file (`/PieceInfo`).
+    /// Default `true`.
+    pub remove_application_data: bool,
+    /// Remove sound, movie, screen, rich media and 3D content with the actions
+    /// that play it. Default `true`.
+    pub remove_multimedia: bool,
+    /// Remove the actions that open a web or mail address. Default `false`.
+    pub remove_web_links: bool,
+    /// Remove the actions that open another file or a program, or send or read
+    /// data outside the document. Default `false`.
+    pub remove_external_actions: bool,
+    // ── end pdf_manipulator patch ──
     /// Minimum region edge padding in points. Default
     /// [`DEFAULT_EDGE_PADDING`]; the effective padding is
     /// `max(this, 0.02 * region_height)` (feature plan §4.1).
@@ -44,6 +57,12 @@ impl Default for RedactionOptions {
             scrub_metadata: true,
             remove_javascript: true,
             remove_embedded_files: true,
+            // ── pdf_manipulator patch: a sanitize removes what each category names and nothing else ──
+            remove_application_data: true,
+            remove_multimedia: true,
+            remove_web_links: false,
+            remove_external_actions: false,
+            // ── end pdf_manipulator patch ──
             edge_padding: DEFAULT_EDGE_PADDING,
             default_fill: [0.0, 0.0, 0.0],
             draw_overlay_when_no_ic: true,
@@ -93,6 +112,9 @@ pub struct RedactionReport {
     pub has_attachments: bool,
     /// A form field that is left has a text value.
     pub has_form_values: bool,
+    /// The document has a page that is in no page tree: a template that a
+    /// script can show.
+    pub has_hidden_pages: bool,
     // ── end pdf_manipulator patch ──
 }
 

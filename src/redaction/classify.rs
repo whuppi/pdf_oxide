@@ -129,6 +129,7 @@ pub fn apply_ctm(stack: &mut GraphicsStateStack, op: &Operator) {
             stack.current_mut().ctm = m.multiply(&old);
         },
         Operator::SetLineWidth { width } => stack.current_mut().line_width = *width,
+        Operator::SetLineCap { cap_style } => stack.current_mut().line_cap = *cap_style,
         Operator::SetLineJoin { join_style } => stack.current_mut().line_join = *join_style,
         Operator::SetMiterLimit { limit } => stack.current_mut().miter_limit = *limit,
         _ => {},

@@ -109,6 +109,7 @@ mod builder_image_stream;
 mod editor_save;
 mod kept_encryption;
 mod legacy_decoders;
+mod load_lock;
 mod lzw;
 mod mem_bounded_tables;
 mod mem_caps;
@@ -189,6 +190,12 @@ mod redact_save;
 mod redact_beside_content;
 #[cfg(feature = "rendering")]
 mod redact_glyph_names;
+#[cfg(feature = "rendering")]
+mod redact_judged;
+#[cfg(feature = "rendering")]
+mod redact_leftovers;
+#[cfg(feature = "rendering")]
+mod sanitize_places;
 #[cfg(feature = "rendering")]
 mod redact_line_boxes;
 #[cfg(feature = "rendering")]

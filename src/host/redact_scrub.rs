@@ -375,14 +375,15 @@ impl Counter<'_> {
     /// scope names, and those of its form copies.
     fn count_kept(&mut self, scope: &Scope, resources: &Object, forms: &DocForms) -> Result<()> {
         let xobjects = xobject_refs(self.source, resources)?;
-        for name in &scope.kept_xobject_names {
+        for name in scope.used.xobjects() {
+            crate::cancel::poll()?;
             if let Some(form) = xobjects.get(name.as_str()) {
                 self.count_form(*form, resources, 0)?;
             }
         }
         for form in &scope.forms {
             let dict = forms.load(form.source)?.as_dict().cloned().unwrap_or_default();
-            let inner = forms.resources_of(&dict)?;
+            let inner = forms.resources_of(&dict, form.enclosing.as_ref())?;
             self.count_kept(&form.scope, &inner, forms)?;
         }
         Ok(())
@@ -419,13 +420,18 @@ fn rewrite_font(
         let value = source.resolve_object(value)?;
         for item in value.as_array().into_iter().flatten() {
             let item = source.resolve_object(item)?;
-            widths.push(number(&item).unwrap_or(0.0) as f32);
+            // The pass refuses a font with such a list, so none comes here.
+            let width = number(&item).ok_or_else(|| {
+                Error::Unsupported("a width of a redacted font is no number".to_string())
+            })?;
+            widths.push(width as f32);
         }
     }
     let missing_width = match dict.get("FontDescriptor") {
         Some(descriptor) => {
             let descriptor = source.resolve_object(descriptor)?;
             match descriptor.as_dict().and_then(|d| d.get("MissingWidth")) {
+                // One that is no number is none, which is zero.
                 Some(value) => number(&source.resolve_object(value)?).unwrap_or(0.0) as f32,
                 None => 0.0,
             }
@@ -915,10 +921,13 @@ fn number_tree_get(
 }
 
 /// The entries of a structure element that hold text of what it owns.
-const ELEMENT_STRINGS: [&str; 5] = ["ActualText", "Alt", "E", "T", "AF"];
+const ELEMENT_STRINGS: [&str; 6] = ["ActualText", "Alt", "E", "T", "ID", "AF"];
 
 /// The entries of an attribute object that hold text of the element.
 const ATTRIBUTE_STRINGS: [&str; 2] = ["Summary", "Desc"];
+
+/// How deep elements written inside each other are read.
+const MAX_INLINE_ELEMENTS: usize = 64;
 
 /// The marked content of a page: its `/MCID`s belong to the page's own content
 /// or to the form with that object id.
@@ -929,19 +938,39 @@ type ContentKey = (u32, Option<u32>);
 struct Owners {
     content: HashMap<ContentKey, HashMap<u32, ObjectRef>>,
     objects: HashMap<u32, ObjectRef>,
+    /// By `/MCID`, the elements that own it and that nothing puts on a page.
+    unplaced: HashMap<u32, Vec<ObjectRef>>,
 }
 
 /// Takes the strings out of the structure elements above removed marks.
 struct StructureStrip<'a> {
     source: &'a PdfDocument,
     root: &'a HashMap<String, Object>,
+    /// The root's own reference, when the catalog names it by one.
+    root_ref: Option<ObjectRef>,
     /// The page objects whose owners [`Self::owners`] lists.
     page_ids: HashSet<u32>,
     /// Read once, and only when the parent tree does not name an owner.
     owners: Option<Owners>,
     /// The elements stripped so far; those above each are too.
     visited: HashSet<u32>,
+    /// By element, what under it lost something: an element written inside it
+    /// stands between the two, and holds text of it too.
+    below: BTreeMap<u32, HashSet<Lost>>,
+    /// Whether an element lost its `/ID`, which the root's `/IDTree` repeats.
+    identified: bool,
     out: HashMap<u32, Object>,
+}
+
+/// What an element owns that was removed or stripped.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Lost {
+    /// Marked content of a page, or of the form with the second id.
+    Content(ContentKey, u32),
+    /// An annotation, by object id.
+    Annotation(u32),
+    /// An element that is an object of its own.
+    Element(u32),
 }
 
 impl StructureStrip<'_> {
@@ -973,12 +1002,21 @@ impl StructureStrip<'_> {
         }
         .unwrap_or_default();
         for mcid in mcids {
-            let owner = match listed.get(*mcid as usize).and_then(Object::as_reference) {
-                Some(owner) => Some(owner),
-                None => self.owners()?.content.get(&key).and_then(|c| c.get(mcid)).copied(),
+            let owners = match listed.get(*mcid as usize).and_then(Object::as_reference) {
+                Some(owner) => vec![owner],
+                None => {
+                    let owners = self.owners()?;
+                    match owners.content.get(&key).and_then(|c| c.get(mcid)) {
+                        Some(owner) => vec![*owner],
+                        // The element may be the mark's: none of these says which
+                        // page it is on. With none either, the whole tree was
+                        // read and nothing in it holds text of this mark.
+                        None => owners.unplaced.get(mcid).cloned().unwrap_or_default(),
+                    }
+                },
             };
-            if let Some(owner) = owner {
-                self.upward(owner)?;
+            for owner in owners {
+                self.upward(owner, Some(Lost::Content(key, *mcid)))?;
             }
         }
         Ok(())
@@ -996,41 +1034,173 @@ impl StructureStrip<'_> {
             (None, None) => None,
         };
         match owner {
-            Some(owner) => self.upward(owner),
+            Some(owner) => self.upward(owner, annotation.id.map(Lost::Annotation)),
             None => Ok(()),
         }
     }
 
-    /// Strips `element` and every element above it.
-    fn upward(&mut self, element: ObjectRef) -> Result<()> {
+    /// Strips `element`, which owns `lost`, and every element above it.
+    fn upward(&mut self, element: ObjectRef, mut lost: Option<Lost>) -> Result<()> {
         let mut at = Some(element);
         while let Some(reference) = at {
+            self.below.entry(reference.id).or_default().extend(lost);
+            lost = Some(Lost::Element(reference.id));
             if !self.visited.insert(reference.id) {
                 return Ok(());
             }
             let object = self.source.load_object(reference)?;
+            // What is no dictionary holds no text and names no parent.
             let Some(fields) = object.as_dict() else { return Ok(()) };
             if fields.get("Type").and_then(Object::as_name) == Some("StructTreeRoot") {
                 return Ok(());
             }
             at = fields.get("P").and_then(Object::as_reference);
             let mut fields = fields.clone();
-            let before = fields.len();
-            for key in ELEMENT_STRINGS {
-                fields.remove(key);
-            }
-            let mut changed = fields.len() != before;
-            if let Some(attributes) = fields.get("A").cloned() {
-                if let Some(attributes) = attributes_without(self.source, &attributes, 0)? {
-                    fields.insert("A".to_string(), attributes);
-                    changed = true;
-                }
-            }
-            if changed {
+            self.identified |= fields.contains_key("ID");
+            if element_without(self.source, &mut fields)? {
                 self.out.insert(reference.id, Object::Dictionary(fields));
             }
         }
         Ok(())
+    }
+
+    /// Strips the elements written inside the ones [`Self::upward`] met, on the
+    /// way down to what each of those lost, and returns every stripped object.
+    fn finish(mut self) -> Result<HashMap<u32, Object>> {
+        for (id, lost) in std::mem::take(&mut self.below) {
+            crate::cancel::poll()?;
+            let Object::Dictionary(mut element) = self.read(id)? else { continue };
+            let Some(kids) = element.get("K").cloned() else { continue };
+            let page = element.get("Pg").and_then(Object::as_reference).map(|page| page.id);
+            if let (Some(kids), _) = self.kids_without(&kids, page, &lost, 0)? {
+                element.insert("K".to_string(), kids);
+                self.out.insert(id, Object::Dictionary(element));
+            }
+        }
+        if self.identified && self.root.contains_key("IDTree") {
+            let Some(root) = self.root_ref else {
+                return Err(Error::Unsupported(
+                    "the structure tree is written inside the catalog and lists the identifiers \
+                     of its elements; refusing to leave one that names what is redacted"
+                        .to_string(),
+                ));
+            };
+            if let Object::Dictionary(mut fields) = self.read(root.id)? {
+                fields.remove("IDTree");
+                self.out.insert(root.id, Object::Dictionary(fields));
+            }
+        }
+        Ok(self.out)
+    }
+
+    /// The object `id`, as stripped so far.
+    fn read(&self, id: u32) -> Result<Object> {
+        match self.out.get(&id) {
+            Some(object) => Ok(object.clone()),
+            None => self.source.load_object(ObjectRef::new(id, 0)),
+        }
+    }
+
+    /// `kids`, the `/K` of an element or a part of it, with the elements
+    /// written inside it that stand above one of `lost` stripped, `None` when
+    /// nothing changes there; and whether one of `lost` is under it. A list
+    /// that is an object is rewritten as that object.
+    fn kids_without(
+        &mut self,
+        kids: &Object,
+        page: Option<u32>,
+        lost: &HashSet<Lost>,
+        depth: usize,
+    ) -> Result<(Option<Object>, bool)> {
+        if depth > MAX_INLINE_ELEMENTS {
+            return Err(Error::Unsupported(
+                "the structure tree nests elements deeper than can be read; refusing to leave \
+                 the text they hold of what is redacted"
+                    .to_string(),
+            ));
+        }
+        let owned = |page: Option<u32>, form: Option<u32>, mcid: i64| {
+            u32::try_from(mcid).is_ok_and(|mcid| match page {
+                Some(page) => lost.contains(&Lost::Content((page, form), mcid)),
+                None => lost.iter().any(|lost| {
+                    matches!(lost, Lost::Content((_, within), at) if *at == mcid && *within == form)
+                }),
+            })
+        };
+        match kids {
+            Object::Integer(mcid) => Ok((None, owned(page, None, *mcid))),
+            Object::Reference(r) => {
+                if lost.contains(&Lost::Element(r.id)) {
+                    return Ok((None, true));
+                }
+                match self.read(r.id)? {
+                    list @ Object::Array(_) => {
+                        let (without, under) = self.kids_without(&list, page, lost, depth + 1)?;
+                        if let Some(without) = without {
+                            self.out.insert(r.id, without);
+                        }
+                        Ok((None, under))
+                    },
+                    // An element that is an object is stripped as one.
+                    Object::Dictionary(dict)
+                        if !matches!(
+                            dict.get("Type").and_then(Object::as_name),
+                            Some("MCR" | "OBJR")
+                        ) =>
+                    {
+                        Ok((None, false))
+                    },
+                    Object::Dictionary(mark) => {
+                        self.kids_without(&Object::Dictionary(mark), page, lost, depth + 1)
+                    },
+                    _ => Ok((None, false)),
+                }
+            },
+            Object::Array(items) => {
+                let mut items = items.clone();
+                let (mut changed, mut any) = (false, false);
+                for item in &mut items {
+                    crate::cancel::poll()?;
+                    let (without, under) = self.kids_without(item, page, lost, depth + 1)?;
+                    any |= under;
+                    if let Some(without) = without {
+                        *item = without;
+                        changed = true;
+                    }
+                }
+                Ok((changed.then_some(Object::Array(items)), any))
+            },
+            Object::Dictionary(dict) => {
+                let id = |key: &str| dict.get(key).and_then(Object::as_reference).map(|r| r.id);
+                let page = id("Pg").or(page);
+                match dict.get("Type").and_then(Object::as_name) {
+                    Some("MCR") => {
+                        let mcid = dict.get("MCID").and_then(Object::as_integer);
+                        Ok((None, mcid.is_some_and(|mcid| owned(page, id("Stm"), mcid))))
+                    },
+                    Some("OBJR") => Ok((
+                        None,
+                        id("Obj").is_some_and(|id| lost.contains(&Lost::Annotation(id))),
+                    )),
+                    _ => {
+                        let Some(kids) = dict.get("K") else { return Ok((None, false)) };
+                        let (without, under) = self.kids_without(kids, page, lost, depth + 1)?;
+                        if !under {
+                            return Ok((None, false));
+                        }
+                        let mut element = dict.clone();
+                        self.identified |= element.contains_key("ID");
+                        let mut changed = element_without(self.source, &mut element)?;
+                        if let Some(without) = without {
+                            element.insert("K".to_string(), without);
+                            changed = true;
+                        }
+                        Ok((changed.then_some(Object::Dictionary(element)), true))
+                    },
+                }
+            },
+            _ => Ok((None, false)),
+        }
     }
 
     /// Who owns the marks and annotations of the redacted pages, from a walk of
@@ -1047,7 +1217,7 @@ impl StructureStrip<'_> {
         let mut seen = HashSet::new();
         // Each kid, the element it hangs under and the page that element is on.
         let mut stack: Vec<(Object, Option<ObjectRef>, Option<u32>)> =
-            self.root.get("K").map(|kids| (kids.clone(), None, None)).into_iter().collect();
+            self.root.get("K").map(|kids| (kids.clone(), self.root_ref, None)).into_iter().collect();
         while let Some((kid, owner, page)) = stack.pop() {
             crate::cancel::poll()?;
             let reference = kid.as_reference();
@@ -1059,9 +1229,13 @@ impl StructureStrip<'_> {
                     stack.extend(kids.into_iter().map(|kid| (kid, owner, page)));
                 },
                 Object::Integer(mcid) => {
-                    if let (Some(owner), Some(page), Ok(mcid)) = (owner, page, u32::try_from(mcid)) {
-                        if self.page_ids.contains(&page) {
-                            out.content.entry((page, None)).or_default().insert(mcid, owner);
+                    if let (Some(owner), Ok(mcid)) = (owner, u32::try_from(mcid)) {
+                        match page {
+                            Some(page) if self.page_ids.contains(&page) => {
+                                out.content.entry((page, None)).or_default().insert(mcid, owner);
+                            },
+                            Some(_) => {},
+                            None => out.unplaced.entry(mcid).or_default().push(owner),
                         }
                     }
                 },
@@ -1072,9 +1246,13 @@ impl StructureStrip<'_> {
                         (Some("MCR"), Some(owner)) => {
                             let stream = dict.get("Stm").and_then(Object::as_reference).map(|r| r.id);
                             let mcid = dict.get("MCID").and_then(Object::as_integer);
-                            if let (Some(page), Some(Ok(mcid))) = (page, mcid.map(u32::try_from)) {
-                                if self.page_ids.contains(&page) {
-                                    out.content.entry((page, stream)).or_default().insert(mcid, owner);
+                            if let Some(Ok(mcid)) = mcid.map(u32::try_from) {
+                                match page {
+                                    Some(page) if self.page_ids.contains(&page) => {
+                                        out.content.entry((page, stream)).or_default().insert(mcid, owner);
+                                    },
+                                    Some(_) => {},
+                                    None => out.unplaced.entry(mcid).or_default().push(owner),
                                 }
                             }
                         },
@@ -1097,6 +1275,22 @@ impl StructureStrip<'_> {
     }
 }
 
+/// Takes the text out of the structure element `fields`; whether it held any.
+fn element_without(source: &PdfDocument, fields: &mut HashMap<String, Object>) -> Result<bool> {
+    let before = fields.len();
+    for key in ELEMENT_STRINGS {
+        fields.remove(key);
+    }
+    let mut changed = fields.len() != before;
+    if let Some(attributes) = fields.get("A").cloned() {
+        if let Some(attributes) = attributes_without(source, &attributes, 0)? {
+            fields.insert("A".to_string(), attributes);
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
 /// The attributes `value` without [`ATTRIBUTE_STRINGS`], or `None` when they
 /// hold none: a dictionary, a stream, or an array of them and their revisions.
 fn attributes_without(source: &PdfDocument, value: &Object, depth: usize) -> Result<Option<Object>> {
@@ -1105,6 +1299,10 @@ fn attributes_without(source: &PdfDocument, value: &Object, depth: usize) -> Res
             let before = dict.len();
             for key in ATTRIBUTE_STRINGS {
                 dict.remove(key);
+            }
+            // The properties an author gave the element are names and values.
+            if dict.get("O").and_then(Object::as_name) == Some("UserProperties") {
+                dict.remove("P");
             }
             Ok((dict.len() != before).then_some(Object::Dictionary(dict)))
         },
@@ -1131,6 +1329,7 @@ impl DocumentEditor {
         let Some(root) = catalog.as_dict().and_then(|c| c.get("StructTreeRoot")) else {
             return Ok(HashMap::new());
         };
+        let root_ref = root.as_reference();
         let root = self.source.resolve_object(root)?;
         let Some(root) = root.as_dict() else { return Ok(HashMap::new()) };
         let mut pages: Vec<usize> = self.redacted_pages.keys().copied().collect();
@@ -1143,9 +1342,12 @@ impl DocumentEditor {
         let mut strip = StructureStrip {
             source: &self.source,
             root,
+            root_ref,
             page_ids,
             owners: None,
             visited: HashSet::new(),
+            below: BTreeMap::new(),
+            identified: false,
             out: HashMap::new(),
         };
         for src in pages {
@@ -1159,7 +1361,7 @@ impl DocumentEditor {
                 strip.annotation(&annotation)?;
             }
         }
-        Ok(strip.out)
+        strip.finish()
     }
 
     fn strip_forms(
@@ -1172,6 +1374,46 @@ impl DocumentEditor {
             let dict = forms.load(form.source)?.as_dict().cloned().unwrap_or_default();
             strip.content(&dict, (page, Some(form.source.id)), &form.scope.mcids)?;
             Self::strip_forms(strip, page, forms, &form.scope)?;
+        }
+        // A form that went whole took every mark in it along.
+        let mut whole: Vec<ObjectRef> = scope.dropped_forms.clone();
+        let mut met = HashSet::new();
+        while let Some(form) = whole.pop() {
+            crate::cancel::poll()?;
+            if !met.insert(form.id) {
+                continue;
+            }
+            let dict = forms.load(form)?.as_dict().cloned().unwrap_or_default();
+            let resources = crate::redaction::transform::FormLoader::resources(forms, form, None)?;
+            let mut mcids = BTreeSet::new();
+            for op in crate::redaction::transform::FormLoader::content(forms, form)? {
+                match op? {
+                    Operator::BeginMarkedContentDict { properties, .. } => match &*properties {
+                        Object::Dictionary(dict) => mcids.extend(
+                            dict.get("MCID")
+                                .and_then(Object::as_integer)
+                                .and_then(|mcid| u32::try_from(mcid).ok()),
+                        ),
+                        Object::Name(name) => mcids.extend(resources.mcids.get(name.as_str())),
+                        _ => {},
+                    },
+                    Operator::Do { name } => whole.extend(resources.forms.get(name.as_str())),
+                    _ => {},
+                }
+            }
+            strip.content(&dict, (page, Some(form.id)), &mcids)?;
+        }
+        // The forms and images themselves, which an element may own as objects.
+        let objects = (scope.forms.iter().map(|form| form.source))
+            .chain(scope.placements.iter().map(|image| image.source))
+            .chain(scope.dropped_forms.iter().copied())
+            .chain(scope.dropped_images.iter().copied());
+        let objects: BTreeSet<u32> = objects.map(|object| object.id).collect();
+        for id in objects {
+            crate::cancel::poll()?;
+            let object = forms.load(ObjectRef::new(id, 0))?;
+            let dict = object.as_dict().cloned().unwrap_or_default();
+            strip.annotation(&DroppedAnnotation { id: Some(id), dict })?;
         }
         Ok(())
     }
@@ -1214,7 +1456,7 @@ impl DocumentEditor {
         }
         for form in &scope.forms {
             let dict = forms.load(form.source)?.as_dict().cloned().unwrap_or_default();
-            let inner = forms.resources_of(&dict)?;
+            let inner = forms.resources_of(&dict, form.enclosing.as_ref())?;
             key.1.push(form.source.id);
             self.collect_font_use(forms, key, &form.scope, &inner, states, directs, names)?;
             key.1.pop();
@@ -1259,7 +1501,7 @@ impl DocumentEditor {
                 self.push_flat_set(&mut flat, drawn.appearances, "FlatForm");
             }
             let flat = (!flat.sets.is_empty()).then_some(flat);
-            let (outcome, fonts) = {
+            let decided = (|| {
                 let _staged = self.staged_view();
                 let page = &self.redacted_pages[&src];
                 let resources = Self::inherited_resources(&self.source, src)?;
@@ -1284,8 +1526,9 @@ impl DocumentEditor {
                 )?;
                 #[cfg(feature = "rendering")]
                 self.validate_scope(&outcome.scope, &forms, &forms.page_resources)?;
-                (outcome, fonts)
-            };
+                Ok((outcome, fonts))
+            })();
+            let (outcome, fonts) = decided.map_err(|e| self.refused_on(src, e))?;
             if let Some(page) = self.redacted_pages.get_mut(&src) {
                 page.fonts = fonts;
                 page.scope = outcome.scope;
@@ -1588,7 +1831,7 @@ impl DocumentEditor {
                 }
             }
         }
-        let dropped = self.redacted_annotation_ids();
+        let dropped = self.redacted_annotation_ids()?;
         let mut counter = Counter { source: &self.source, states, visited: HashSet::new() };
         for index in 0..self.source.page_count()? {
             crate::cancel::poll()?;

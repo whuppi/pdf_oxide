@@ -16,6 +16,8 @@ pub enum StreamBody {
     Inline(bytes::Bytes),
     /// A window onto the bytes of the document the stream was loaded from.
     Extent(Extent),
+    /// Another body with parts left out as it is read.
+    Cut(Arc<crate::host::stream_cut::Cut>),
 }
 
 /// A window onto a document's bytes that reads itself: the source it was
@@ -123,11 +125,12 @@ impl std::fmt::Debug for Extent {
 
 impl StreamBody {
     /// The stored length: the bytes held, or the window's length (for an
-    /// encrypted source, the ciphertext's).
+    /// encrypted source, the ciphertext's; for a cut body, the whole one's).
     pub fn len(&self) -> u64 {
         match self {
             StreamBody::Inline(bytes) => bytes.len() as u64,
             StreamBody::Extent(extent) => extent.len,
+            StreamBody::Cut(cut) => cut.body.len(),
         }
     }
 
@@ -140,7 +143,7 @@ impl StreamBody {
     pub fn inline(&self) -> Option<&bytes::Bytes> {
         match self {
             StreamBody::Inline(bytes) => Some(bytes),
-            StreamBody::Extent(_) => None,
+            StreamBody::Extent(_) | StreamBody::Cut(_) => None,
         }
     }
 
@@ -150,6 +153,7 @@ impl StreamBody {
         match self {
             StreamBody::Inline(bytes) => Ok(Box::new(&bytes[..])),
             StreamBody::Extent(extent) => extent.raw_reader(),
+            StreamBody::Cut(cut) => cut.reader(),
         }
     }
 
@@ -159,6 +163,7 @@ impl StreamBody {
         match self {
             StreamBody::Inline(bytes) => Ok(Box::new(std::io::Cursor::new(bytes.clone()))),
             StreamBody::Extent(extent) => extent.owned_reader(),
+            StreamBody::Cut(cut) => cut.reader(),
         }
     }
 
@@ -171,6 +176,7 @@ impl StreamBody {
                 label: format!("object {} {}", extent.obj.id, extent.obj.gen),
                 sink: Arc::clone(extent.source.warnings()),
             }),
+            StreamBody::Cut(cut) => cut.body.origin(),
         }
     }
 
@@ -179,14 +185,22 @@ impl StreamBody {
     /// constant memory.
     pub fn decrypted_len(&self) -> Result<u64> {
         match self {
-            StreamBody::Extent(extent) if !extent.exempt && extent.source.handler().is_some() => {
-                let mut counter = crate::source::Counter::default();
-                std::io::copy(&mut extent.raw_reader()?, &mut counter)
-                    .map_err(crate::encryption::stream::from_io)?;
-                Ok(counter.0)
+            body @ StreamBody::Extent(extent)
+                if !extent.exempt && extent.source.handler().is_some() =>
+            {
+                body.counted()
             },
+            body @ StreamBody::Cut(_) => body.counted(),
             other => Ok(other.len()),
         }
+    }
+
+    /// The length of the data by one read of it.
+    fn counted(&self) -> Result<u64> {
+        let mut counter = crate::source::Counter::default();
+        std::io::copy(&mut self.raw_reader()?, &mut counter)
+            .map_err(crate::encryption::stream::from_io)?;
+        Ok(counter.0)
     }
 
     /// The whole decrypted data in one buffer: the one named whole read of

@@ -762,6 +762,19 @@ struct DroppedAnnotation {
     dict: HashMap<String, Object>,
 }
 
+/// A shading as a redaction tells them apart.
+enum Shading {
+    /// The name of nothing.
+    Nothing,
+    /// Colours along a line or between two circles: no word can stand in it.
+    Gradient,
+    /// Triangles or patches, cut one by one.
+    Mesh(Box<crate::redaction::transform::MeshSource>),
+    /// A function of the place over this box, which can be a picture.
+    Picture(Rect),
+    Unread,
+}
+
 // ── pdf_manipulator patch: a page's destruction, planned before it is recorded ──
 /// What destroying regions on one page records in the editor, worked out
 /// without changing it.
@@ -846,17 +859,39 @@ impl DocForms<'_> {
         }
     }
 
-    /// The resources a form is drawn with, resolved.
-    fn resources_of(&self, dict: &HashMap<String, Object>) -> Result<Object> {
+    /// The resources the form `dict` is drawn with, resolved: its own, or as
+    /// readers do, those of the form that draws it, `None` for the page.
+    fn resources_of(
+        &self,
+        dict: &HashMap<String, Object>,
+        enclosing: Option<&Object>,
+    ) -> Result<Object> {
         match dict.get("Resources") {
             Some(resources) => self.source.resolve_object(resources),
-            None => Ok(self.page_resources.clone()),
+            None => Ok(enclosing.unwrap_or(&self.page_resources).clone()),
         }
     }
 }
 
+impl crate::host::resource_prune::Drawn for DocForms<'_> {
+    fn resolve(&self, value: &Object) -> Result<Object> {
+        match value {
+            Object::Reference(r) => self.load(*r),
+            other => Ok(other.clone()),
+        }
+    }
+
+    fn operators(&self, id: ObjectRef) -> Result<crate::host::content::Operators<Box<dyn Read>>> {
+        crate::redaction::transform::FormLoader::content(self, id)
+    }
+}
+
 impl crate::redaction::transform::FormLoader for DocForms<'_> {
-    fn view(&self, form: ObjectRef) -> Result<crate::redaction::transform::FormView> {
+    fn view(
+        &self,
+        form: ObjectRef,
+        enclosing: Option<&Object>,
+    ) -> Result<crate::redaction::transform::FormView> {
         let object = self.load(form)?;
         let unreadable = |what: &str| {
             Error::Unsupported(format!(
@@ -898,19 +933,25 @@ impl crate::redaction::transform::FormLoader for DocForms<'_> {
             None => crate::content::graphics_state::Matrix::identity(),
         };
         let b = numbers("BBox", 4)?.ok_or_else(|| unreadable("no /BBox"))?;
-        let resources = self.resources_of(dict)?;
+        let resources = self.resources_of(dict, enclosing)?;
         Ok(crate::redaction::transform::FormView {
             matrix,
             bbox: Rect::from_points(b[0].min(b[2]), b[1].min(b[3]), b[0].max(b[2]), b[1].max(b[3])),
             resources: DocumentEditor::image_resources_of(self.source, &resources, None)?,
             fonts: Box::new(DocumentEditor::font_metrics_of(self.source, &resources, self.flat, true)?),
+            own: dict.contains_key("Resources"),
+            dictionary: resources,
         })
     }
 
-    fn resources(&self, stream: ObjectRef) -> Result<crate::redaction::transform::ImageResources> {
+    fn resources(
+        &self,
+        stream: ObjectRef,
+        enclosing: Option<&Object>,
+    ) -> Result<crate::redaction::transform::ImageResources> {
         let object = self.load(stream)?;
         let dict = object.as_dict().cloned().unwrap_or_default();
-        DocumentEditor::image_resources_of(self.source, &self.resources_of(&dict)?, None)
+        DocumentEditor::image_resources_of(self.source, &self.resources_of(&dict, enclosing)?, None)
     }
 
     fn content(
@@ -1041,6 +1082,9 @@ pub struct DocumentEditor {
     /// `merged_sources`; the save remaps it.
     merged_acroform_dr: Option<(usize, Object)>,
     merged_acroform_da: Option<Object>,
+    /// What [`Self::sanitize_document`] took out of this document. A save
+    /// holds to it for what comes in later: a page merged in, an image put in.
+    sanitized: Option<Sanitized>,
     /// Leaf page refs of `source`, in tree order, computed once per source.
     /// Page add, delete, move and merge change `page_order` and `merged_sources`
     /// only, never the source tree, so only a source replacement clears it.
@@ -1075,6 +1119,7 @@ struct Checkpoint {
     merged_form_fields: usize,
     merged_acroform_dr: Option<(usize, Object)>,
     merged_acroform_da: Option<Object>,
+    sanitized: Option<Sanitized>,
     source_page_refs: Option<std::sync::Arc<[ObjectRef]>>,
     /// The first source the operation replaced; `None` until it replaces one.
     source: Option<PdfDocument>,
@@ -1154,6 +1199,7 @@ impl DocumentEditor {
             merged_form_fields: _,
             merged_acroform_dr: _,
             merged_acroform_da: _,
+            sanitized: _,
             source_page_refs: _,
             shared_marks: _,
             checkpoint: _,
@@ -1197,6 +1243,7 @@ impl DocumentEditor {
             ("merged_form_fields", IncrementalClass::Refused.name(), "'pages were merged in'"),
             ("merged_acroform_dr", IncrementalClass::Refused.name(), "not named by the refusal; set only by a merge, which fills merged_sources"),
             ("merged_acroform_da", IncrementalClass::Refused.name(), "not named by the refusal; set only by a merge, which fills merged_sources"),
+            ("sanitized", IncrementalClass::Refused.name(), "'content was redacted or scrubbed'"),
             ("source_page_refs", IncrementalClass::Cache.name(), "the source's page refs, computed on demand"),
             ("checkpoint", IncrementalClass::Cache.name(), "the undo state of a running operation; empty between operations"),
         ]
@@ -1269,6 +1316,58 @@ struct MergedPageImport {
     page_id: u32,
     /// The slice of `MergedSource::objects` this page reaches first.
     objects: std::ops::Range<usize>,
+}
+
+/// The kinds of content [`DocumentEditor::sanitize_document`] was asked to
+/// strip, over every call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Sanitized {
+    metadata: bool,
+    application_data: bool,
+    javascript: bool,
+    embedded_files: bool,
+    multimedia: bool,
+    web_links: bool,
+    external_actions: bool,
+}
+
+impl Sanitized {
+    fn of(opts: &crate::redaction::RedactionOptions) -> Self {
+        Self {
+            metadata: opts.scrub_metadata,
+            application_data: opts.remove_application_data,
+            javascript: opts.remove_javascript,
+            embedded_files: opts.remove_embedded_files,
+            multimedia: opts.remove_multimedia,
+            web_links: opts.remove_web_links,
+            external_actions: opts.remove_external_actions,
+        }
+    }
+
+    fn with(self, other: Self) -> Self {
+        Self {
+            metadata: self.metadata || other.metadata,
+            application_data: self.application_data || other.application_data,
+            javascript: self.javascript || other.javascript,
+            embedded_files: self.embedded_files || other.embedded_files,
+            multimedia: self.multimedia || other.multimedia,
+            web_links: self.web_links || other.web_links,
+            external_actions: self.external_actions || other.external_actions,
+        }
+    }
+
+    fn options(self) -> crate::redaction::RedactionOptions {
+        crate::redaction::RedactionOptions {
+            scrub_metadata: self.metadata,
+            remove_application_data: self.application_data,
+            remove_javascript: self.javascript,
+            remove_embedded_files: self.embedded_files,
+            remove_multimedia: self.multimedia,
+            remove_web_links: self.web_links,
+            remove_external_actions: self.external_actions,
+            ..Default::default()
+        }
+    }
 }
 
 /// One merged document and the pages taken from it.
@@ -1539,6 +1638,7 @@ impl DocumentEditor {
             merged_form_fields: Vec::new(),
             merged_acroform_dr: None,
             merged_acroform_da: None,
+            sanitized: None,
             source_page_refs: None,
             shared_marks: Default::default(),
             source_fields: None,
@@ -1599,6 +1699,7 @@ impl DocumentEditor {
             merged_form_fields: Vec::new(),
             merged_acroform_dr: None,
             merged_acroform_da: None,
+            sanitized: None,
             source_page_refs: None,
             shared_marks: Default::default(),
             source_fields: None,
@@ -1663,6 +1764,7 @@ impl DocumentEditor {
             merged_form_fields: Vec::new(),
             merged_acroform_dr: None,
             merged_acroform_da: None,
+            sanitized: None,
             source_page_refs: None,
             shared_marks: Default::default(),
             source_fields: None,
@@ -1857,6 +1959,7 @@ impl DocumentEditor {
             merged_form_fields,
             merged_acroform_dr,
             merged_acroform_da,
+            sanitized,
             source_page_refs,
         } = self;
         modified_objects.step(step);
@@ -1896,6 +1999,7 @@ impl DocumentEditor {
             merged_form_fields: merged_form_fields.len(),
             merged_acroform_dr: merged_acroform_dr.clone(),
             merged_acroform_da: merged_acroform_da.clone(),
+            sanitized: *sanitized,
             source_page_refs: source_page_refs.clone(),
             source: None,
         })
@@ -1920,6 +2024,7 @@ impl DocumentEditor {
         self.merged_form_fields.truncate(checkpoint.merged_form_fields);
         self.merged_acroform_dr = checkpoint.merged_acroform_dr;
         self.merged_acroform_da = checkpoint.merged_acroform_da;
+        self.sanitized = checkpoint.sanitized;
         self.source_page_refs = checkpoint.source_page_refs;
         if let Some(source) = checkpoint.source {
             self.source = source;
@@ -2643,6 +2748,13 @@ impl DocumentEditor {
         if pages.is_empty() {
             return Ok(0);
         }
+        // Read clean from the start, so what a sanitize took out of this
+        // document does not come in with the pages.
+        if let Some(sanitized) = self.sanitized {
+            let clean =
+                Self::sanitized_objects(&source_doc, sanitized, &mut Default::default(), cancel)?;
+            source_doc.staged.lay_for_good(std::sync::Arc::new(clean));
+        }
 
         let mut merged = MergedSource {
             doc: source_doc,
@@ -2946,7 +3058,9 @@ impl DocumentEditor {
             first = pages.end;
             let cut_here = source.pages.iter().any(|p| cuts.contains_key(&p.page_id))
                 || source.objects.iter().any(|(out, _)| cuts.contains_key(out));
-            if kept[pages.clone()].iter().all(|&k| k) && !cut_here {
+            // What a sanitize cut off is reached no more.
+            let sanitized = source.doc.staged.is_on();
+            if kept[pages.clone()].iter().all(|&k| k) && !cut_here && !sanitized {
                 continue;
             }
             let imported: HashSet<u32> = source.pages.iter().map(|p| p.page_ref.id).collect();
@@ -3012,7 +3126,7 @@ impl DocumentEditor {
             let mut writers: Vec<u32> = Vec::new();
             for (page, _) in source.pages.iter().zip(&merged_kept[range]).filter(|(_, &kept)| kept) {
                 cancel.check()?;
-                pages.push(ScopePage { id: page.page_ref.id, held: false });
+                pages.push(ScopePage { id: page.page_ref.id, held: false, own_resources: false });
                 writers.push(page.page_ref.id);
             }
             if pages.is_empty() {
@@ -3039,6 +3153,7 @@ impl DocumentEditor {
                     page_object: Some(&page_object),
                     writers: Some(writers),
                     glyphs: None,
+                    inherited: false,
                 },
                 cancel,
             )?;
@@ -3145,6 +3260,7 @@ impl DocumentEditor {
             || !self.redaction_regions.is_empty()
             || !self.redacted_pages.is_empty()
             || !self.redacted_orphan_ids.is_empty()
+            || self.sanitized.is_some()
         {
             "content was redacted or scrubbed, and the original bytes would keep it"
         } else if !self.deleted_form_fields.is_empty() || self.remove_acroform {
@@ -3534,7 +3650,7 @@ impl DocumentEditor {
         // Now load and update each field object
         for flush in &fields_to_flush {
             let obj_ref = flush.obj_ref;
-            let original = self.source.load_object(obj_ref)?;
+            let original = self.staged_object(obj_ref)?;
 
             let dict = match original.as_dict() {
                 Some(d) => d.clone(),
@@ -3571,7 +3687,7 @@ impl DocumentEditor {
                         // Radio group — exactly the kid offering the chosen state
                         // turns on; every sibling goes to /Off.
                         for wref in widget_refs {
-                            let kid = match self.source.load_object(wref) {
+                            let kid = match self.staged_object(wref) {
                                 Ok(k) => k,
                                 Err(_) => continue,
                             };
@@ -3644,7 +3760,7 @@ impl DocumentEditor {
                 ]);
                 new_dict.insert("Rect".to_string(), rect_obj.clone());
                 for &wref in &widget_refs {
-                    if let Ok(kid) = self.source.load_object(wref) {
+                    if let Ok(kid) = self.staged_object(wref) {
                         if let Some(kd) = kid.as_dict() {
                             let mut new_kid = kd.clone();
                             new_kid.insert("Rect".to_string(), rect_obj.clone());
@@ -3665,7 +3781,7 @@ impl DocumentEditor {
             if flush.background_color.is_some() || flush.border_color.is_some() {
                 let mut mk = new_dict
                     .get("MK")
-                    .and_then(|o| self.source.resolve_object(o).ok())
+                    .and_then(|o| self.staged_value(o).ok())
                     .and_then(|o| o.as_dict().cloned())
                     .unwrap_or_default();
                 if let Some(bg) = flush.background_color {
@@ -3683,7 +3799,7 @@ impl DocumentEditor {
                 let mk_obj = Object::Dictionary(mk);
                 new_dict.insert("MK".to_string(), mk_obj.clone());
                 for &wref in &widget_refs {
-                    if let Ok(kid) = self.source.load_object(wref) {
+                    if let Ok(kid) = self.staged_object(wref) {
                         if let Some(kd) = kid.as_dict() {
                             let mut new_kid = kd.clone();
                             new_kid.insert("MK".to_string(), mk_obj.clone());
@@ -3695,7 +3811,7 @@ impl DocumentEditor {
             if let Some(width) = flush.border_width {
                 let mut bs = new_dict
                     .get("BS")
-                    .and_then(|o| self.source.resolve_object(o).ok())
+                    .and_then(|o| self.staged_value(o).ok())
                     .and_then(|o| o.as_dict().cloned())
                     .unwrap_or_default();
                 bs.insert("W".to_string(), Object::Real(width as f64));
@@ -3737,7 +3853,7 @@ impl DocumentEditor {
                 for &wref in &widget_refs {
                     let kid = match self.modified_objects.get(&wref.id) {
                         Some(staged) => Some(staged.clone()),
-                        None => self.source.load_object(wref).ok(),
+                        None => self.staged_object(wref).ok(),
                     };
                     if let Some(kd) = kid.as_ref().and_then(|k| k.as_dict()) {
                         let mut new_kid = kd.clone();
@@ -3761,7 +3877,7 @@ impl DocumentEditor {
 
         // Set /NeedAppearances true in the AcroForm dictionary
         if !fields_to_flush.is_empty() {
-            let catalog = self.source.catalog()?;
+            let catalog = self.staged_catalog()?;
             let catalog_dict = catalog
                 .as_dict()
                 .ok_or_else(|| Error::InvalidPdf("Catalog is not a dictionary".to_string()))?;
@@ -3769,7 +3885,7 @@ impl DocumentEditor {
             if let Some(acroform_obj) = catalog_dict.get("AcroForm") {
                 if let Some(acroform_ref) = acroform_obj.as_reference() {
                     // AcroForm is an indirect reference — load, modify, and write back
-                    let acroform = self.source.load_object(acroform_ref)?;
+                    let acroform = self.staged_object(acroform_ref)?;
                     if let Some(af_dict) = acroform.as_dict() {
                         let mut new_af = af_dict.clone();
                         new_af.insert("NeedAppearances".to_string(), Object::Boolean(true));
@@ -4006,6 +4122,12 @@ impl DocumentEditor {
                         .and_then(|o| o.as_dict())
                     {
                         for (key, value) in dict {
+                            if key.as_str() == "VP" {
+                                if let Some(kept) = self.viewports_without(value, page) {
+                                    push_refs(&kept, &mut refs_buf);
+                                }
+                                continue;
+                            }
                             if key.as_str() != "Resources"
                                 && key.as_str() != "Contents"
                                 && !crate::redaction::transform::BESIDE_CONTENT.contains(&key.as_str())
@@ -4097,11 +4219,23 @@ impl DocumentEditor {
     /// page loop of a full rewrite changes while writing: the page loop
     /// reads each of these fields, so the resource prune leaves the pages
     /// they name whole. Keep it in step with `incremental_refusal`.
-    fn pages_edited_while_writing(&self, cancel: &crate::cancel::CancelCheck) -> HashSet<u32> {
+    ///
+    /// With `lost` a redaction took something out that must not stay under an
+    /// unused name, so only the pages whose content the save writes itself are
+    /// left whole: any other edit draws over the page with entries of its own,
+    /// put into what the prune leaves.
+    fn pages_edited_while_writing(
+        &self,
+        cancel: &crate::cancel::CancelCheck,
+        lost: bool,
+    ) -> HashSet<u32> {
         let leaves = self.source.all_page_refs_cancellable(cancel).unwrap_or_default();
         let mut indices: HashSet<usize> = HashSet::new();
         indices.extend(self.modified_content.keys());
         indices.extend(self.overlay_additions.keys());
+        if lost {
+            return indices.into_iter().filter_map(|index| leaves.get(index).map(|r| r.id)).collect();
+        }
         indices.extend(self.erase_regions.keys());
         indices.extend(self.image_modifications.keys());
         indices.extend(self.nested_image_edits.keys());
@@ -4238,17 +4372,6 @@ impl DocumentEditor {
         self.source.load_object(r)
     }
 
-    /// The object `r` as this save writes it: a staged one, else the
-    /// source's. A page's `/Resources` or `/XObject` may name an object the
-    /// session made (the dictionary pages share under a watermark), which the
-    /// source does not hold.
-    fn load_staged_or_source(&self, r: ObjectRef) -> Result<Object> {
-        match self.modified_objects.get(&r.id) {
-            Some(staged) => Ok(staged.clone()),
-            None => self.load_source_object(r),
-        }
-    }
-
     // the page walk writes staged objects
     /// Like `load_source_object`, but a staged replacement wins: the
     /// resource walk writes XObjects and ExtGStates before the sweep, and
@@ -4269,6 +4392,33 @@ impl DocumentEditor {
         Ok(prune.cut(r.id, base))
     }
 
+
+    /// The resources the save writes for `page`, its own or the nearest
+    /// ancestor's: a page given its own no longer inherits any.
+    fn page_resources_of(
+        &self,
+        prune: &crate::host::page_prune::PagePrune,
+        page: &HashMap<String, Object>,
+    ) -> Result<HashMap<String, Object>> {
+        let mut node = page.clone();
+        // A longer chain of parents comes back to itself.
+        for _ in 0..64 {
+            crate::cancel::poll()?;
+            let entry = match node.get("Resources") {
+                Some(Object::Reference(r)) => Some(self.staged_or_source_object(prune, *r)?),
+                other => other.cloned(),
+            };
+            if let Some(entry) = entry {
+                return Ok(entry.as_dict().cloned().unwrap_or_default());
+            }
+            let Some(parent) = node.get("Parent").and_then(Object::as_reference) else { break };
+            match self.staged_or_source_object(prune, parent)? {
+                Object::Dictionary(parent) => node = parent,
+                _ => break,
+            }
+        }
+        Ok(HashMap::new())
+    }
 
     // an unchanged source stream is copied, not loaded
     /// Writes unstaged source object `r` as a chunked copy of its stream
@@ -4847,6 +4997,67 @@ impl DocumentEditor {
         Ok(Object::Null)
     }
 
+    /// What the shading `value` of a resource dictionary or a pattern is.
+    fn shading_of(source: &PdfDocument, value: &Object) -> Shading {
+        let Ok(object) = source.resolve_object(value) else { return Shading::Unread };
+        if matches!(object, Object::Null) {
+            return Shading::Nothing;
+        }
+        let entry = |key: &str| {
+            object.as_dict().and_then(|dict| source.resolve_object(dict.get(key)?).ok())
+        };
+        match entry("ShadingType").and_then(|kind| kind.as_integer()) {
+            Some(1) => {
+                let numbers = |key: &str| -> Option<Vec<f32>> {
+                    let array = entry(key)?;
+                    let items = array.as_array()?.iter().map(|item| {
+                        let item = source.resolve_object(item).ok()?;
+                        let number = item.as_real().or_else(|| item.as_integer().map(|i| i as f64));
+                        number.map(|n| n as f32).filter(|n| n.is_finite())
+                    });
+                    items.collect()
+                };
+                let given = |key: &str| object.as_dict().is_some_and(|dict| dict.contains_key(key));
+                let domain = if given("Domain") { numbers("Domain") } else { Some(vec![0.0, 1.0, 0.0, 1.0]) };
+                let matrix =
+                    if given("Matrix") { numbers("Matrix") } else { Some(vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0]) };
+                let (Some(&[x0, x1, y0, y1]), Some(&[a, b, c, d, e, f])) =
+                    (domain.as_deref(), matrix.as_deref())
+                else {
+                    return Shading::Unread;
+                };
+                let place = Rect::from_points(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
+                let matrix = crate::content::graphics_state::Matrix { a, b, c, d, e, f };
+                Shading::Picture(crate::redaction::classify::transform_bbox(&place, &matrix))
+            },
+            Some(2 | 3) => Shading::Gradient,
+            Some(4..=7) => value
+                .as_reference()
+                .and_then(|reference| Self::mesh_source_of(source, reference))
+                .map_or(Shading::Unread, |mesh| Shading::Mesh(Box::new(mesh))),
+            _ => Shading::Unread,
+        }
+    }
+
+    /// How far apart the cells of the tiling pattern `dict` stand, by its
+    /// matrix; `None` when it does not say.
+    fn tiling_step(source: &PdfDocument, dict: &HashMap<String, Object>) -> Option<[f32; 2]> {
+        let number = |value: &Object| -> Option<f32> {
+            let value = source.resolve_object(value).ok()?;
+            value.as_real().or_else(|| value.as_integer().map(|i| i as f64)).map(|n| n as f32)
+        };
+        let [a, b, c, d] = match dict.get("Matrix") {
+            Some(matrix) => {
+                let matrix = source.resolve_object(matrix).ok()?;
+                let items: Option<Vec<f32>> = matrix.as_array()?.iter().map(number).collect();
+                *items?.first_chunk::<4>()?
+            },
+            None => [1.0, 0.0, 0.0, 1.0],
+        };
+        let (x, y) = (number(dict.get("XStep")?)?.abs(), number(dict.get("YStep")?)?.abs());
+        Some([x * (a * a + b * b).sqrt(), y * (c * c + d * d).sqrt()])
+    }
+
     /// The mesh shading (types 4 to 7) at `reference`, with the entries its
     /// decoder reads resolved to direct values; `None` for any other shading.
     fn mesh_source_of(
@@ -4882,7 +5093,7 @@ impl DocumentEditor {
         resources: &Object,
         flat: Option<&FlatPage>,
     ) -> Result<crate::redaction::transform::ImageResources> {
-        use crate::redaction::transform::{ImageResources, MeshPattern};
+        use crate::redaction::transform::{ImageResources, MeshPattern, Tiling};
         let mut images = std::collections::HashMap::new();
         let mut forms = std::collections::HashMap::new();
         let mut unread = std::collections::HashSet::new();
@@ -4922,22 +5133,56 @@ impl DocumentEditor {
                 unread.insert(name.clone());
             }
         }
+        let mut pictures = std::collections::HashMap::new();
+        let mut unread_shadings = std::collections::HashSet::new();
         for (name, value) in &entries("Shading")? {
-            let Some(reference) = value.as_reference() else { continue };
-            if let Some(mesh) = Self::mesh_source_of(source, reference) {
-                meshes.insert(name.clone(), mesh);
+            match Self::shading_of(source, value) {
+                Shading::Nothing | Shading::Gradient => {},
+                Shading::Mesh(mesh) => {
+                    meshes.insert(name.clone(), *mesh);
+                },
+                Shading::Picture(place) => {
+                    pictures.insert(name.clone(), place);
+                },
+                Shading::Unread => {
+                    unread_shadings.insert(name.clone());
+                },
             }
         }
+        let mut unread_patterns = std::collections::HashSet::new();
         for (name, value) in &entries("Pattern")? {
-            let Some(reference) = value.as_reference() else { continue };
-            let Ok(obj) = source.load_object(reference) else { continue };
-            let Some(dict) = obj.as_dict() else { continue };
-            if dict.get("PatternType").and_then(|o| o.as_integer()) != Some(2) {
-                tilings.insert(name.clone(), reference);
+            // A pattern that cannot be told apart is never taken for one that
+            // passes; a name of nothing paints nothing.
+            let obj = source.resolve_object(value).ok();
+            if matches!(obj, Some(Object::Null)) {
                 continue;
             }
-            let Some(shading) = dict.get("Shading").and_then(|o| o.as_reference()) else { continue };
-            let Some(mesh) = Self::mesh_source_of(source, shading) else { continue };
+            let dict = obj.as_ref().and_then(Object::as_dict);
+            let kind = dict
+                .and_then(|dict| source.resolve_object(dict.get("PatternType")?).ok())
+                .and_then(|kind| kind.as_integer());
+            let (Some(dict), Some(kind)) = (dict, kind) else {
+                unread_patterns.insert(name.clone());
+                continue;
+            };
+            let reference = value.as_reference();
+            if let (1, Some(reference)) = (kind, reference) {
+                let step = Self::tiling_step(source, dict);
+                tilings.insert(name.clone(), Tiling { reference, step });
+                continue;
+            }
+            let shading = match dict.get("Shading") {
+                Some(shading) if kind == 2 => Self::shading_of(source, shading),
+                _ => Shading::Unread,
+            };
+            let (mesh, reference) = match (shading, reference) {
+                (Shading::Nothing | Shading::Gradient, _) => continue,
+                (Shading::Mesh(mesh), Some(reference)) => (*mesh, reference),
+                _ => {
+                    unread_patterns.insert(name.clone());
+                    continue;
+                },
+            };
             let matrix = match dict.get("Matrix") {
                 None => crate::content::graphics_state::Matrix::identity(),
                 Some(m) => {
@@ -4997,7 +5242,10 @@ impl DocumentEditor {
             unread,
             meshes,
             patterns,
+            pictures,
+            unread_shadings,
             tilings,
+            unread_patterns,
             states,
             mcids,
             properties,
@@ -5046,7 +5294,7 @@ impl DocumentEditor {
                 },
                 None => font,
             };
-            if let Some(shown) = shown_font(source, &resolved, boxes) {
+            if let Some(shown) = shown_font(source, &resolved, boxes, resources) {
                 map.insert(name, shown);
             }
         }
@@ -5174,12 +5422,68 @@ impl DocumentEditor {
         Ok(colour_dict.unwrap_or_default())
     }
 
+    /// The appearance streams of the annotations that stay on the redacted
+    /// `page` and have no resources of their own: a reader resolves their names
+    /// in the page's.
+    fn appearances_without_resources(
+        &self,
+        page_index: usize,
+        page: &RedactedPage,
+    ) -> Result<Vec<ObjectRef>> {
+        let source = &self.source;
+        let object = source.load_object(source.get_page_ref(page_index)?)?;
+        let annots = object
+            .as_dict()
+            .and_then(|dict| self.annots_without(dict, &page.dropped_annots, Some(page)));
+        let mut out = Vec::new();
+        for annot in annots.as_ref().and_then(Object::as_array).into_iter().flatten() {
+            crate::cancel::poll()?;
+            let annot = source.resolve_object(annot)?;
+            let Some(looks) = annot.as_dict().and_then(|annot| annot.get("AP")) else { continue };
+            for look in source.resolve_object(looks)?.as_dict().into_iter().flatten() {
+                let mut streams = vec![look.1.clone()];
+                if let Object::Dictionary(states) = source.resolve_object(look.1)? {
+                    streams = states.into_values().collect();
+                }
+                for stream in streams {
+                    let Some(reference) = stream.as_reference() else { continue };
+                    if let Object::Stream { dict, .. } = source.load_object(reference)? {
+                        if !dict.contains_key("Resources") {
+                            out.push(reference);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The `/VP` entry `value` of a page without the viewports whose box meets
+    /// a padded region or cannot be read, `None` when none is left: a viewport
+    /// names what it shows and holds its measures.
+    fn viewports_without(&self, value: &Object, page: &RedactedPage) -> Option<Object> {
+        let _staged = self.staged_view();
+        let viewports = self.source.resolve_object(value).ok()?;
+        let kept: Vec<Object> = viewports
+            .as_array()?
+            .iter()
+            .filter(|viewport| {
+                let viewport = self.source.resolve_object(viewport).ok();
+                viewport.as_ref().and_then(Object::as_dict).is_some_and(|dict| {
+                    !self.box_meets(dict.get("BBox"), &page.regions, &page.opts)
+                })
+            })
+            .cloned()
+            .collect();
+        (!kept.is_empty()).then_some(Object::Array(kept))
+    }
+
     // ── pdf_manipulator patch: the redacted page's own /Resources ──
     /// The /Resources a redacted page carries: a copy of the resolved,
     /// inherited dictionary where each copy name a placement queued points
-    /// at its copy and a source name stays only when an unredacted `Do` on
-    /// this page still names it. The source resources another page shares
-    /// are never edited — the redacted page's own dictionary is the edit.
+    /// at its copy and a source name stays only when the page still uses it.
+    /// The source resources another page shares are never edited here — the
+    /// redacted page's own dictionary is the edit.
     fn redacted_page_resources(
         &self,
         page_index: usize,
@@ -5188,7 +5492,13 @@ impl DocumentEditor {
     ) -> Result<Object> {
         let _staged = self.staged_view();
         let resources = Self::inherited_resources(&self.source, page_index)?;
-        let rewritten = Self::rewritten_resources(&self.source, &resources, &page.scope, copies)?;
+        let forms = DocForms {
+            source: &self.source,
+            page_resources: resources.clone(),
+            flat: page.flat.as_ref(),
+        };
+        let appearances = self.appearances_without_resources(page_index, page)?;
+        let rewritten = Self::rewritten_resources(&forms, &resources, &page.scope, copies, appearances)?;
         // The flattened appearances a surviving `Do` still draws.
         let Some(flat) = &page.flat else { return Ok(rewritten) };
         let mut dict = rewritten.as_dict().cloned().unwrap_or_default();
@@ -5196,7 +5506,7 @@ impl DocumentEditor {
         for set in &flat.sets {
             for (id, name) in &set.xobjects {
                 crate::cancel::poll()?;
-                if page.scope.kept_xobject_names.contains(name) {
+                if page.scope.used.uses("XObject", name) {
                     xobjects.insert(name.clone(), Object::Reference(ObjectRef::new(*id, 0)));
                 }
             }
@@ -5205,78 +5515,54 @@ impl DocumentEditor {
         Ok(Object::Dictionary(dict))
     }
 
-    /// `resources` as a scope's content stream is written against: the
-    /// copies the pass queued under the names it wrote, a source XObject only
-    /// while a surviving `Do` names it, and a source shading or pattern
-    /// unless a copy replaced it and no surviving mark names it. Copies take
-    /// the ids in `ids` as far as they go.
+    /// `resources` as a scope's content stream is written against: of every
+    /// kind, the entries that the stream the pass writes names, or that what it
+    /// paints resolves here, and the copies the pass queued under the names it
+    /// wrote. `contents` are streams drawn beside it that resolve here too.
+    /// Copies take the ids in `ids` as far as they go.
     fn rewritten_resources(
-        source: &PdfDocument,
+        forms: &DocForms,
         resources: &Object,
         scope: &crate::redaction::transform::Scope,
         ids: &ScopeIds,
+        contents: Vec<ObjectRef>,
     ) -> Result<Object> {
+        let source = forms.source;
         let mut resources_dict = resources.as_dict().cloned().unwrap_or_default();
-        let entries = |key: &str| -> Result<HashMap<String, Object>> {
-            match resources_dict.get(key) {
-                Some(x) => Ok(source.resolve_object(x)?.as_dict().cloned().unwrap_or_default()),
-                None => Ok(HashMap::new()),
-            }
-        };
-        let mut xobject_dict = entries("XObject")?;
-        // A source name stays only when a surviving `Do` names it.
-        xobject_dict.retain(|name, _| scope.kept_xobject_names.contains(name));
+        let mut used = scope.used.clone();
+        crate::host::resource_prune::complete(&mut used, &resources_dict, contents, forms)?;
         // The copies, under the names the pass wrote.
-        for (placement, ids) in scope.placements.iter().zip(&ids.images) {
+        let mut copies: HashMap<&str, Vec<(String, Object)>> = HashMap::new();
+        let reference = |id: u32| Object::Reference(ObjectRef::new(id, 0));
+        #[cfg(feature = "rendering")]
+        copies.entry("XObject").or_default().extend(
+            scope.placements.iter().zip(&ids.images).map(|(p, ids)| (p.name.clone(), reference(ids.image.0))),
+        );
+        copies.entry("XObject").or_default().extend(
+            scope.forms.iter().zip(&ids.forms).map(|(f, ids)| (f.name.clone(), reference(ids.stream.0))),
+        );
+        copies.entry("Shading").or_default().extend(
+            scope.meshes.iter().zip(&ids.meshes).map(|(m, (id, _))| (m.name.clone(), reference(*id))),
+        );
+        copies.entry("Pattern").or_default().extend(
+            scope.patterns.iter().zip(&ids.patterns).map(|(p, id)| (p.name.clone(), reference(*id))),
+        );
+        copies.entry("Properties").or_default().extend(
+            scope.properties.iter().map(|copy| (copy.name.clone(), Object::Dictionary(copy.dict.clone()))),
+        );
+        copies.entry("Font").or_default().extend(ids.fonts.iter().map(|(n, font)| (n.clone(), font.clone())));
+        for key in crate::host::resource_prune::KINDS {
             crate::cancel::poll()?;
-            xobject_dict.insert(
-                placement.name.clone(),
-                Object::Reference(ObjectRef::new(ids.image.0, 0)),
-            );
-        }
-        for (form, ids) in scope.forms.iter().zip(&ids.forms) {
-            xobject_dict.insert(
-                form.name.clone(),
-                Object::Reference(ObjectRef::new(ids.stream.0, 0)),
-            );
-        }
-        let mut shading_dict = entries("Shading")?;
-        shading_dict.retain(|name, _| {
-            scope.kept_shadings.contains(name) || !scope.replaced_shadings.contains(name)
-        });
-        for (mesh, (id, _)) in scope.meshes.iter().zip(&ids.meshes) {
-            shading_dict.insert(mesh.name.clone(), Object::Reference(ObjectRef::new(*id, 0)));
-        }
-        let mut pattern_dict = entries("Pattern")?;
-        pattern_dict.retain(|name, _| {
-            scope.kept_patterns.contains(name) || !scope.replaced_patterns.contains(name)
-        });
-        for (pattern, id) in scope.patterns.iter().zip(&ids.patterns) {
-            pattern_dict.insert(pattern.name.clone(), Object::Reference(ObjectRef::new(*id, 0)));
-        }
-        let mut property_dict = entries("Properties")?;
-        property_dict.retain(|name, _| {
-            scope.kept_properties.contains(name) || !scope.replaced_properties.contains(name)
-        });
-        for copy in &scope.properties {
-            property_dict.insert(copy.name.clone(), Object::Dictionary(copy.dict.clone()));
-        }
-        if !ids.fonts.is_empty() {
-            let mut font_dict = entries("Font")?;
-            for (name, entry) in &ids.fonts {
-                crate::cancel::poll()?;
-                font_dict.insert(name.clone(), entry.clone());
-            }
-            resources_dict.insert("Font".to_string(), Object::Dictionary(font_dict));
-        }
-        resources_dict.insert("XObject".to_string(), Object::Dictionary(xobject_dict));
-        for (key, dict) in [
-            ("Shading", shading_dict),
-            ("Pattern", pattern_dict),
-            ("Properties", property_dict),
-        ] {
-            if !dict.is_empty() || resources_dict.contains_key(key) {
-                resources_dict.insert(key.to_string(), Object::Dictionary(dict));
+            let mut entries = match resources_dict.get(key) {
+                Some(x) => source.resolve_object(x)?.as_dict().cloned().unwrap_or_default(),
+                None => HashMap::new(),
+            };
+            entries.retain(|name, _| used.uses(key, name));
+            entries.extend(copies.remove(key).unwrap_or_default());
+            if entries.is_empty() {
+                resources_dict.remove(key);
+            } else {
+                resources_dict.insert(key.to_string(), Object::Dictionary(entries));
             }
         }
         Ok(Object::Dictionary(resources_dict))
@@ -5305,7 +5591,7 @@ impl DocumentEditor {
         }
         for form in &scope.forms {
             let dict = self.source.load_object(form.source)?.as_dict().cloned().unwrap_or_default();
-            let inner = forms.resources_of(&dict)?;
+            let inner = forms.resources_of(&dict, form.enclosing.as_ref())?;
             self.validate_scope(&form.scope, forms, &inner)?;
         }
         Ok(())
@@ -5342,10 +5628,10 @@ impl DocumentEditor {
         }
         for form in &scope.forms {
             let mut dict = forms.load(form.source)?.as_dict().cloned().unwrap_or_default();
-            let resources = forms.resources_of(&dict)?;
+            let resources = forms.resources_of(&dict, form.enclosing.as_ref())?;
             dict.remove("Resources");
             out.push(Object::Dictionary(dict));
-            out.push(Self::rewritten_resources(source, &resources, &form.scope, &ScopeIds::default())?);
+            out.push(Self::rewritten_resources(forms, &resources, &form.scope, &ScopeIds::default(), Vec::new())?);
             Self::push_copy_sources(source, forms, &form.scope, out)?;
         }
         Ok(())
@@ -5414,7 +5700,7 @@ impl DocumentEditor {
         }
         for (form, form_ids) in scope.forms.iter().zip(&ids.forms) {
             let dict = forms.load(form.source)?.as_dict().cloned().unwrap_or_default();
-            let inner = forms.resources_of(&dict)?;
+            let inner = forms.resources_of(&dict, form.enclosing.as_ref())?;
             Self::collect_copy_work(source, forms, &form.scope, &form_ids.inner, &inner, work)?;
             work.forms.push((form, form_ids));
         }
@@ -5535,12 +5821,12 @@ impl DocumentEditor {
         for key in crate::redaction::transform::BESIDE_CONTENT {
             dict.remove(key);
         }
-        let resources = forms.resources_of(&dict)?;
+        let resources = forms.resources_of(&dict, form.enclosing.as_ref())?;
         dict.insert(
             "Resources".to_string(),
-            Self::rewritten_resources(source, &resources, &form.scope, &ids.inner)?,
+            Self::rewritten_resources(forms, &resources, &form.scope, &ids.inner, Vec::new())?,
         );
-        let view = forms.view(form.source)?;
+        let view = forms.view(form.source, form.enclosing.as_ref())?;
         let content = forms.content(form.source)?;
         let mut outcome = None;
         Self::write_pass_stream(ids.stream, dict, writer, serializer, handler, deflate, xref_entries, |out| {
@@ -5592,7 +5878,9 @@ impl DocumentEditor {
         // appearance of a dropped annotation. A redacted document is saved
         // with only the objects it still reaches, whatever the options say.
         let collected;
-        let options = if options.garbage_collect || self.redacted_pages.is_empty() {
+        let options = if options.garbage_collect
+            || (self.redacted_pages.is_empty() && self.sanitized.is_none())
+        {
             options
         } else {
             collected = SaveOptions { garbage_collect: true, ..options.clone() };
@@ -5637,6 +5925,9 @@ impl DocumentEditor {
         let removed_ids = self.removed_from_form()?;
         self.stage_without_widgets(&removed_ids)?;
         // ── end pdf_manipulator patch ──
+        // ── pdf_manipulator patch: an image staged after a sanitize is sanitized too ──
+        self.clean_staged_images()?;
+        // ── end pdf_manipulator patch ──
 
         // ── pdf_manipulator patch: the AcroForm is read once for every widget this save draws ──
         let acro_form = if self.edit.form_marks().is_empty() && self.edit.annotation_marks().is_empty() {
@@ -5672,7 +5963,7 @@ impl DocumentEditor {
         self.prepare_flat_redactions()?;
         // ── end pdf_manipulator patch ──
         // ── pdf_manipulator patch: what the save drops with dropped pages (#261), and removed fields ──
-        let mut dropped_annots = self.redacted_annotation_ids();
+        let mut dropped_annots = self.redacted_annotation_ids()?;
         dropped_annots.extend(removed_ids.iter().copied());
         let mut prune = crate::host::page_prune::plan_cancellable(
             &self.source,
@@ -5698,10 +5989,20 @@ impl DocumentEditor {
                 cancel,
             )
         });
-        let merged_cuts = if options.prune_resources {
+        // What a redaction took out of a page may still stand in the resources of
+        // another page or form under a name that no content uses: a list of
+        // resources that every page shares is common. The same prune cuts it.
+        let lost = self.redacted_pages.values().any(|page| page.scope.lost);
+        if options.prune_resources || lost {
             use crate::host::resource_prune::{plan, Scope, ScopePage};
 
-            let held = self.pages_edited_while_writing(cancel);
+            let held = self.pages_edited_while_writing(cancel, lost);
+            let redacted: HashSet<u32> = self
+                .redacted_pages
+                .keys()
+                .filter_map(|&page| self.source.get_page_ref(page).ok())
+                .map(|page| page.id)
+                .collect();
             plan(
                 Scope {
                     doc: &self.source,
@@ -5712,14 +6013,21 @@ impl DocumentEditor {
                     pages: prune
                         .kept_pages
                         .iter()
-                        .map(|&id| ScopePage { id, held: held.contains(&id) })
+                        .map(|&id| ScopePage {
+                            id,
+                            held: held.contains(&id),
+                            own_resources: redacted.contains(&id),
+                        })
                         .collect(),
                     page_object: None,
                     writers: None,
                     glyphs: glyphs.as_mut(),
+                    inherited: !redacted.is_empty(),
                 },
                 cancel,
             )?;
+        }
+        let merged_cuts = if options.prune_resources {
             let cuts = self.merged_resource_prune(&merged_kept, &merged_left_out, cancel)?;
             if !cuts.is_empty() {
                 merged_left_out = self.merged_prune(&cuts)?.1;
@@ -6115,13 +6423,13 @@ impl DocumentEditor {
                 // keep their object ids and were updated in place above, so they
                 // must stay referenced (otherwise a fill that also adds a new
                 // field would drop every pre-existing field from /Fields).
-                if let Ok(cat) = self.source.catalog() {
+                if let Ok(cat) = self.staged_catalog() {
                     if let Some(af_ref) = cat
                         .as_dict()
                         .and_then(|d| d.get("AcroForm"))
                         .and_then(|o| o.as_reference())
                     {
-                        if let Ok(af) = self.load_source_object(af_ref) {
+                        if let Ok(af) = self.staged_object(af_ref) {
                             // ── pdf_manipulator patch: /Fields may be an indirect reference ──
                             // (ISO 32000-1 §12.7.3). as_array() alone returns None for
                             // the reference form, dropping every pre-existing field from
@@ -6129,7 +6437,7 @@ impl DocumentEditor {
                             let orig_fields_obj = af
                                 .as_dict()
                                 .and_then(|d| d.get("Fields"))
-                                .and_then(|o| self.source.resolve_object(o).ok());
+                                .and_then(|o| self.staged_value(o).ok());
                             if let Some(orig_fields) =
                                 orig_fields_obj.as_ref().and_then(|o| o.as_array())
                             {
@@ -6186,7 +6494,7 @@ impl DocumentEditor {
                 catalog_obj.as_dict().and_then(|d| d.get("AcroForm")).cloned();
             let mut acroform: HashMap<String, Object> = match acroform_entry {
                 Some(Object::Dictionary(d)) => d,
-                Some(Object::Reference(r)) => match self.source.load_object(r) {
+                Some(Object::Reference(r)) => match self.staged_object(r) {
                     Ok(Object::Dictionary(d)) => d,
                     _ => HashMap::new(),
                 },
@@ -6194,7 +6502,7 @@ impl DocumentEditor {
             };
             let mut fields = match acroform.get("Fields") {
                 Some(Object::Array(arr)) => arr.clone(),
-                Some(Object::Reference(r)) => match self.source.load_object(*r) {
+                Some(Object::Reference(r)) => match self.staged_object(*r) {
                     Ok(Object::Array(arr)) => arr,
                     _ => Vec::new(),
                 },
@@ -6380,7 +6688,9 @@ impl DocumentEditor {
         // Get and write pages tree
         if let Some(catalog_dict) = catalog_obj.as_dict() {
             if let Some(pages_ref) = catalog_dict.get("Pages").and_then(|p| p.as_reference()) {
-                let pages_obj = self.load_source_object(pages_ref)?;
+                // ── pdf_manipulator patch: a staged root and its cut resources win ──
+                let pages_obj = self.staged_or_source_object(&prune, pages_ref)?;
+                // ── end pdf_manipulator patch ──
 
                 // Rebuild Pages tree: filter by page_order, reorder, append merged pages
                 // ── pdf_manipulator patch: the kid list is refs (8 bytes a page); the Kids array object lives only until the Pages object is written ──
@@ -7022,23 +7332,13 @@ impl DocumentEditor {
                                     }
 
                                     // Add XObjects to Resources
-                                    let resources = new_dict.get("Resources").cloned();
-                                    let mut resources_dict = match resources {
-                                        Some(Object::Dictionary(d)) => d,
-                                        Some(Object::Reference(res_ref)) => {
-                                            match self.load_staged_or_source(res_ref) {
-                                                Ok(Object::Dictionary(d)) => d,
-                                                _ => HashMap::new(),
-                                            }
-                                        },
-                                        _ => HashMap::new(),
-                                    };
+                                    let mut resources_dict = self.page_resources_of(&prune, &new_dict)?;
 
                                     // Get or create XObject subdictionary
                                     let mut xobject_dict = match resources_dict.get("XObject") {
                                         Some(Object::Dictionary(d)) => d.clone(),
                                         Some(Object::Reference(xobj_ref)) => {
-                                            match self.load_staged_or_source(*xobj_ref) {
+                                            match self.staged_or_source_object(&prune, *xobj_ref) {
                                                 Ok(Object::Dictionary(d)) => d,
                                                 _ => HashMap::new(),
                                             }
@@ -7140,6 +7440,11 @@ impl DocumentEditor {
                                     for key in crate::redaction::transform::BESIDE_CONTENT {
                                         new_dict.remove(key);
                                     }
+                                    if let Some(viewports) = new_dict.remove("VP") {
+                                        if let Some(kept) = self.viewports_without(&viewports, redacted) {
+                                            new_dict.insert("VP".to_string(), kept);
+                                        }
+                                    }
                                     // ── end pdf_manipulator patch ──
                                     // ── pdf_manipulator patch: the redacted page's dropped annotations leave /Annots ──
                                     let dropped = self.redacted_pages[&source_page_index]
@@ -7193,23 +7498,13 @@ impl DocumentEditor {
                                     }
 
                                     // Add XObjects to Resources
-                                    let resources = new_dict.get("Resources").cloned();
-                                    let mut resources_dict = match resources {
-                                        Some(Object::Dictionary(d)) => d,
-                                        Some(Object::Reference(res_ref)) => {
-                                            match self.load_staged_or_source(res_ref) {
-                                                Ok(Object::Dictionary(d)) => d,
-                                                _ => HashMap::new(),
-                                            }
-                                        },
-                                        _ => HashMap::new(),
-                                    };
+                                    let mut resources_dict = self.page_resources_of(&prune, &new_dict)?;
 
                                     // Get or create XObject subdictionary
                                     let mut xobject_dict = match resources_dict.get("XObject") {
                                         Some(Object::Dictionary(d)) => d.clone(),
                                         Some(Object::Reference(xobj_ref)) => {
-                                            match self.load_staged_or_source(*xobj_ref) {
+                                            match self.staged_or_source_object(&prune, *xobj_ref) {
                                                 Ok(Object::Dictionary(d)) => d,
                                                 _ => HashMap::new(),
                                             }
@@ -7261,7 +7556,7 @@ impl DocumentEditor {
                                         {
                                             Some(Object::Array(arr)) => arr,
                                             Some(Object::Reference(annots_ref)) => {
-                                                match self.load_source_object(annots_ref) {
+                                                match self.staged_or_source_object(&prune, annots_ref) {
                                                     Ok(Object::Array(arr)) => arr,
                                                     _ => vec![],
                                                 }
@@ -7479,9 +7774,15 @@ impl DocumentEditor {
                                         }
                                     }
 
+                                    // A redacted page has written resources of its own; what
+                                    // they and the other pages name is written by the sweep.
+                                    let resources = match destructive_redaction {
+                                        Some(_) => None,
+                                        None => page_dict.get("Resources"),
+                                    };
                                     // Write resources if present (as reference)
                                     if let Some(resources_ref) =
-                                        page_dict.get("Resources").and_then(|r| r.as_reference())
+                                        resources.and_then(|r| r.as_reference())
                                     {
                                         // ── pdf_manipulator patch: the prune plan's resource dictionary wins, then a staged one ──
                                         let mut resources_obj =
@@ -7541,7 +7842,7 @@ impl DocumentEditor {
                                     }
 
                                     // Write font objects referenced in Resources (handles inline Resources dict)
-                                    if let Some(resources) = page_dict.get("Resources") {
+                                    if let Some(resources) = resources {
                                         // ── pdf_manipulator patch: the prune plan's resource dictionaries win ──
                                         let resources_dict = match resources {
                                             Object::Dictionary(d) => Some(d.clone()),
@@ -7630,15 +7931,7 @@ impl DocumentEditor {
                                                 };
                                                 if let Some(xobj_dict) = xobject_dict {
                                                     // ── pdf_manipulator patch: key order, so the objects are written in a fixed order ──
-                                                    // A redacted page names only the source images its surviving `Do`s
-                                                    // still use: its other source names left with the copies.
-                                                    let kept_names = destructive_redaction
-                                                        .and(self.redacted_pages.get(&source_page_index))
-                                                        .map(|page| &page.scope.kept_xobject_names);
-                                                    for (name, xobj_ref) in DocumentEditor::sorted_entries(&xobj_dict) {
-                                                        if kept_names.is_some_and(|kept| !kept.contains(name)) {
-                                                            continue;
-                                                        }
+                                                    for (_, xobj_ref) in DocumentEditor::sorted_entries(&xobj_dict) {
                                                     // ── end pdf_manipulator patch ──
                                                         if let Some(ref_obj) =
                                                             xobj_ref.as_reference()
@@ -8062,7 +8355,7 @@ impl DocumentEditor {
                                         for ((id, name), appearance) in
                                             set.xobjects.iter().zip(&set.appearances)
                                         {
-                                            let kept = page.scope.kept_xobject_names.contains(name);
+                                            let kept = page.scope.used.uses("XObject", name);
                                             let copied =
                                                 page.scope.forms.iter().any(|form| form.source.id == *id);
                                             if !kept && !copied {
@@ -9775,6 +10068,23 @@ impl DocumentEditor {
     pub(crate) fn staged_view(&self) -> Option<crate::host::staged_view::Laid> {
         (!self.modified_objects.is_empty())
             .then(|| self.source.staged.lay(self.modified_objects.shared()))
+    }
+
+    /// The catalog as the next save would read it.
+    fn staged_catalog(&self) -> Result<Object> {
+        let root = self.source.trailer().as_dict().and_then(|t| t.get("Root")?.as_reference());
+        match root.and_then(|root| self.modified_objects.get(&root.id)) {
+            Some(staged) => Ok(staged.clone()),
+            None => self.source.catalog(),
+        }
+    }
+
+    /// `value`, a reference followed as the next save would follow it.
+    fn staged_value(&self, value: &Object) -> Result<Object> {
+        match value {
+            Object::Reference(r) => self.staged_object(*r),
+            other => Ok(other.clone()),
+        }
     }
 
     /// The object `r` as the next save would read it.
@@ -12516,13 +12826,95 @@ impl DocumentEditor {
         Ok(annots + prog)
     }
 
+    /// The regions applied to source page `src`, and their padding.
+    fn redacted_regions(&self, src: usize) -> Option<(&crate::redaction::RegionSet, f32)> {
+        self.redacted_pages.get(&src).map(|page| (&page.regions, page.opts.edge_padding))
+    }
+
+    /// `error`, a refusal to redact the source page `src`, with the index of the
+    /// page as the caller counts it now.
+    fn refused_on(&self, src: usize, error: Error) -> Error {
+        let page = self
+            .page_order
+            .iter()
+            .position(|slot| slot.key() == PageKey::Source(src))
+            .unwrap_or(src);
+        match error {
+            Error::Unsupported(why) => Error::Unsupported(format!("page {page}: {why}")),
+            other => other,
+        }
+    }
+
     // ── pdf_manipulator patch: the annotations a redaction drops ──
     /// Every annotation id the queued redactions drop, across the redacted pages.
-    fn redacted_annotation_ids(&self) -> std::collections::HashSet<u32> {
-        self.redacted_pages
+    fn redacted_annotation_ids(&self) -> Result<std::collections::HashSet<u32>> {
+        let mut dropped: std::collections::HashSet<u32> = self
+            .redacted_pages
             .values()
             .flat_map(|page| page.dropped_annots.iter().copied())
-            .collect()
+            .collect();
+        if self.redacted_pages.values().any(|page| page.dropped_direct > 0) {
+            dropped.extend(self.fields_without_widgets(&dropped)?);
+        }
+        Ok(dropped)
+    }
+
+    /// The fields whose widget a redaction drops out of a page's annotation
+    /// array it was written into, and that have no other: a field may name such
+    /// a widget nowhere, so only the widget's `/Parent` says whose it is.
+    /// `dropped` holds the dropped widgets that are objects.
+    fn fields_without_widgets(&self, dropped: &std::collections::HashSet<u32>) -> Result<Vec<u32>> {
+        let _staged = self.staged_view();
+        let source = &self.source;
+        let parent_of = |widget: &Object| {
+            widget.as_dict().and_then(|dict| dict.get("Parent")).and_then(Object::as_reference)
+        };
+        let mut candidates: HashSet<u32> = HashSet::new();
+        let mut boxes: Vec<Object> = Vec::new();
+        let mut shown: HashSet<u32> = HashSet::new();
+        for slot in &self.page_order {
+            crate::cancel::poll()?;
+            let PageKey::Source(src) = slot.key() else { continue };
+            // A page or a list that cannot be read may show the field, or lose
+            // its widget: neither is taken for the other.
+            let page = source.load_object(source.get_page_ref(src)?)?;
+            let Some(annots) = page.as_dict().and_then(|page| page.get("Annots")) else { continue };
+            let annots = source.resolve_object(annots)?;
+            for annot in annots.as_array().into_iter().flatten() {
+                crate::cancel::poll()?;
+                let Some(dict) = annot.as_dict() else { continue };
+                let parent = parent_of(annot).map(|parent| parent.id);
+                let gone = self
+                    .redacted_pages
+                    .get(&src)
+                    .is_some_and(|page| self.annotation_meets(dict, &page.regions, &page.opts));
+                if gone {
+                    candidates.extend(parent);
+                    boxes.extend(dict.get("Rect").cloned());
+                } else {
+                    shown.extend(parent);
+                }
+            }
+        }
+        candidates.retain(|field| {
+            if shown.contains(field) {
+                return false;
+            }
+            let kids = source
+                .load_object(ObjectRef::new(*field, 0))
+                .ok()
+                .and_then(|field| field.as_dict()?.get("Kids").cloned())
+                .and_then(|kids| source.resolve_object(&kids).ok());
+            let gone = |kid: &Object| match kid {
+                Object::Reference(kid) => dropped.contains(&kid.id),
+                kid => kid
+                    .as_dict()
+                    .and_then(|kid| kid.get("Rect"))
+                    .is_some_and(|rect| boxes.contains(rect)),
+            };
+            kids.as_ref().and_then(Object::as_array).is_none_or(|kids| kids.iter().all(gone))
+        });
+        Ok(candidates.into_iter().collect())
     }
 
     /// The annotations of source page `src` that a redaction over `rs` drops:
@@ -12620,8 +13012,17 @@ impl DocumentEditor {
         rs: &crate::redaction::RegionSet,
         opts: &crate::redaction::RedactionOptions,
     ) -> bool {
-        let rect = dict
-            .get("Rect")
+        self.box_meets(dict.get("Rect"), rs, opts)
+    }
+
+    /// Whether the rectangle `value` meets a padded region or cannot be read.
+    fn box_meets(
+        &self,
+        value: Option<&Object>,
+        rs: &crate::redaction::RegionSet,
+        opts: &crate::redaction::RedactionOptions,
+    ) -> bool {
+        let rect = value
             .and_then(|rect| self.source.resolve_references(rect, 2).ok())
             .and_then(|rect| Self::rect_of(&rect));
         rect.is_none_or(|rect| {
@@ -12644,8 +13045,11 @@ impl DocumentEditor {
             if id.is_some_and(|id| !redacted.dropped_annots.contains(&id)) {
                 continue;
             }
-            let Ok(annotation) = self.source.resolve_object(entry) else { continue };
-            let Some(dict) = annotation.as_dict() else { continue };
+            // One that cannot be read still has its number, by which the
+            // structure tree may own it.
+            let annotation = self.source.resolve_object(entry).unwrap_or(Object::Null);
+            let none = HashMap::new();
+            let dict = annotation.as_dict().unwrap_or(&none);
             if id.is_some() || self.annotation_meets(dict, &redacted.regions, &redacted.opts) {
                 out.push(DroppedAnnotation { id, dict: dict.clone() });
             }
@@ -12766,7 +13170,9 @@ impl DocumentEditor {
         for src in pages {
             cancel.check()?;
             let rs = self.page_redaction_regions(src, &[])?;
-            let plan = self.plan_destruction(src, &rs, &opts, cancel)?;
+            let plan = self
+                .plan_destruction(src, &rs, &opts, cancel)
+                .map_err(|e| self.refused_on(src, e))?;
             if let Some(plan) = &plan {
                 self.refuse_redacting_moved_forms(src, &plan.page.scope)?;
             }
@@ -12863,7 +13269,9 @@ impl DocumentEditor {
         rs: &crate::redaction::RegionSet,
         opts: &crate::redaction::RedactionOptions,
     ) -> Result<crate::redaction::RedactionReport> {
-        let plan = self.plan_destruction(src, rs, opts, &crate::cancel::CancelCheck::none())?;
+        let plan = self
+            .plan_destruction(src, rs, opts, &crate::cancel::CancelCheck::none())
+            .map_err(|e| self.refused_on(src, e))?;
         Ok(self.record_destruction(src, plan))
     }
 
@@ -13025,10 +13433,11 @@ impl DocumentEditor {
         for r in rects {
             rs.push(RedactionRegion::from_rect(r[0], r[1], r[2], r[3], fill));
         }
-        let plan = self.plan_destruction(src, &rs, opts, cancel)?;
+        let plan =
+            self.plan_destruction(src, &rs, opts, cancel).map_err(|e| self.refused_on(src, e))?;
         if let Some(plan) = &plan {
-                self.refuse_redacting_moved_forms(src, &plan.page.scope)?;
-            }
+            self.refuse_redacting_moved_forms(src, &plan.page.scope)?;
+        }
         let mut report = self.record_destruction(src, plan);
         self.edit.record_edit();
         self.name_text_elsewhere(&mut report)?;
@@ -13045,6 +13454,7 @@ impl DocumentEditor {
         report.has_metadata = places.metadata;
         report.has_attachments = places.attachments;
         report.has_form_values = places.form_values;
+        report.has_hidden_pages = places.hidden_pages;
         Ok(())
     }
 
@@ -13087,6 +13497,123 @@ impl DocumentEditor {
     }
 
     // ── pdf_manipulator patch: sanitize strips every object and polls a cancel ──
+    /// The objects of `doc` that `sanitized` changes, as it leaves them, over
+    /// those a sanitize changed before.
+    fn sanitized_objects(
+        doc: &PdfDocument,
+        sanitized: Sanitized,
+        counts: &mut crate::redaction::SanitizeCounts,
+        cancel: &crate::cancel::CancelCheck,
+    ) -> Result<HashMap<u32, Object>> {
+        let opts = sanitized.options();
+        let mut out = HashMap::new();
+        cancel.each(doc.all_object_ids(), |id| {
+            let load = |id: u32| doc.load_object(ObjectRef { id, gen: 0 }).ok();
+            let Some(object) = load(id) else { return Ok(()) };
+            let clean = crate::host::sanitize_objects::sanitize_object(
+                &object,
+                &opts,
+                load,
+                &mut Vec::new(),
+                counts,
+            )?;
+            if let Some(clean) = clean.or_else(|| doc.staged.get(id)) {
+                out.insert(id, clean);
+            }
+            Ok(())
+        })?;
+        doc.clear_object_cache();
+        Ok(out)
+    }
+
+    /// Takes the metadata out of the image files staged since a sanitize that
+    /// strips it.
+    fn clean_staged_images(&mut self) -> Result<()> {
+        if !self.sanitized.is_some_and(|sanitized| sanitized.metadata) {
+            return Ok(());
+        }
+        let mut clean = Vec::new();
+        for (id, object) in self.modified_objects.iter() {
+            crate::cancel::poll()?;
+            let Object::Stream { dict, body } = object else { continue };
+            let resolve = |id| self.staged_object(ObjectRef { id, gen: 0 }).ok();
+            if let Some((dict, body)) =
+                crate::host::image_metadata::without_metadata(dict, body, &resolve)?
+            {
+                clean.push((*id, Object::Stream { dict, body }));
+            }
+        }
+        self.modified_objects.extend(clean);
+        Ok(())
+    }
+
+    // backport of upstream 0.3.81: a scripted XFA layer goes, and with it the
+    // form's second copy; the host refuses a form that is nothing else.
+    /// The catalog `catalog` with what `opts` strips of the form's `/XFA`
+    /// layer gone. The layer is a second form over the one the fields hold, so
+    /// one that runs what the switches name goes whole; its metadata packet goes alone. Beside the
+    /// catalog come the objects to stage; what was cut off goes to `roots`.
+    ///
+    /// # Errors
+    /// [`Error::Unsupported`] for a scripted form that has no fields beside
+    /// the layer: it would be left empty.
+    fn without_form_layer(
+        &self,
+        mut catalog: HashMap<String, Object>,
+        opts: &crate::redaction::RedactionOptions,
+        roots: &mut Vec<u32>,
+        counts: &mut crate::redaction::SanitizeCounts,
+    ) -> Result<(HashMap<String, Object>, Vec<(u32, Object)>)> {
+        use crate::host::sanitize_xfa::{reaches_out, runs_script, without_metadata};
+
+        let Some(entry) = catalog.get("AcroForm").cloned() else { return Ok((catalog, Vec::new())) };
+        let form_ref = entry.as_reference();
+        let load = |object: &Object| self.staged_value(object).ok();
+        let mut staged = Vec::new();
+        let Some(Object::Dictionary(mut form)) = load(&entry) else { return Ok((catalog, Vec::new())) };
+        let Some(xfa) = form.get("XFA").cloned() else { return Ok((catalog, Vec::new())) };
+        let scripted = opts.remove_javascript && runs_script(&xfa, &load);
+        if scripted || (opts.remove_external_actions && reaches_out(&xfa, &load)) {
+            let fields = form.get("Fields").and_then(|fields| load(fields));
+            if fields.as_ref().and_then(Object::as_array).is_none_or(|fields| fields.is_empty()) {
+                return Err(Error::Unsupported(
+                    "the form is XFA only: its fields and what they run are one, so taking that out \
+                     would leave no form. Convert it with convertXfaToAcroForm first, then sanitize \
+                     the result"
+                        .to_string(),
+                ));
+            }
+            form.remove("XFA");
+            catalog.remove("NeedsRendering");
+            if scripted {
+                counts.javascript += 1;
+            } else {
+                counts.external_actions += 1;
+            }
+            crate::redaction::sanitize::collect_ref_ids(&xfa, roots);
+        } else if opts.scrub_metadata {
+            let Some((layer, packets)) = without_metadata(&xfa, &load)? else {
+                return Ok((catalog, Vec::new()));
+            };
+            form.insert("XFA".to_string(), layer);
+            counts.metadata_streams += 1;
+            crate::redaction::sanitize::collect_ref_ids(&xfa, roots);
+            staged = packets;
+        } else {
+            return Ok((catalog, Vec::new()));
+        }
+        match form_ref {
+            Some(form_ref) => {
+                staged.push((form_ref.id, Object::Dictionary(form)));
+            },
+            None => {
+                catalog.insert("AcroForm".to_string(), Object::Dictionary(form));
+            },
+        }
+        Ok((catalog, staged))
+    }
+    // end backport
+
     /// [`Self::sanitize_document`] that stops with the cancelled error between
     /// two objects, leaving the editor as it was. Besides the catalog, every
     /// object of the document loses what `opts` strips: `/AA` and JavaScript
@@ -13096,6 +13623,28 @@ impl DocumentEditor {
         opts: crate::redaction::RedactionOptions,
         cancel: &crate::cancel::CancelCheck,
     ) -> Result<crate::redaction::RedactionReport> {
+        self.sanitize_document_counted(opts, cancel).map(|(report, _)| report)
+    }
+
+    /// [`Self::sanitize_document_cancellable`] that also says how much of each
+    /// kind it removed.
+    pub fn sanitize_document_counted(
+        &mut self,
+        opts: crate::redaction::RedactionOptions,
+        cancel: &crate::cancel::CancelCheck,
+    ) -> Result<(crate::redaction::RedactionReport, crate::redaction::SanitizeCounts)> {
+        self.undoable(|editor| editor.sanitize_all(opts, cancel))
+    }
+
+    /// The work of [`Self::sanitize_document_counted`], which undoes it when it
+    /// fails. What an undo does not give back (the files queued for the save and
+    /// the cleaned objects of a merged document) is changed after the last step
+    /// that can fail.
+    fn sanitize_all(
+        &mut self,
+        opts: crate::redaction::RedactionOptions,
+        cancel: &crate::cancel::CancelCheck,
+    ) -> Result<(crate::redaction::RedactionReport, crate::redaction::SanitizeCounts)> {
         // ── end pdf_manipulator patch ──
         use std::collections::{HashSet, VecDeque};
 
@@ -13123,24 +13672,55 @@ impl DocumentEditor {
             .ok_or_else(|| Error::InvalidPdf("Catalog is not a dictionary".to_string()))?
             .clone();
 
+        // ── pdf_manipulator patch: what the edits staged is what is scrubbed ──
+        let mut layer_roots = Vec::new();
+        let mut layer_counts = crate::redaction::SanitizeCounts::default();
+        let (mut catalog_dict, form_layer) =
+            self.without_form_layer(catalog_dict, &opts, &mut layer_roots, &mut layer_counts)?;
+        // The actions of the catalog are read as those of any other object: a
+        // jump to a page is no script.
+        let actions: Vec<(&str, Option<Object>)> = ["OpenAction", "AA"]
+            .map(|key| (key, catalog_dict.remove(key)))
+            .into();
+        let scripts = catalog_dict.get("Names").and_then(|names| self.staged_value(names).ok());
+        let scripts = scripts
+            .as_ref()
+            .and_then(Object::as_dict)
+            .and_then(|names| names.get("JavaScript"))
+            .filter(|_| opts.remove_javascript)
+            .map_or(0, |tree| {
+                crate::host::sanitize_objects::names_in_tree(tree, &|id| {
+                    self.staged_object(ObjectRef { id, gen: 0 }).ok()
+                })
+            });
         let scrub = crate::redaction::sanitize_catalog(&catalog_dict, &opts, |id| {
-            self.source.load_object(ObjectRef { id, gen: 0 }).ok()
+            self.staged_object(ObjectRef { id, gen: 0 }).ok()
         });
-        let mut counts = scrub.counts;
+        // ── end pdf_manipulator patch ──
+        let mut counts = crate::redaction::SanitizeCounts {
+            // Each script of the tree, and each file where it is held.
+            javascript: scripts + layer_counts.javascript,
+            embedded_files: 0,
+            metadata_streams: scrub.counts.metadata_streams + layer_counts.metadata_streams,
+            external_actions: layer_counts.external_actions,
+            ..scrub.counts
+        };
         let mut removed_roots = scrub.removed_roots.clone();
 
         // ── pdf_manipulator patch: every object is scrubbed, not only the catalog ──
         // Every other object, and the catalog's inline dictionaries, are
         // scrubbed before anything is staged, so a cancel leaves the editor
         // untouched.
-        let catalog_object = Object::Dictionary(scrub.catalog);
+        let mut catalog = scrub.catalog;
+        catalog.extend(actions.into_iter().filter_map(|(key, value)| Some((key.to_string(), value?))));
+        let catalog_object = Object::Dictionary(catalog);
         let catalog_object = crate::host::sanitize_objects::sanitize_object(
             &catalog_object,
             &opts,
-            |id| self.source.load_object(ObjectRef { id, gen: 0 }).ok(),
+            |id| self.staged_object(ObjectRef { id, gen: 0 }).ok(),
             &mut removed_roots,
             &mut counts,
-        )
+        )?
         .unwrap_or(catalog_object);
         let mut ids = self.source.all_object_ids();
         ids.extend(self.modified_objects.keys().copied());
@@ -13166,13 +13746,35 @@ impl DocumentEditor {
                         },
                         &mut removed_roots,
                         &mut counts,
-                    ) {
+                    )? {
                         staged.push((id, scrubbed));
                     }
                 }
                 Ok(())
             },
         )?;
+
+        removed_roots.extend(layer_roots);
+        for (id, object) in form_layer {
+            let clean = crate::host::sanitize_objects::sanitize_object(
+                &object,
+                &opts,
+                |id| self.staged_object(ObjectRef { id, gen: 0 }).ok(),
+                &mut removed_roots,
+                &mut counts,
+            )?;
+            staged.push((id, clean.unwrap_or(object)));
+        }
+        let sanitized = Sanitized::of(&opts);
+        let merged = self
+            .merged_sources
+            .iter()
+            .map(|source| Self::sanitized_objects(&source.doc, sanitized, &mut counts, cancel))
+            .collect::<Result<Vec<_>>>()?;
+        self.sanitized = Some(self.sanitized.unwrap_or_default().with(sanitized));
+        if opts.scrub_metadata && (info_root.is_some() || self.modified_info.is_some()) {
+            counts.metadata_streams += 1;
+        }
 
         // Stage the scrubbed catalog and the cleared /Info first so the
         // post-scrub reachability set reflects them.
@@ -13184,19 +13786,17 @@ impl DocumentEditor {
         }
 
         // ── pdf_manipulator patch: the same prune plan the save uses (#261) ──
-        let dropped_annots = self.redacted_annotation_ids();
-        let reachable = self.collect_reachable_ids(
-            &crate::host::page_prune::plan(
-                &self.source,
-                &self.modified_objects,
-                &self.page_order,
-                &dropped_annots,
-                !self.redacted_pages.is_empty(),
-            ),
-            None,
-            &HashMap::new(),
-            &crate::cancel::CancelCheck::none(),
-        );
+        let dropped_annots = self.redacted_annotation_ids()?;
+        let plan = crate::host::page_prune::plan_cancellable(
+            &self.source,
+            &self.modified_objects,
+            &self.page_order,
+            &dropped_annots,
+            !self.redacted_pages.is_empty(),
+            cancel,
+        )?;
+        let reachable = self.collect_reachable_ids(&plan, None, &HashMap::new(), cancel);
+        cancel.check()?;
         // ── end pdf_manipulator patch ──
 
         // Expand the catalog-derived roots → full subtree, excluding
@@ -13215,6 +13815,9 @@ impl DocumentEditor {
             };
         };
         while let Some(id) = queue.pop_front() {
+            // ── pdf_manipulator patch: a cancel stops the walk of what is dropped ──
+            cancel.check()?;
+            // ── end pdf_manipulator patch ──
             if id == 0 || reachable.contains(&id) || !to_drop.insert(id) {
                 continue;
             }
@@ -13248,14 +13851,24 @@ impl DocumentEditor {
             }
         }
 
+        // ── pdf_manipulator patch: nothing fails from here on ──
+        for (source, clean) in self.merged_sources.iter().zip(merged) {
+            source.doc.staged.lay_for_good(std::sync::Arc::new(clean));
+        }
+        if opts.remove_embedded_files {
+            counts.embedded_files += self.embedded_files.len();
+            self.embedded_files.clear();
+        }
+        // ── end pdf_manipulator patch ──
         self.redacted_orphan_ids.extend(to_drop.iter().copied());
         self.edit.record_edit();
 
-        Ok(crate::redaction::RedactionReport {
+        let report = crate::redaction::RedactionReport {
             annotations_removed: counts.total(),
             bytes_removed,
             ..crate::redaction::RedactionReport::default()
-        })
+        };
+        Ok((report, counts))
     }
 
     // ── pdf_manipulator patch: the queued marks are the page's redaction state ──
@@ -13311,57 +13924,71 @@ impl DocumentEditor {
     fn get_redaction_data(&mut self, page: usize) -> Result<Vec<RedactionData>> {
         use crate::annotation_types::AnnotationSubtype;
 
-        let annotations = self.source.get_annotations(page)?;
+        // ── pdf_manipulator patch: the marks are those the page has now, however it lists them ──
+        let _staged = self.staged_view();
+        let source = &self.source;
+        let object = source.load_object(source.get_page_ref(page)?)?;
+        let annots = match object.as_dict().and_then(|page| page.get("Annots")) {
+            Some(annots) => source.resolve_object(annots)?,
+            None => return Ok(Vec::new()),
+        };
         let mut redactions = Vec::new();
-
-        for annotation in annotations {
-            // ── pdf_manipulator patch: a cancel stops the annotations within one annotation ──
+        for entry in annots.as_array().into_iter().flatten() {
             crate::cancel::poll()?;
-            // ── end pdf_manipulator patch ──
-            // Only process Redact annotations
-            if annotation.subtype_enum != AnnotationSubtype::Redact {
+            // An entry no reader can load is no mark of any page.
+            let Ok(annotation) = source.resolve_object(entry) else { continue };
+            let Some(dict) = annotation.as_dict() else { continue };
+            let subtype = dict.get("Subtype").and_then(|name| source.resolve_object(name).ok());
+            let subtype = subtype.as_ref().and_then(Object::as_name);
+            if subtype.map(AnnotationSubtype::from_pdf_name) != Some(AnnotationSubtype::Redact) {
                 continue;
             }
-
-            // Get the redaction rectangle
-            let rect = match annotation.rect {
-                Some(r) => [r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32],
-                None => continue,
+            let numbers = |key: &str| -> Option<Vec<f32>> {
+                let array = source.resolve_references(dict.get(key)?, 2).ok()?;
+                let items = array.as_array()?.iter().map(|item| {
+                    let number = item.as_real().or_else(|| item.as_integer().map(|i| i as f64));
+                    number.map(|n| n as f32).filter(|n| n.is_finite())
+                });
+                items.collect()
             };
-
-            // Get interior color (IC entry) - the fill color for the redaction
-            // Default to black if not specified
-            let color = match &annotation.interior_color {
-                Some(color) if color.len() >= 3 => {
-                    [color[0] as f32, color[1] as f32, color[2] as f32]
-                },
-                _ => [0.0, 0.0, 0.0], // Default to black
+            // The first three of its colour, black when it states none.
+            let color = match numbers("IC").as_deref() {
+                Some(&[r, g, b, ..]) => [r, g, b],
+                _ => [0.0, 0.0, 0.0],
             };
-
-            // Also handle QuadPoints if present (multiple redaction areas)
-            if let Some(ref quad_points) = annotation.quad_points {
-                for quad in quad_points {
-                    // QuadPoints are 8 values: x1,y1,x2,y2,x3,y3,x4,y4
-                    // representing corners in a specific order
-                    // Convert to bounding box
-                    let xs = [quad[0], quad[2], quad[4], quad[6]];
-                    let ys = [quad[1], quad[3], quad[5], quad[7]];
-
-                    let min_x = xs.iter().cloned().fold(f64::INFINITY, f64::min) as f32;
-                    let max_x = xs.iter().cloned().fold(f64::NEG_INFINITY, f64::max) as f32;
-                    let min_y = ys.iter().cloned().fold(f64::INFINITY, f64::min) as f32;
-                    let max_y = ys.iter().cloned().fold(f64::NEG_INFINITY, f64::max) as f32;
-
-                    redactions.push(RedactionData {
-                        rect: [min_x, min_y, max_x, max_y],
-                        color,
-                    });
+            let bounds = |points: &[f32]| {
+                let along = |first: usize| points.iter().skip(first).step_by(2).copied();
+                [
+                    along(0).fold(f32::INFINITY, f32::min),
+                    along(1).fold(f32::INFINITY, f32::min),
+                    along(0).fold(f32::NEG_INFINITY, f32::max),
+                    along(1).fold(f32::NEG_INFINITY, f32::max),
+                ]
+            };
+            let quads = numbers("QuadPoints").unwrap_or_default();
+            let before = redactions.len();
+            for quad in quads.chunks_exact(8) {
+                redactions.push(RedactionData { rect: bounds(quad), color });
+            }
+            if redactions.len() == before {
+                match numbers("Rect").as_deref() {
+                    Some(rect @ [_, _, _, _]) => {
+                        redactions.push(RedactionData { rect: bounds(rect), color });
+                    },
+                    _ => {
+                        return Err(self.refused_on(
+                            page,
+                            Error::Unsupported(
+                                "a /Redact annotation has no place that can be read; refusing to \
+                                 apply the others as if it were not there"
+                                    .to_string(),
+                            ),
+                        ))
+                    },
                 }
-            } else {
-                // Just use the main Rect
-                redactions.push(RedactionData { rect, color });
             }
         }
+        // ── end pdf_manipulator patch ──
 
         Ok(redactions)
     }

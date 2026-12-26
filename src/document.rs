@@ -543,18 +543,14 @@ pub struct PdfDocument {
     /// `PdfDocument` both `Send` and `Sync`.
     source: Arc<Source>,
     // ── end pdf_manipulator patch ──
-    /// Serializes concurrent *cold* (uncached) object loads on a shared
-    /// handle. A single logical load makes many separate `reader` lock
-    /// scopes (header, /Length resolution, stream bytes, nested refs);
-    /// without this, two threads cold-loading on one shared `PdfDocument`
-    /// (e.g. the C# binding's single native handle calling `render_page_fit`
-    /// from multiple threads) interleave those scopes on the shared
-    /// `BufReader` and read each other's bytes, surfacing as a spurious
-    /// `[1000] invalid PDF structure or content stream`. Acquired only at
-    /// the top-level entry of `load_object` (recursion depth 0) with a
-    /// double-checked cache, so warm cache hits stay fully parallel
-    /// same-thread recursion never re-acquires (no self-deadlock). #507.
-    load_lock: Mutex<()>,
+    // ── pdf_manipulator patch: no lock is held across a load ──
+    // No load takes a lock of the document: a load calls loads (an indirect
+    // `/Length`, a compressed object's stream, the sweep below), and a lock
+    // held across them is one a thread can wait on against itself. What two
+    // loads share needs none: `Source::read_at` seeks and reads under the
+    // source's own lock, the caches take theirs for one lookup, and the cycle
+    // and depth guards are the thread's own.
+    // ── end pdf_manipulator patch ──
     /// PDF version (major, minor)
     version: (u8, u8),
     /// Cross-reference table mapping object IDs to byte offsets
@@ -687,7 +683,16 @@ pub struct PdfDocument {
     /// See `recover_from_object_streams`. Separate from the scanned offsets
     /// cache because the sweep is only triggered on free-entry misses that
     /// also failed the file-body scan — the common path never needs it.
-    objstm_recovery_done: Mutex<bool>,
+    // ── pdf_manipulator patch: the sweep is for a damaged table, runs once and is remembered ──
+    /// Each object the sweep found, by number: the object stream that holds
+    /// it and where that stream starts. `None` until the sweep has run.
+    swept: Mutex<Option<Arc<HashMap<u32, (u32, u64)>>>>,
+    /// The object stream `swept_object` read last, by where it starts, so a
+    /// run of misses reads it once. Released with `objstm_memo`.
+    swept_memo: Mutex<Option<(u64, Arc<HashMap<u32, Object>>)>>,
+    /// The sweeps run, for the proofs.
+    pub(crate) sweeps: AtomicUsize,
+    // ── end pdf_manipulator patch ──
     // ── pdf_manipulator patch: the last object stream decoded is kept for its next member ──
     /// The object stream the last compressed object was read from, decoded
     /// once so its other members cost a parse each and no inflate. One slot,
@@ -885,6 +890,28 @@ pub enum PageArea {
     /// Bottom region (Footer)
     Footer,
 }
+
+// ── pdf_manipulator patch: the sweep is for a damaged table, runs once and is remembered ──
+thread_local! {
+    /// Whether this thread is inside the sweep.
+    static SWEEPING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// This thread's place in the sweep, left when it drops.
+struct Sweeping;
+
+impl Sweeping {
+    fn enter() -> Option<Self> {
+        (!SWEEPING.with(|inside| inside.replace(true))).then_some(Sweeping)
+    }
+}
+
+impl Drop for Sweeping {
+    fn drop(&mut self) {
+        SWEEPING.with(|inside| inside.set(false));
+    }
+}
+// ── end pdf_manipulator patch ──
 
 // ── pdf_manipulator patch: the sweep for object streams is `scan::objstm_candidates` ──
 pub(crate) fn contains_objstm_marker(window: &[u8]) -> bool {
@@ -1288,7 +1315,6 @@ impl PdfDocument {
         let PdfDocument {
             // What the open read, which the job did not.
             source: _,
-            load_lock: _,
             version: _,
             xref: _,
             trailer: _,
@@ -1313,7 +1339,9 @@ impl PdfDocument {
             // A scan that could not read stores no offsets, and a rebuilt
             // file's pinned objects depend on the ones it stored.
             scanned_object_offsets: _,
-            objstm_recovery_done: _,
+            swept: _,
+            swept_memo: _,
+            sweeps: _,
             // Cleared by `clear_object_cache` below.
             object_cache: _,
             objstm_memo: _,
@@ -1591,7 +1619,6 @@ impl PdfDocument {
             // ── pdf_manipulator patch: the reader and the encryption handler live in the Source ──
             source: Arc::new(Source::new(reader, Arc::clone(&warnings))),
             // ── end pdf_manipulator patch ──
-            load_lock: Mutex::new(()),
             version,
             xref,
             trailer,
@@ -1631,7 +1658,9 @@ impl PdfDocument {
             object_loads: AtomicUsize::new(0),
             page_cache_populated: AtomicBool::new(false),
             scanned_object_offsets: Mutex::new(prepopulated_scan),
-            objstm_recovery_done: Mutex::new(false),
+            swept: Mutex::new(None),
+            swept_memo: Mutex::new(None),
+            sweeps: AtomicUsize::new(0),
             // ── pdf_manipulator patch: the last object stream decoded is kept for its next member ──
             objstm_memo: Mutex::new(None),
             objstm_inflations: AtomicUsize::new(0),
@@ -2722,6 +2751,12 @@ impl PdfDocument {
 
         let obj_ref = ObjectRef { id, gen: 0 };
 
+        // An object laid over the document wins over the cached source one.
+        if let Some(staged) = self.staged.get(id) {
+            push_refs(&staged, out);
+            return;
+        }
+
         // Try borrow from cache first — zero-clone hot path.
         {
             let cache = self.object_cache.lock_or_recover();
@@ -2884,117 +2919,94 @@ impl PdfDocument {
         }
     }
 
-    /// One-time sweep over every known object stream (`/Type /ObjStm`),
-    /// used to recover from xref tables that mis-mark compressed objects as
-    /// free.
-    ///
-    /// Some PDF producers emit an xref where a compressed object's slot is
-    /// type 0 (free) instead of type 2 (compressed → stream#). The object
-    /// is physically stored inside an `ObjStm`, but `scan_for_object` can't
-    /// find it because it has no standalone `N G obj` marker in the body.
-    ///
-    /// The recovery: iterate every uncompressed candidate, peek at the
-    /// dictionary, and for those that are `/Type /ObjStm`, parse the stream
-    /// and cache everything inside (overwriting any stale `Object::Null`
-    /// entries from earlier free-entry short-circuits).
-    ///
-    /// Runs at most once per document — guarded by `objstm_recovery_done`.
-    /// Cost is amortised across every recovered object.
-    fn recover_from_object_streams(&self) {
-        // ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
-        use crate::objstm::parse_object_stream;
-        // ── end pdf_manipulator patch ──
-
-        {
-            let done = self.objstm_recovery_done.lock_or_recover();
-            if *done {
-                return;
-            }
+    // ── pdf_manipulator patch: the sweep is for a damaged table, runs once and is remembered ──
+    /// Reads the object streams of the file, once, caching what they hold, and
+    /// answers where each object stands. `None` when this thread is inside the
+    /// sweep already: a stream it reads may name a `/Length` that is free.
+    fn recover_from_object_streams(&self) -> Result<Option<Arc<HashMap<u32, (u32, u64)>>>> {
+        if let Some(found) = self.swept.lock_or_recover().as_ref() {
+            return Ok(Some(Arc::clone(found)));
         }
-
+        let Some(_sweeping) = Sweeping::enter() else {
+            return Ok(None);
+        };
         log::debug!("Sweeping object streams to recover xref-flagged-free objects");
+        self.sweeps.fetch_add(1, Ordering::Relaxed);
 
-        // Find ObjStm candidates by raw pattern search in the file body.
-        //
-        // Why not iterate xref entries here: the xref is precisely what we
-        // don't trust in this recovery path — its offsets may be wrong
-        // its type tags may be lying about what each slot contains. A raw
-        // search for `N G obj ... /Type /ObjStm` finds every object stream
-        // the producer actually wrote, independent of how the xref
-        // describes them.
-        //
-        // Only flip `objstm_recovery_done` after we finish the scan+parse
-        // pass; a transient seek/read failure should leave the flag unset
-        // so a later retry can still attempt recovery.
-        // ── pdf_manipulator patch: file-level scans run in bounded windows ──
-        let candidates =
-            match crate::host::scan::objstm_candidates(&self.source, contains_objstm_marker) {
-                Ok(candidates) => candidates,
-                Err(_) => return,
-            };
-        // ── end pdf_manipulator patch ──
-
-        let mut objstms_found = 0usize;
-        let mut recovered = 0usize;
-        for (stream_obj_num, offset) in &candidates {
-            let stream_ref = ObjectRef::new(*stream_obj_num, 0);
-            let stream_obj = match self.load_uncompressed_object(stream_ref, *offset) {
-                Ok(obj) => obj,
-                Err(_) => continue,
-            };
-
-            let is_objstm = stream_obj
-                .as_dict()
-                .and_then(|d| d.get("Type"))
-                .and_then(|t| t.as_name())
-                .is_some_and(|n| n == "ObjStm");
-            if !is_objstm {
+        // The file is searched, not the table: the table is what is wrong.
+        let candidates = match crate::host::scan::objstm_candidates(&self.source, contains_objstm_marker) {
+            Ok(candidates) => candidates,
+            // A source that failed leaves the sweep for a later load to try.
+            Err(e) => return Err(e),
+        };
+        let mut found = HashMap::new();
+        for (stream_num, offset) in candidates {
+            crate::cancel::poll()?;
+            let Some(objects) = self.objects_of_the_stream(stream_num, offset) else {
                 continue;
-            }
-            objstms_found += 1;
-
-            // Parse the stream body. ISO 32000-2:2020 §7.6.3 says ObjStm
-            // shall NOT be individually encrypted, so skip decryption here
-            // — mirrors the default branch in `load_compressed_object`.
-            // ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
-            let objects_map = match parse_object_stream(&stream_obj) {
-            // ── end pdf_manipulator patch ──
-                Ok(m) => m,
-                Err(e) => {
-                    log::debug!(
-                        "Skipping ObjStm {} during recovery sweep (parse failed: {})",
-                        stream_obj_num,
-                        e
-                    );
-                    continue;
-                },
             };
-
             let mut cache = self.object_cache.lock_or_recover();
-            for (obj_num, object) in objects_map {
-                let cache_ref = ObjectRef::new(obj_num, 0);
-                // Only overwrite entries we'd otherwise have resolved to
-                // Null (the free-entry short-circuit caches Null). Never
-                // clobber a real object loaded through the normal path.
-                match cache.get(&cache_ref) {
-                    Some(Object::Null) | None => {
-                        cache.insert(cache_ref, object);
-                        recovered += 1;
-                    },
-                    _ => {},
+            for (number, object) in objects {
+                found.insert(number, (stream_num, offset));
+                let reference = ObjectRef::new(number, 0);
+                // A real object loaded the normal way is never replaced.
+                if matches!(cache.get(&reference), Some(Object::Null) | None) {
+                    cache.insert(reference, object);
                 }
             }
         }
-
-        log::debug!(
-            "Object-stream recovery sweep: {} candidate positions, {} ObjStms, {} objects cached",
-            candidates.len(),
-            objstms_found,
-            recovered
-        );
-
-        *self.objstm_recovery_done.lock_or_recover() = true;
+        crate::cancel::poll()?;
+        log::debug!("Object-stream sweep found {} objects", found.len());
+        let found = Arc::new(found);
+        *self.swept.lock_or_recover() = Some(Arc::clone(&found));
+        Ok(Some(found))
     }
+
+    /// The objects of the object stream `stream_num` at `offset`; `None` when
+    /// it is not one or cannot be read.
+    fn objects_of_the_stream(&self, stream_num: u32, offset: u64) -> Option<HashMap<u32, Object>> {
+        let stream = self.load_uncompressed_object(ObjectRef::new(stream_num, 0), offset).ok()?;
+        let kind = stream.as_dict().and_then(|d| d.get("Type")).and_then(|t| t.as_name());
+        if kind != Some("ObjStm") {
+            return None;
+        }
+        // ISO 32000-2 7.6.3: an object stream is not encrypted on its own.
+        crate::objstm::parse_object_stream(&stream)
+            .map_err(|e| log::debug!("Skipping ObjStm {} in the sweep: {}", stream_num, e))
+            .ok()
+    }
+
+    /// `obj_ref` from the object streams. `Some(Null)` inside the sweep: not
+    /// answered yet, so the caller remembers nothing.
+    fn compressed_in_a_stream(&self, obj_ref: ObjectRef) -> Result<Option<Object>> {
+        Ok(match self.recover_from_object_streams()? {
+            Some(found) => self.swept_object(obj_ref, &found),
+            None => Some(Object::Null),
+        })
+    }
+
+    /// What the sweep found for `obj_ref`, read again when the cache let it go.
+    fn swept_object(&self, obj_ref: ObjectRef, found: &HashMap<u32, (u32, u64)>) -> Option<Object> {
+        let &(stream_num, offset) = found.get(&obj_ref.id)?;
+        if let Some(object) = self.object_cache.lock_or_recover().get(&obj_ref) {
+            if !matches!(object, Object::Null) {
+                return Some(object.clone());
+            }
+        }
+        let held = self.swept_memo.lock_or_recover().clone();
+        let objects = match held {
+            Some((at, objects)) if at == offset => objects,
+            _ => {
+                let objects = Arc::new(self.objects_of_the_stream(stream_num, offset)?);
+                *self.swept_memo.lock_or_recover() = Some((offset, Arc::clone(&objects)));
+                objects
+            },
+        };
+        let object = objects.get(&obj_ref.id)?.clone();
+        self.object_cache.lock_or_recover().insert(obj_ref, object.clone());
+        Some(object)
+    }
+    // ── end pdf_manipulator patch ──
 
     /// Load an object by its reference.
     ///
@@ -3068,25 +3080,6 @@ impl PdfDocument {
             return Ok(cached);
         }
 
-        // Cold path (#507): serialize uncached loads across threads so a
-        // single logical load's many `reader` lock scopes are not
-        // interleaved by another thread's load on the shared `BufReader`.
-        // Acquire ONLY at the top-level entry (recursion depth 0); a
-        // recursive call from this same thread (nested-ref resolution)
-        // already holds the guard, so re-acquiring would self-deadlock —
-        // skip it. Held for the remainder of this top-level resolution.
-        let _load_guard = if RECURSION_DEPTH.with(|d| *d.borrow()) == 0 {
-            let guard = self.load_lock.lock_or_recover();
-            // Double-checked: another thread may have loaded and cached
-            // this object while we were blocked on the guard.
-            if let Some(cached) = self.object_cache.lock_or_recover().get(&obj_ref).cloned() {
-                return Ok(cached);
-            }
-            Some(guard)
-        } else {
-            None
-        };
-
         // Look up in xref table
         let entry = match self.xref.get(obj_ref.id) {
             Some(entry) => entry,
@@ -3128,6 +3121,13 @@ impl PdfDocument {
                         return result;
                     },
                     Err(_) => {
+                        // ── pdf_manipulator patch: a rebuild does not index what object streams hold ──
+                        if self.xref_repaired {
+                            if let Some(object) = self.compressed_in_a_stream(obj_ref)? {
+                                return Ok(object);
+                            }
+                        }
+                        // ── end pdf_manipulator patch ──
                         // PDF Spec §7.3.10: missing object reference "shall be treated as null"
                         log::warn!("Object {} gen {} not found (xref + file scan failed), treating as Null per §7.3.10", obj_ref.id, obj_ref.gen);
                         self.object_cache
@@ -3186,24 +3186,20 @@ impl PdfDocument {
                 return result;
             }
 
-            // Recovery path 2 — the object may be compressed inside a
-            // `/Type /ObjStm`. Real-world producers have been seen to
-            // mis-flag every compressed object's xref slot as free, so
-            // sweep the object streams once and recheck the cache.
-            self.recover_from_object_streams();
-            if let Some(obj) = self.object_cache.lock_or_recover().get(&obj_ref).cloned() {
-                if !matches!(obj, Object::Null) {
-                    log::debug!("Object {} recovered from object-stream sweep", obj_ref.id);
-                    return Ok(obj);
+            // ── pdf_manipulator patch: the sweep is for a damaged table, runs once and is remembered ──
+            // Recovery path 2: compressed in an object stream. Only a table that
+            // had to be rebuilt is doubted: a table that reads is believed, a
+            // free object of it is the null object (ISO 32000-1 7.3.10), and an
+            // object stream that still lists it holds what was deleted.
+            if self.xref_repaired {
+                if let Some(object) = self.compressed_in_a_stream(obj_ref)? {
+                    return Ok(object);
                 }
             }
+            // ── end pdf_manipulator patch ──
 
             // PDF Spec §7.3.10: free object treated as null
-            log::warn!(
-                "Free object {} gen {}, treating as Null per §7.3.10",
-                obj_ref.id,
-                obj_ref.gen
-            );
+            log::debug!("Free object {} gen {}, treating as Null per §7.3.10", obj_ref.id, obj_ref.gen);
             self.object_cache
                 .lock_or_recover()
                 .insert(obj_ref, Object::Null);
@@ -3473,9 +3469,6 @@ impl PdfDocument {
         if !entry.in_use || entry.entry_type != crate::xref::XRefEntryType::Uncompressed {
             return None;
         }
-        // The guard is the one `load_object` takes at depth 0; a load nested in
-        // this one (a stream's indirect `/Length`) then takes none.
-        let _load_guard = self.load_lock.lock_or_recover();
         RECURSION_DEPTH.with(|d| *d.borrow_mut() += 1);
         let mut facts = crate::host::file_facts::ObjectFacts::default();
         let object = self.load_uncompressed_object_impl::<crate::host::file_facts::Recording>(obj_ref, entry.offset, false, &mut facts);
@@ -4644,6 +4637,7 @@ impl PdfDocument {
     /// so an idle document holds no decoded stream.
     pub(crate) fn release_objstm_memo(&self) {
         *self.objstm_memo.lock_or_recover() = None;
+        *self.swept_memo.lock_or_recover() = None;
     }
 
     /// Object streams decoded since the document opened.
@@ -6106,7 +6100,7 @@ impl PdfDocument {
         // whose xref slots have been mis-flagged free. The sweep is a
         // one-shot, guarded by `objstm_recovery_done`, so this is cheap
         // if recovery already happened.
-        self.recover_from_object_streams();
+        let swept = self.recover_from_object_streams()?;
 
         // Collect all object numbers first to avoid borrow checker issues.
         // Sort for deterministic iteration order (HashMap iteration is
@@ -6117,6 +6111,7 @@ impl PdfDocument {
         for r in self.object_cache.lock_or_recover().keys() {
             obj_nums.push(r.id);
         }
+        obj_nums.extend(swept.iter().flat_map(|found| found.keys().copied()));
         obj_nums.sort_unstable();
         obj_nums.dedup();
 

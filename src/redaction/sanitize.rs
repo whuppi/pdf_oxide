@@ -31,12 +31,28 @@ pub struct SanitizeCounts {
     pub javascript: usize,
     /// `/Names/EmbeddedFiles` name-tree roots removed (0 or 1).
     pub embedded_files: usize,
+    // ── pdf_manipulator patch: a sanitize removes what each category names and nothing else ──
+    /// `/PieceInfo` entries.
+    pub application_data: usize,
+    /// Media annotations and the actions that play media.
+    pub multimedia: usize,
+    /// Actions that open a web or mail address.
+    pub web_links: usize,
+    /// Actions that open another file or a program, or send or read data.
+    pub external_actions: usize,
+    // ── end pdf_manipulator patch ──
 }
 
 impl SanitizeCounts {
     /// Total number of top-level constructs removed.
     pub fn total(&self) -> usize {
-        self.metadata_streams + self.javascript + self.embedded_files
+        self.metadata_streams
+            + self.javascript
+            + self.embedded_files
+            + self.application_data
+            + self.multimedia
+            + self.web_links
+            + self.external_actions
     }
 }
 
@@ -100,6 +116,8 @@ fn as_owned_dict(
 /// * `scrub_metadata`      → `/Metadata` (catalog XMP)
 /// * `remove_javascript`   → `/OpenAction`, `/AA`, `/Names/JavaScript`
 /// * `remove_embedded_files` → `/Names/EmbeddedFiles`
+/// * `remove_multimedia`     → `/Names/Renditions` and
+///   `/Names/AlternatePresentations`
 ///
 /// `/Names` is re-emitted inline with the scrubbed sub-entries removed;
 /// if it ends up empty it is dropped entirely. `resolve` dereferences an
@@ -135,7 +153,7 @@ pub fn sanitize_catalog(
     // container inline with the scrubbed entries gone.
     let want_js = opts.remove_javascript;
     let want_ef = opts.remove_embedded_files;
-    if (want_js || want_ef) && out.contains_key("Names") {
+    if (want_js || want_ef || opts.remove_multimedia) && out.contains_key("Names") {
         let names_obj = out.get("Names").cloned().expect("contains_key");
         if let Some(mut names) = as_owned_dict(&names_obj, &resolve, &mut roots) {
             if want_js {
@@ -150,6 +168,16 @@ pub fn sanitize_catalog(
                     counts.embedded_files += 1;
                 }
             }
+            // backport of upstream 0.3.81: the other trees that hold media
+            if opts.remove_multimedia {
+                for key in ["Renditions", "AlternatePresentations"] {
+                    if let Some(o) = names.remove(key) {
+                        collect_ref_ids(&o, &mut roots);
+                        counts.multimedia += 1;
+                    }
+                }
+            }
+            // end backport
             if names.is_empty() {
                 out.remove("Names");
             } else {
@@ -286,6 +314,7 @@ mod tests {
                 metadata_streams: 0,
                 javascript: 0,
                 embedded_files: 1,
+                ..SanitizeCounts::default()
             }
         );
         assert_eq!(scrub.counts.total(), 1);

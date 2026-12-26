@@ -100,27 +100,10 @@ impl PagePrune {
 /// since it is not a page of `doc`. With `redacted` the form's `/XFA` and the
 /// document's `/PieceInfo` go. A dropped annotation that is a widget
 /// leaves the field tree with its field, as a widget of a dropped page does.
-pub(crate) fn plan(
-    doc: &PdfDocument,
-    staged: &HashMap<u32, Object>,
-    page_order: &[PageSlot],
-    dropped_annots: &HashSet<u32>,
-    redacted: bool,
-) -> PagePrune {
-    plan_cancellable(
-        doc,
-        staged,
-        page_order,
-        dropped_annots,
-        redacted,
-        &crate::cancel::CancelCheck::none(),
-    )
-    .expect("a plan that cannot be cancelled succeeds")
-}
-
-/// [`plan`] that stops with the cancelled error once `cancel` reports
-/// cancelled, polled while the page tree is walked and before each kept page
-/// is reparented. The plan reads and changes nothing but itself.
+///
+/// It stops with the cancelled error once `cancel` reports cancelled, polled
+/// while the page tree is walked and before each kept page is reparented. The
+/// plan reads and changes nothing but itself.
 pub(crate) fn plan_cancellable(
     doc: &PdfDocument,
     staged: &HashMap<u32, Object>,
@@ -788,17 +771,37 @@ impl Planner<'_> {
             if p.redacted {
                 form.remove("XFA");
             }
-            let fields = form.get("Fields")?.clone();
             let mut visited = HashSet::new();
-            let new_fields = p.edit(&fields, |p, arr| {
-                let Object::Array(list) = arr else {
-                    return None;
-                };
-                let (kept, changed) = p.prune_field_list(&list, &mut visited);
-                changed.then_some(Object::Array(kept))
+            let new_fields = form.get("Fields").cloned().and_then(|fields| {
+                p.edit(&fields, |p, arr| {
+                    let Object::Array(list) = arr else {
+                        return None;
+                    };
+                    let (kept, changed) = p.prune_field_list(&list, &mut visited);
+                    changed.then_some(Object::Array(kept))
+                })
             });
-            let new_fields = new_fields?;
-            form.insert("Fields".to_string(), new_fields);
+            // The calculation order names the fields again.
+            let new_order = form.get("CO").cloned().and_then(|order| {
+                p.edit(&order, |p, arr| {
+                    let Object::Array(mut list) = arr else {
+                        return None;
+                    };
+                    let before = list.len();
+                    list.retain(|field| {
+                        !field.as_reference().is_some_and(|r| p.out.excluded.contains(&r.id))
+                    });
+                    (list.len() != before).then_some(Object::Array(list))
+                })
+            });
+            if new_fields.is_none() && new_order.is_none() {
+                return None;
+            }
+            for (key, new) in [("Fields", new_fields), ("CO", new_order)] {
+                if let Some(new) = new {
+                    form.insert(key.to_string(), new);
+                }
+            }
             Some(Object::Dictionary(form))
         });
         if new.is_some() {
@@ -841,6 +844,8 @@ impl Planner<'_> {
             if kids_changed {
                 changed = true;
                 if new_kids.is_empty() {
+                    // Other lists of the form may name it too.
+                    self.out.excluded.insert(r.id);
                     continue;
                 }
                 field.insert("Kids".to_string(), Object::Array(new_kids));

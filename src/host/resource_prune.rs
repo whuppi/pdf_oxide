@@ -76,7 +76,7 @@ type Dict = HashMap<String, Object>;
 
 /// The resource subdictionaries a rewrite prunes, in the order of the
 /// constants below.
-const KINDS: [&str; 7] =
+pub(crate) const KINDS: [&str; 7] =
     ["Font", "XObject", "ColorSpace", "ExtGState", "Pattern", "Shading", "Properties"];
 const FONT: usize = 0;
 const XOBJECT: usize = 1;
@@ -283,9 +283,9 @@ pub(crate) fn apply_to_dict(dict: &mut Dict, cuts: &[Cut]) {
 }
 
 /// The names one content resolves, by kind.
-#[derive(Default)]
-struct Names {
-    sets: [HashSet<String>; 7],
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Names {
+    pub(crate) sets: [HashSet<String>; 7],
 }
 
 /// A kept page of the document the save writes from.
@@ -293,6 +293,10 @@ pub(crate) struct ScopePage {
     pub id: u32,
     /// The save edits this page while writing: its resources stay whole.
     pub held: bool,
+    /// The save writes this page with resources of its own, cut to what its
+    /// own content names (a redacted page): it needs nothing of those the
+    /// document holds for it, and keeps none of them whole.
+    pub own_resources: bool,
 }
 
 /// One document a save writes objects from, in its own numbering.
@@ -315,14 +319,27 @@ pub(crate) struct Scope<'a, 'c> {
     pub writers: Option<Vec<u32>>,
     /// The font cut that reads the contents along with the prune.
     pub glyphs: Option<&'a mut Collector<'c>>,
+    /// Whether the resources a page inherits from the page tree are cut as
+    /// its own are. `pages` then lists every page the save writes.
+    pub inherited: bool,
 }
 
 /// Cuts the resource dictionaries of the pages of `scope` down: the cuts
 /// go into `scope.cuts`, keyed by id in the numbering of the scope's
 /// document.
 pub(crate) fn plan(scope: Scope<'_, '_>, cancel: &CancelCheck) -> Result<()> {
-    let Scope { doc, staged, overrides, cuts, excluded, pages, page_object, writers, glyphs } =
-        scope;
+    let Scope {
+        doc,
+        staged,
+        overrides,
+        cuts,
+        excluded,
+        pages,
+        page_object,
+        writers,
+        glyphs,
+        inherited,
+    } = scope;
     let mut pruner = Pruner {
         doc,
         staged,
@@ -346,14 +363,23 @@ pub(crate) fn plan(scope: Scope<'_, '_>, cancel: &CancelCheck) -> Result<()> {
         unnamed: HashSet::new(),
         poisoned: HashSet::new(),
         unioned: HashSet::new(),
+        inherited,
+        heirs: HashSet::new(),
     };
     let mut done = HashSet::new();
-    for ScopePage { id: page, held } in pages {
+    let kept: Vec<u32> = pages.iter().map(|page| page.id).collect();
+    for ScopePage { id: page, held, own_resources } in pages {
         cancel.check()?;
         if done.insert(page) {
-            pruner.page(page, held);
+            if own_resources {
+                pruner.leave(page);
+            }
+            pruner.page(page, held, own_resources);
             pruner.drain(cancel)?;
         }
+    }
+    if inherited {
+        pruner.cut_uninherited(&kept);
     }
     pruner.finish_unnamed(cancel)?;
     pruner.close_color_spaces();
@@ -405,6 +431,10 @@ struct Pruner<'a, 'c> {
     /// The dictionaries whose entries no name reached have been queued for
     /// the collector, and whether as poisoned.
     unioned: HashSet<(Slot, bool)>,
+    /// See [`Scope::inherited`].
+    inherited: bool,
+    /// The page tree nodes whose resources a page the walk read inherits.
+    heirs: HashSet<u32>,
 }
 
 impl Pruner<'_, '_> {
@@ -527,7 +557,8 @@ impl Pruner<'_, '_> {
         if !named {
             self.unnamed.insert(slot.clone());
         }
-        if !slot.path.is_empty() {
+        // What pages inherit is final only when the last of them is read.
+        if !slot.path.is_empty() && !(self.inherited && self.heirs.contains(&slot.owner)) {
             self.created.push(slot.clone());
         }
         let ctx = Rc::new(Ctx { slot: slot.clone(), subs });
@@ -661,12 +692,20 @@ impl Pruner<'_, '_> {
 
     /// Queues what a kept page paints: its contents against its resources,
     /// and each appearance stream with resources of its own.
-    fn page(&mut self, id: u32, held: bool) {
+    fn page(&mut self, id: u32, held: bool, own_resources: bool) {
         let Some(obj) = self.object(id) else { return };
         let Some(dict) = dict_of(&obj) else { return };
-        let own = dict.get("Resources").and_then(|value| self.context(id, value, true));
+        let own = match dict.get("Resources") {
+            Some(value) => self.context(id, value, !own_resources),
+            None if self.inherited && !own_resources => self.inherited_resources(id, true),
+            None => None,
+        };
         let glyphs = self.glyphs.is_some();
-        if held {
+        if own_resources {
+            if !glyphs {
+                return;
+            }
+        } else if held {
             if let Some(ctx) = &own {
                 self.pin(ctx);
             }
@@ -677,7 +716,7 @@ impl Pruner<'_, '_> {
         // The collector reads a page against the nearest resources it
         // inherits, which the prune never cuts.
         let ctx = match (&own, glyphs) {
-            (None, true) => self.inherited_resources(id),
+            (None, true) => self.inherited_resources(id, false),
             _ => own.clone(),
         };
         if held {
@@ -727,8 +766,9 @@ impl Pruner<'_, '_> {
     }
 
     /// The resources the nearest ancestor of `page` holds, when the page has
-    /// none of its own.
-    fn inherited_resources(&mut self, page: u32) -> Option<Rc<Ctx>> {
+    /// none of its own. With `named` they are cut as the page's own would be,
+    /// once every page is read, since other pages inherit them too.
+    fn inherited_resources(&mut self, page: u32, named: bool) -> Option<Rc<Ctx>> {
         let mut at = page;
         // ── pdf_manipulator patch: the page tree is walked by a loop, however deep ──
         let mut seen = std::collections::HashSet::new();
@@ -737,11 +777,59 @@ impl Pruner<'_, '_> {
             let obj = self.object(at)?;
             let dict = dict_of(&obj)?;
             if let Some(value) = dict.get("Resources") {
-                return self.context(at, value, false);
+                if named {
+                    self.heirs.insert(at);
+                }
+                return self.context(at, value, named);
             }
             at = dict.get("Parent")?.as_reference()?.id;
         }
         None
+    }
+
+    /// Notes what the page `id`, which the save writes with resources of its
+    /// own, points at: it does not resolve names there, so it is no stray
+    /// holder that would keep those dictionaries whole.
+    fn leave(&mut self, id: u32) {
+        let Some(obj) = self.object(id) else { return };
+        match dict_of(&obj).and_then(|dict| dict.get("Resources")) {
+            Some(Object::Reference(r)) => {
+                self.seen.entry(r.id).or_default().insert(id);
+            },
+            Some(Object::Dictionary(dict)) => {
+                for sub in KINDS.iter().filter_map(|key| dict.get(*key)?.as_reference()) {
+                    self.seen.entry(sub.id).or_default().insert(id);
+                }
+            },
+            _ => {},
+        }
+    }
+
+    /// Cuts the resources of each ancestor of the pages `kept` that no page
+    /// the save writes inherits.
+    fn cut_uninherited(&mut self, kept: &[u32]) {
+        let mut met = HashSet::new();
+        for &page in kept {
+            let mut at = page;
+            for _ in 0..MAX_NESTING {
+                let Some(obj) = self.object(at) else { break };
+                let Some(dict) = dict_of(&obj) else { break };
+                if at != page
+                    && met.insert(at)
+                    && dict.contains_key("Resources")
+                    && !self.heirs.contains(&at)
+                {
+                    self.cuts.entry(at).or_default().push(Cut::Remove { path: Path::resources() });
+                    if let Some(r) = dict.get("Resources").and_then(Object::as_reference) {
+                        self.seen.entry(r.id).or_default().insert(at);
+                    }
+                }
+                match dict.get("Parent").and_then(Object::as_reference) {
+                    Some(parent) => at = parent.id,
+                    None => break,
+                }
+            }
+        }
     }
 
     /// The content streams `value` (a page's `/Contents`) names, and
@@ -1495,6 +1583,185 @@ fn slot_of(owner: u32, value: &Object) -> Option<Slot> {
     }
 }
 
+impl Names {
+    /// Adds the names `op` uses.
+    pub(crate) fn record(&mut self, op: &Operator) {
+        record(op, &consumed_names(op), self);
+    }
+
+    /// Adds `name`, a property list.
+    pub(crate) fn add_properties(&mut self, name: &str) {
+        self.add(PROPERTIES, name);
+    }
+
+    /// Whether the subdictionary `key` of the resources needs its entry `name`.
+    pub(crate) fn uses(&self, key: &str, name: &str) -> bool {
+        KINDS.iter().position(|kind| *kind == key).is_some_and(|kind| self.sets[kind].contains(name))
+    }
+
+    /// The names of the XObjects.
+    pub(crate) fn xobjects(&self) -> &HashSet<String> {
+        &self.sets[XOBJECT]
+    }
+
+    fn add(&mut self, kind: usize, name: &str) {
+        if !self.sets[kind].contains(name) {
+            self.sets[kind].insert(name.to_string());
+        }
+    }
+}
+
+/// Reads the objects and the contents that [`complete`] follows.
+pub(crate) trait Drawn {
+    /// `value`, a reference followed.
+    fn resolve(&self, value: &Object) -> Result<Object>;
+    /// The operators of the content stream `id`.
+    fn operators(&self, id: ObjectRef) -> Result<Operators<Box<dyn Read>>>;
+}
+
+/// Adds to `names`, what a content resolves against `resources`, what the
+/// things it paints resolve there: a form, a pattern, a soft-mask group and a
+/// Type 3 glyph without resources of their own, each of `contents`, and a
+/// colour space or an image that names a colour space. The colour spaces a
+/// device space stands for are always used.
+pub(crate) fn complete(
+    names: &mut Names,
+    resources: &Dict,
+    mut contents: Vec<ObjectRef>,
+    source: &dyn Drawn,
+) -> Result<()> {
+    let mut subs: [Dict; 7] = Default::default();
+    for (kind, key) in KINDS.iter().enumerate() {
+        if let Some(value) = resources.get(*key) {
+            subs[kind] = source.resolve(value)?.as_dict().cloned().unwrap_or_default();
+        }
+    }
+    for name in ["DefaultGray", "DefaultRGB", "DefaultCMYK"] {
+        names.add(COLOR_SPACE, name);
+    }
+    let mut done = Names::default();
+    let mut read: HashSet<u32> = HashSet::new();
+    loop {
+        for content in contents.drain(..) {
+            crate::cancel::poll()?;
+            if read.insert(content.id) {
+                for op in source.operators(content)? {
+                    names.record(&op?);
+                }
+            }
+        }
+        let mut spaces: HashSet<String> = HashSet::new();
+        let mut fresh = false;
+        for kind in 0..KINDS.len() {
+            let new: Vec<String> =
+                names.sets[kind].difference(&done.sets[kind]).cloned().collect();
+            for name in new {
+                fresh = true;
+                if let Some(entry) = subs[kind].get(&name) {
+                    crate::cancel::poll()?;
+                    painted(kind, entry, source, &mut contents, &mut spaces)?;
+                }
+                done.sets[kind].insert(name);
+            }
+        }
+        for name in spaces {
+            if subs[COLOR_SPACE].contains_key(&name) {
+                names.add(COLOR_SPACE, &name);
+            }
+        }
+        if !fresh && contents.is_empty() {
+            return Ok(());
+        }
+    }
+}
+
+/// What the entry `entry` of kind `kind` resolves against the resources it was
+/// found in: contents without resources of their own, and colour space names.
+fn painted(
+    kind: usize,
+    entry: &Object,
+    source: &dyn Drawn,
+    contents: &mut Vec<ObjectRef>,
+    spaces: &mut HashSet<String>,
+) -> Result<()> {
+    if kind == PROPERTIES {
+        return Ok(());
+    }
+    let object = source.resolve(entry)?;
+    if kind == COLOR_SPACE {
+        push_names(&object, spaces);
+        return Ok(());
+    }
+    let Some(dict) = dict_of(&object) else { return Ok(()) };
+    let mut content = |value: &Object| -> Result<()> {
+        if let Object::Reference(r) = value {
+            if let Object::Stream { dict, .. } = source.resolve(value)? {
+                if !dict.contains_key("Resources") {
+                    contents.push(*r);
+                }
+            }
+        }
+        Ok(())
+    };
+    let mut glyphs = |font: &Object| -> Result<()> {
+        let font = source.resolve(font)?;
+        let Some(font) = dict_of(&font) else { return Ok(()) };
+        if font.get("Subtype").and_then(Object::as_name) != Some("Type3")
+            || font.contains_key("Resources")
+        {
+            return Ok(());
+        }
+        if let Some(procedures) = font.get("CharProcs") {
+            for procedure in source.resolve(procedures)?.as_dict().into_iter().flatten() {
+                content(procedure.1)?;
+            }
+        }
+        Ok(())
+    };
+    let mut space_of = |dict: &Dict| -> Result<()> {
+        for key in ["ColorSpace", "CS"] {
+            if let Some(space) = dict.get(key) {
+                push_names(&source.resolve(space)?, spaces);
+            }
+        }
+        Ok(())
+    };
+    match kind {
+        FONT => glyphs(entry)?,
+        EXT_G_STATE => {
+            if let Some(font) = dict.get("Font") {
+                if let Some(font) = source.resolve(font)?.as_array().and_then(|f| f.first()) {
+                    glyphs(font)?;
+                }
+            }
+            if let Some(mask) = dict.get("SMask") {
+                if let Some(group) = source.resolve(mask)?.as_dict().and_then(|m| m.get("G")) {
+                    content(group)?;
+                }
+            }
+        },
+        SHADING => space_of(dict)?,
+        PATTERN | XOBJECT => {
+            space_of(dict)?;
+            if let Some(group) = dict.get("Group") {
+                if let Some(group) = source.resolve(group)?.as_dict() {
+                    space_of(group)?;
+                }
+            }
+            if let Some(shading) = dict.get("Shading") {
+                if let Some(shading) = dict_of(&source.resolve(shading)?) {
+                    space_of(shading)?;
+                }
+            }
+            if dict.get("Subtype").and_then(Object::as_name) != Some("Image") {
+                content(entry)?;
+            }
+        },
+        _ => {},
+    }
+    Ok(())
+}
+
 /// Adds the names `op` used to `names`, by the kind of resource they name.
 fn record(op: &Operator, consumed: &[&str], names: &mut Names) {
     let kind = match op {
@@ -1510,7 +1777,9 @@ fn record(op: &Operator, consumed: &[&str], names: &mut Names) {
         Operator::Other { name, .. } if name == "DP" => PROPERTIES,
         _ => return,
     };
-    names.sets[kind].extend(consumed.iter().map(|name| (*name).to_string()));
+    for name in consumed {
+        names.add(kind, name);
+    }
 }
 
 fn dict_of(obj: &Object) -> Option<&Dict> {

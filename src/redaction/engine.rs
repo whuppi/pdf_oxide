@@ -15,13 +15,28 @@ use std::sync::{Arc, OnceLock};
 
 // ── pdf_manipulator patch: the font metrics the redaction pass reads ──
 
+/// The width of a code that a font's `/Widths` leaves out. A pass that takes a
+/// guess for it judges every later glyph of the string at the wrong place, so
+/// this is decided from the font's dictionary alone, never from what an
+/// extractor or a renderer takes for a font of that name.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum UnlistedWidth {
+    /// The descriptor's `/MissingWidth`.
+    Stated(f32),
+    /// The published metrics of the standard font this is: one of the fourteen
+    /// by its exact name, neither embedded nor with widths of its own.
+    Standard,
+    /// Nothing says it.
+    Unknown,
+}
+
 /// A font as the redaction pass places its glyphs.
 #[derive(Clone)]
 pub struct ShownFont {
     /// The font the text extractor reads.
     pub info: Arc<FontInfo>,
-    /// The descriptor's `/MissingWidth`, when it states one.
-    pub missing_width: Option<f32>,
+    /// Where the width of a code the font does not list comes from.
+    pub unlisted: UnlistedWidth,
     /// The glyph geometry of a Type 3 font.
     pub type3: Option<Type3Glyphs>,
     /// The width and the ink of each single-byte code, worked out when the
@@ -31,8 +46,8 @@ pub struct ShownFont {
 
 impl ShownFont {
     /// A font of the metrics `info`, with what the pass reads beside them.
-    pub fn new(info: FontInfo, missing_width: Option<f32>, type3: Option<Type3Glyphs>) -> Self {
-        Self { info: Arc::new(info), missing_width, type3, codes: OnceLock::new() }
+    pub fn new(info: FontInfo, unlisted: UnlistedWidth, type3: Option<Type3Glyphs>) -> Self {
+        Self { info: Arc::new(info), unlisted, type3, codes: OnceLock::new() }
     }
 
     /// The width the file states for `code`, and the ink of its glyph: `None`
@@ -53,7 +68,12 @@ impl ShownFont {
             Some(_) => None,
             None => self.info.glyph_band(code).ok(),
         };
-        (self.info.stated_width(code).or(self.missing_width), ink)
+        let width = self.info.listed_width(code).or_else(|| match self.unlisted {
+            UnlistedWidth::Stated(width) => Some(width),
+            UnlistedWidth::Standard => self.info.stated_width(code),
+            UnlistedWidth::Unknown => None,
+        });
+        (width, ink)
     }
 }
 
@@ -66,6 +86,10 @@ pub struct Type3Glyphs {
     pub font_box: Option<Rect>,
     /// By code, the box in glyph space the glyph's `d1` declares.
     pub code_boxes: HashMap<u8, Rect>,
+    /// The codes no box covers whose glyph paints nothing, such as a space.
+    pub blank: std::collections::HashSet<u8>,
+    /// The codes whose glyph states no box and draws what cannot be measured.
+    pub unmeasured: std::collections::HashSet<u8>,
 }
 
 impl Type3Glyphs {
@@ -74,7 +98,18 @@ impl Type3Glyphs {
     /// across it the font's box joins it, so a declared box that is too low
     /// hides no ink.
     fn glyph_box(&self, code: u32) -> Option<Rect> {
-        let own = u8::try_from(code).ok().and_then(|code| self.code_boxes.get(&code));
+        let byte = u8::try_from(code).ok();
+        if byte.is_some_and(|code| self.unmeasured.contains(&code)) {
+            return None;
+        }
+        let own = byte.and_then(|code| self.code_boxes.get(&code));
+        if own.is_none() && byte.is_some_and(|code| self.blank.contains(&code)) {
+            // No ink, so it goes or stays with the letters around it.
+            let band = self.code_boxes.values().fold((0.0f32, 0.0f32), |(low, high), b| {
+                (low.min(b.top()), high.max(b.bottom()))
+            });
+            return Some(Rect::from_points(0.0, band.0, 0.0, band.1));
+        }
         match (own, &self.font_box) {
             (Some(own), Some(font)) => Some(Rect::from_points(
                 own.left(),

@@ -362,15 +362,12 @@ fn rects_of(req: &Request<'_>) -> crate::error::Result<Vec<[f32; 4]>> {
 fn redaction_report(report: &dispatch::RedactionReportRow) -> Vec<u8> {
     let mut w = ResponseWriter::ok();
     w.put_i32("regions", report.regions as i32);
-    w.put_i32("glyphsRemoved", report.glyphs_removed as i32);
-    w.put_i32("imagesModified", report.images_modified as i32);
-    w.put_i32("imagesRemoved", report.images_removed as i32);
-    w.put_i32("pathsPruned", report.paths_pruned as i32);
-    w.put_i32("xobjectsSpecialized", report.xobjects_specialized as i32);
-    w.put_bool("hasBookmarks", report.has_bookmarks);
-    w.put_bool("hasMetadata", report.has_metadata);
-    w.put_bool("hasAttachments", report.has_attachments);
-    w.put_bool("hasFormValues", report.has_form_values);
+    w.put_i32("removedGlyphCount", report.glyphs_removed as i32);
+    w.put_i32("changedImageCount", report.images_modified as i32);
+    w.put_i32("removedImageCount", report.images_removed as i32);
+    w.put_i32("changedPathCount", report.paths_pruned as i32);
+    w.put_i32("copiedSharedObjectCount", report.xobjects_specialized as i32);
+    w.put_string_list("unredactedParts", &report.unredacted_parts);
     w.finish()
 }
 
@@ -541,14 +538,13 @@ fn do_editor_mutate(
             Ok(redaction_report(&report))
         }
         "sanitize" => {
-            dispatch::edit_sanitize(
-                editor,
-                req.get_bool("metadata").unwrap_or(true),
-                req.get_bool("javascript").unwrap_or(true),
-                req.get_bool("embeddedFiles").unwrap_or(false),
-                cancel,
-            )?;
-            ok_response()
+            let categories = req.get_string_list("categories").unwrap_or_default();
+            let counts = dispatch::edit_sanitize(editor, &categories, cancel)?;
+            let mut w = ResponseWriter::ok();
+            for category in categories {
+                w.put_i32(category, dispatch::sanitize_count(&counts, category) as i32);
+            }
+            Ok(w.finish())
         }
         "setMediaBox" => {
             let pages = match page_set_of(req, count) {
