@@ -105,7 +105,7 @@ pub fn extract_pages(
 /// reader looks for: a caller's face as large as a CJK one, made of a face we
 /// ship, so no test or probe needs a downloaded one. None for a name no face
 /// has.
-#[cfg(feature = "pdfa")]
+#[cfg(all(feature = "pdfa", feature = "rendering"))]
 pub fn padded_face(base_font: &str, bytes: usize) -> Option<Vec<u8>> {
     let face = crate::host::font_embed::standard_text_face(base_font)?;
     let tables = u16::from_be_bytes([face[4], face[5]]) as usize;

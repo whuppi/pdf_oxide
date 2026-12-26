@@ -1,5 +1,9 @@
 //! Integration tests for PDF/A compliance validation.
 
+// ── pdf_manipulator patch: the compliance module is behind pdfa ──
+#![cfg(feature = "pdfa")]
+// ── end pdf_manipulator patch ──
+
 use pdf_oxide::compliance::{PdfALevel, PdfAValidator, ValidationResult};
 use pdf_oxide::document::PdfDocument;
 use std::path::PathBuf;

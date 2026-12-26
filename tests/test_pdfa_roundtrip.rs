@@ -10,6 +10,10 @@
 //!
 //! Tests that require the `rendering` feature are gated with `#[cfg(feature = "rendering")]`.
 
+// ── pdf_manipulator patch: the compliance module is behind pdfa ──
+#![cfg(feature = "pdfa")]
+// ── end pdf_manipulator patch ──
+
 use pdf_oxide::compliance::{
     convert_to_pdf_a, validate_pdf_a, ActionType, ConversionConfig, ConversionResult, ErrorCode,
     PdfAConverter, PdfALevel, ValidationResult,
@@ -146,6 +150,9 @@ fn conversion_action_types(result: &ConversionResult) -> Vec<ActionType> {
 // XMP / PDF/A identification roundtrip
 // ---------------------------------------------------------------------------
 
+// ── pdf_manipulator patch: the bundled faces come with rendering ──
+#[cfg(feature = "rendering")]
+// ── end pdf_manipulator patch ──
 #[test]
 fn test_xmp_errors_cleared_after_convert() {
     let bytes = build_plain_pdf();
@@ -175,6 +182,9 @@ fn test_xmp_errors_cleared_after_convert() {
     );
 }
 
+// ── pdf_manipulator patch: the bundled faces come with rendering ──
+#[cfg(feature = "rendering")]
+// ── end pdf_manipulator patch ──
 #[test]
 fn test_xmp_action_recorded_on_conversion() {
     let bytes = build_plain_pdf();
@@ -194,6 +204,9 @@ fn test_xmp_action_recorded_on_conversion() {
 // OutputIntents roundtrip
 // ---------------------------------------------------------------------------
 
+// ── pdf_manipulator patch: the bundled faces come with rendering ──
+#[cfg(feature = "rendering")]
+// ── end pdf_manipulator patch ──
 #[test]
 fn test_output_intent_error_cleared_after_convert() {
     let bytes = build_plain_pdf();
@@ -227,6 +240,9 @@ fn test_output_intent_error_cleared_after_convert() {
     );
 }
 
+// ── pdf_manipulator patch: the bundled faces come with rendering ──
+#[cfg(feature = "rendering")]
+// ── end pdf_manipulator patch ──
 #[test]
 fn test_output_intent_action_recorded() {
     let bytes = build_plain_pdf();
@@ -712,6 +728,9 @@ fn test_converted_multipage_pdf_is_reparseable() {
 // All B-level fixable errors must clear (no new unfixable errors introduced)
 // ---------------------------------------------------------------------------
 
+// ── pdf_manipulator patch: the bundled faces come with rendering ──
+#[cfg(feature = "rendering")]
+// ── end pdf_manipulator patch ──
 #[test]
 fn test_fixable_errors_cleared_for_all_b_levels() {
     // These are the errors that the converter can always fix regardless of
@@ -746,6 +765,9 @@ fn test_fixable_errors_cleared_for_all_b_levels() {
 // XMP part/conformance correctness per level
 // ---------------------------------------------------------------------------
 
+// ── pdf_manipulator patch: the bundled faces come with rendering ──
+#[cfg(feature = "rendering")]
+// ── end pdf_manipulator patch ──
 #[test]
 fn test_xmp_part_and_conformance_per_level() {
     // ── pdf_manipulator patch: the rules of PDF/A-1 are not covered, so its conversion does nothing ──

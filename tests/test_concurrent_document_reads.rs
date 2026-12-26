@@ -15,6 +15,10 @@
 #![allow(clippy::missing_safety_doc)]
 #![allow(unused_unsafe)]
 
+// ── pdf_manipulator patch: the C FFI is behind public-api ──
+#![cfg(feature = "public-api")]
+// ── end pdf_manipulator patch ──
+
 use pdf_oxide::ffi::*;
 use std::ffi::CString;
 
