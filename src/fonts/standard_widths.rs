@@ -231,6 +231,12 @@ static ABOVE_ASCII: [(char, [u16; 6]); 222] = [
     ('\u{FB02}', [500, 611, 556, 556, 500, 556]), // fl
 ];
 
+// ── pdf_manipulator patch: what the metric proofs read ──
+pub(crate) fn above_ascii_letters() -> &'static [(char, [u16; 6])] {
+    &ABOVE_ASCII
+}
+// ── end pdf_manipulator patch ──
+
 /// The advance of `c`, above ASCII, in the standard text font `name`, in
 /// thousandths of an em.
 pub(crate) fn above_ascii(name: &str, c: char) -> Option<f32> {
@@ -246,34 +252,4 @@ pub(crate) fn above_ascii(name: &str, c: char) -> Option<f32> {
     };
     let at = ABOVE_ASCII.binary_search_by_key(&c, |(c, _)| *c).ok()?;
     Some(f32::from(ABOVE_ASCII[at].1[column]))
-}
-
-#[cfg(all(test, feature = "rendering"))]
-mod tests {
-    use super::*;
-
-    /// The bundled faces have the advances of the fonts they stand in for, so
-    /// they prove the letters of the table, to a unit of rounding.
-    #[test]
-    fn the_bundled_faces_advance_as_the_table_says() {
-        assert!(ABOVE_ASCII.windows(2).all(|pair| pair[0].0 < pair[1].0));
-        for name in [
-            "Helvetica",
-            "Helvetica-Bold",
-            "Times-Roman",
-            "Times-Bold",
-            "Times-Italic",
-            "Times-BoldItalic",
-        ] {
-            let program = crate::host::font_embed::standard_text_face(name).unwrap();
-            let face = ttf_parser::Face::parse(&program, 0).unwrap();
-            let em = f32::from(face.units_per_em());
-            for c in ('\u{00C0}'..='\u{00FF}').filter(|c| c.is_alphabetic()) {
-                let advance = face.glyph_index(c).and_then(|glyph| face.glyph_hor_advance(glyph)).unwrap();
-                let got = f32::from(advance) * 1000.0 / em;
-                let want = above_ascii(name, c).unwrap();
-                assert!((got - want).abs() <= 1.0, "{name} {c}: {got}, not {want}");
-            }
-        }
-    }
 }
