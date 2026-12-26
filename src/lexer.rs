@@ -412,7 +412,11 @@ pub fn decode_name_bytes(raw: &[u8]) -> String {
     // decode.
     if !raw.contains(&b'#') {
         if let Ok(text) = std::str::from_utf8(raw) {
-            return text.to_owned();
+            // ── pdf_manipulator patch: a PDF name keeps its bytes ──
+            if !text.contains(stands_for_a_byte) {
+                return text.to_owned();
+            }
+            // ── end pdf_manipulator patch ──
         }
     }
     let mut bytes = Vec::with_capacity(raw.len());
@@ -436,13 +440,33 @@ pub fn decode_name_bytes(raw: &[u8]) -> String {
     }
     let mut out = String::with_capacity(bytes.len());
     for chunk in bytes.utf8_chunks() {
-        out.push_str(chunk.valid());
+        // ── pdf_manipulator patch: a PDF name keeps its bytes ──
+        // A character of the file that is one of the stand-ins would read as
+        // the byte it stands for, so its own bytes are kept one by one.
+        for c in chunk.valid().chars() {
+            if stands_for_a_byte(c) {
+                let mut utf8 = [0; 4];
+                for b in c.encode_utf8(&mut utf8).bytes() {
+                    out.push(char::from_u32(NAME_BYTE_BASE + b as u32).expect("plane 15 private use"));
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        // ── end pdf_manipulator patch ──
         for &b in chunk.invalid() {
             out.push(char::from_u32(NAME_BYTE_BASE + b as u32).expect("plane 15 private use"));
         }
     }
     out
 }
+
+// ── pdf_manipulator patch: a PDF name keeps its bytes ──
+/// Whether [`name_to_bytes`] writes `c` as the one byte it stands for.
+fn stands_for_a_byte(c: char) -> bool {
+    (NAME_BYTE_BASE + 0x80..=NAME_BYTE_BASE + 0xFF).contains(&u32::from(c))
+}
+// ── end pdf_manipulator patch ──
 
 /// The name `name` as a token, `/` and its bytes (see [`name_to_bytes`]),
 /// the one writer of names: every byte that is not a regular character — a

@@ -312,6 +312,28 @@ fn test_parse_empty_hex_string() {
 // Name Tests
 // ========================================================================
 
+// ── pdf_manipulator patch: a PDF name keeps its bytes ──
+/// No two names of different bytes read alike, the characters that stand in
+/// for single bytes included, and each writes back as its own bytes.
+#[test]
+fn test_a_name_that_spells_a_stand_in_is_not_the_byte_it_stands_for() {
+    let mut names: Vec<Vec<u8>> = (0x80u8..=0xFF).map(|b| vec![b'N', b]).collect();
+    for c in ['\u{F0080}', '\u{F00FF}', '\u{F0041}', '\u{F0100}', 'é'] {
+        names.push(format!("N{c}").into_bytes());
+    }
+    let mut seen = std::collections::HashMap::new();
+    for raw in names {
+        let escaped: String = raw.iter().map(|b| format!("#{b:02X}")).collect();
+        let name = decode_name_bytes(&raw);
+        assert_eq!(decode_name_bytes(escaped.as_bytes()), name, "{raw:?} written both ways");
+        assert_eq!(name_to_bytes(&name), raw);
+        if let Some(other) = seen.insert(name, raw.clone()) {
+            panic!("{raw:?} and {other:?} read as one name");
+        }
+    }
+}
+// ── end pdf_manipulator patch ──
+
 #[test]
 fn test_parse_name() {
     let result = token(b"/Type");
