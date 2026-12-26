@@ -15,8 +15,11 @@
 //!
 // ── pdf_manipulator patch: a freed page is not a page ──
 //! The table written here has 21-byte entries, which PDFium, qpdf and Poppler
-//! all reject, reading both pages from the file: these tests follow them. A
-//! table of 20-byte entries is believed, and there the freed page is no page.
+//! all reject, reading both pages from the file. This engine reads page 2 for
+//! what its entry says: it holds the exact place and the generation of the
+//! page's own header, in a file of one revision, so only the free mark is
+//! wrong. Any other free entry is null, and a table of 20-byte entries is
+//! believed whatever its free entries hold: there the page is no page.
 // ── end pdf_manipulator patch ──
 //!
 //! These tests synthesise a 2-page PDF, flip the xref entry for page 2 to

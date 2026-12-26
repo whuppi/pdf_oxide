@@ -465,10 +465,134 @@ fn a_freed_page_of_a_table_that_reads_is_not_a_page() {
 }
 
 /// No Dart battery reads one object by its number. PDFium, qpdf and Poppler
-/// reject a table of 21-byte entries and show both pages.
+/// reject a table of 21-byte entries and show both pages. The free entry holds
+/// the place and the generation of the page's own header, in a file of one
+/// revision, so only its mark is wrong.
 #[test]
 fn a_table_of_long_entries_is_not_believed_about_a_free_page() {
     let doc = PdfDocument::from_bytes(two_pages(4, false, " \r\n")).expect("opens");
     assert_eq!(widths(&doc), [10, 20]);
     assert!(!doc.is_free_entry(4) && !doc.xref_repaired());
+}
+
+/// How the other readers end a table's entry, and the 21-byte way they reject.
+const SHORT: &str = " \n";
+const LONG: &str = " \r\n";
+
+/// A one-page file whose catalog and page name object 4, a dictionary with a
+/// note. Its table ends each entry in `eol` and writes `row` for object 4, given
+/// where its header starts. `update` is what a second revision's table says, if
+/// there is one.
+fn with_note(eol: &str, row: impl Fn(usize) -> String, update: Option<&str>) -> Vec<u8> {
+    let bodies = [
+        "<< /Type /Catalog /Pages 2 0 R /Named 4 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Named 4 0 R >>",
+        "<< /Note (Secret) >>",
+    ];
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut rows = format!("0000000000 65535 f{eol}");
+    for (i, body) in bodies.iter().enumerate() {
+        let at = pdf.len();
+        rows += &if i == 3 { row(at) } else { format!("{at:010} 00000 n") };
+        rows += eol;
+        pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+    }
+    let first = pdf.len();
+    pdf.extend_from_slice(
+        format!("xref\n0 5\n{rows}trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{first}\n%%EOF\n").as_bytes(),
+    );
+    if let Some(section) = update {
+        let second = pdf.len();
+        pdf.extend_from_slice(
+            format!("xref\n{section}trailer\n<< /Size 5 /Root 1 0 R /Prev {first} >>\nstartxref\n{second}\n%%EOF\n")
+                .as_bytes(),
+        );
+    }
+    pdf
+}
+
+/// The objects of a file that hold the note, each read decoded.
+fn holding_the_note(pdf: Vec<u8>) -> Vec<u32> {
+    let doc = PdfDocument::from_bytes(pdf).expect("reopens");
+    (1..60)
+        .filter(|&id| {
+            let object = load(&doc, id);
+            let note = object.as_dict().and_then(|d| d.get("Note")?.as_string().map(<[u8]>::to_vec));
+            note.as_deref() == Some(b"Secret")
+        })
+        .collect()
+}
+
+/// What object 4 of `pdf` loads as, and every file made of `pdf` that holds
+/// the note: a save that keeps what is reached, one that keeps everything, the
+/// pages taken out, and the pages merged into a file of its own.
+fn where_the_note_is(pdf: &[u8]) -> (bool, Vec<&'static str>) {
+    let editor = |bytes: &[u8]| DocumentEditor::from_bytes(bytes.to_vec()).expect("opens");
+    let loaded = load(&PdfDocument::from_bytes(pdf.to_vec()).expect("opens"), 4) != Object::Null;
+    let collected = SaveOptions { garbage_collect: true, ..Default::default() };
+    let everything = SaveOptions { garbage_collect: false, ..Default::default() };
+    let mut merged = editor(&with_note(SHORT, |_| "0000000000 00001 f".to_string(), None));
+    merged.merge_from_bytes(pdf).expect("merges");
+    let made = [
+        ("save", editor(pdf).save_to_bytes().expect("saves")),
+        ("collected save", editor(pdf).save_to_bytes_with_options(collected).expect("saves")),
+        ("whole save", editor(pdf).save_to_bytes_with_options(everything).expect("saves")),
+        ("extraction", editor(pdf).extract_pages_to_bytes(&[0]).expect("extracts")),
+        ("merge", merged.save_to_bytes().expect("saves")),
+    ];
+    let holds = made.into_iter().filter(|(_, pdf)| !holding_the_note(pdf.clone()).is_empty());
+    (loaded, holds.map(|(name, _)| name).collect())
+}
+
+/// No Dart battery reads one object by its number, or tells a 20-byte entry
+/// from a 21-byte one in what it gets back.
+#[test]
+fn an_object_an_update_deleted_reaches_nothing_made_of_the_file() {
+    for eol in [SHORT, LONG] {
+        let section = format!("0 1\n0000000004 65535 f{eol}4 1\n0000000000 00001 f{eol}");
+        let before = with_note(eol, |at| format!("{at:010} 00000 n"), None);
+        assert_eq!(holding_the_note(before.clone()), [4], "the first revision has it");
+        let everywhere = vec!["save", "collected save", "whole save", "extraction", "merge"];
+        assert_eq!(where_the_note_is(&before), (true, everywhere), "and so has all that is made of it");
+        let pdf = with_note(eol, |at| format!("{at:010} 00000 n"), Some(&section));
+        assert_eq!(where_the_note_is(&pdf), (false, vec![]), "entries end in {eol:?}");
+    }
+}
+
+/// No Dart battery reads one object by its number.
+#[test]
+fn a_free_entry_with_no_place_is_null_whatever_its_length() {
+    for eol in [SHORT, LONG] {
+        let pdf = with_note(eol, |_| "0000000000 00001 f".to_string(), None);
+        assert_eq!(where_the_note_is(&pdf), (false, vec![]), "entries end in {eol:?}");
+    }
+}
+
+/// No Dart battery reads one object by its number. A genuine free entry holds
+/// the number of the next free object, here one that is also where object 1
+/// starts; and one that holds its own object's place under another generation
+/// is not that object's.
+#[test]
+fn a_long_free_entry_that_is_not_its_own_objects_is_null() {
+    for (what, row) in [("object 1's place", "0000000009 00001 f"), ("and its generation", "0000000009 00000 f")] {
+        let pdf = with_note(LONG, |_| row.to_string(), None);
+        assert_eq!(where_the_note_is(&pdf), (false, vec![]), "{what}");
+    }
+    let pdf = with_note(LONG, |at| format!("{at:010} 00001 f"), None);
+    assert_eq!(where_the_note_is(&pdf), (false, vec![]), "another generation");
+}
+
+/// No Dart battery reads one object by its number. The update here changes
+/// nothing of object 4, but in a file that was updated a free object may be a
+/// deleted one.
+#[test]
+fn a_long_free_entry_at_its_own_header_is_null_in_an_updated_file() {
+    let own = |at: usize| format!("{at:010} 00000 f");
+    let section = format!("0 1\n0000000000 65535 f{LONG}");
+    let pdf = with_note(LONG, own, Some(&section));
+    assert_eq!(where_the_note_is(&pdf), (false, vec![]));
+    // The same entry in the file's only table is the object's.
+    let (loaded, made) = where_the_note_is(&with_note(LONG, own, None));
+    assert!(loaded && made.contains(&"save"), "{made:?}");
 }
