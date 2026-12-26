@@ -196,7 +196,9 @@ pub(crate) fn decompression_limit() -> u64 {
 
 /// The error a filter returns when its output reaches `limit`.
 pub(crate) fn limit_reached(filter: &str, limit: u64) -> Error {
-    Error::Decode(format!(
+    // ── pdf_manipulator patch: a stream expands to no more than the limit ──
+    Error::ResourceLimit(format!(
+        // ── end pdf_manipulator patch ──
         "{filter} output reached the {} MB safety limit; stream may be a \
          decompression bomb or an unusually large image",
         limit / (1024 * 1024)
@@ -269,7 +271,9 @@ fn looks_like_real_stream(output: &[u8]) -> bool {
 #[inline]
 fn check_limit(output: &[u8], limit: u64) -> Result<()> {
     if output.len() as u64 >= limit {
-        return Err(Error::Decode(format!(
+        // ── pdf_manipulator patch: a stream expands to no more than the limit ──
+        return Err(Error::ResourceLimit(format!(
+            // ── end pdf_manipulator patch ──
             "FlateDecode output reached the {} MB safety limit; \
              stream may be a flate bomb or an unusually large image",
             limit / (1024 * 1024)

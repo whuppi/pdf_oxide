@@ -168,21 +168,100 @@ fn every_filter_reads_a_sound_stream_as_its_whole_decoder_does() {
     }
 }
 
-/// A sound stream is decoded once, by the reader: its whole decoder, which
-/// would hold all of it, never runs.
+/// A sound stream of any size is read in pieces: opened once, and never read
+/// further ahead of what it has served than the reader's window. Sending it
+/// through a whole decoder, here or by way of a recovery, reads it to its end
+/// before the first byte comes out.
 #[test]
-fn a_sound_stream_is_opened_once() {
-    for filter in FILTERS {
-        let input = encode(filter, &sample(300_000));
-        let opened = Cell::new(0);
-        let mut reader = chain(&filters(&[filter]), &[], || {
+fn a_large_sound_stream_is_never_held() {
+    /// The encoded bytes behind `PROBE` decoded ones, for the encodings that
+    /// write two bytes a byte, and what a decoder asks for ahead.
+    const WINDOW: usize = 4 * PROBE as usize;
+    let data = sample(4_000_000);
+    let armoured = encode("ASCII85Decode", &encode("FlateDecode", &data));
+    let mut rows = data.clone();
+    rows.chunks_mut(1001).for_each(|row| row[0] = 2);
+    let mut cases: Vec<(String, Filters, Vec<u8>)> = FILTERS
+        .iter()
+        .map(|filter| (filter.to_string(), filters(&[filter]), encode(filter, &data)))
+        .collect();
+    cases.push(("a chain".to_string(), filters(&["ASCII85Decode", "FlateDecode"]), armoured));
+    cases.push((
+        "predicted rows".to_string(),
+        predicted("FlateDecode", 15, 1000, 1, 8),
+        encode("FlateDecode", &rows),
+    ));
+    for (what, chain_of, input) in cases {
+        let (opened, taken) = (Cell::new(0), Cell::new(0));
+        struct Counted<'a>(&'a [u8], &'a Cell<usize>);
+        impl Read for Counted<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.0.read(buf)?;
+                self.1.set(self.1.get() + n);
+                Ok(n)
+            }
+        }
+        assert!(input.len() > 4 * WINDOW, "{what}: {} encoded bytes prove nothing", input.len());
+        let mut reader = chain(&chain_of, &[], || {
             opened.set(opened.get() + 1);
-            Ok(Box::new(&input[..]))
+            Ok(Box::new(Counted(&input, &taken)))
         })
         .expect("a reader");
-        io::copy(&mut reader, &mut io::sink()).expect(filter);
+        let mut piece = [0; 4096];
+        let mut served = 0;
+        // Each filter's encoding is even enough for the share read to follow
+        // the share served.
+        let total = whole(&input, &chain_of, &[]).0.expect("sound").len();
+        loop {
+            let n = reader.read(&mut piece).expect("sound");
+            if n == 0 {
+                break;
+            }
+            served += n;
+            let due = (input.len() as f64 * served as f64 / total as f64) as usize;
+            assert!(taken.get() < due + WINDOW, "{what}: {} read for {served} served", taken.get());
+        }
         drop(reader);
-        assert_eq!(opened.get(), 1, "{filter}");
+        assert_eq!((served, opened.get()), (total, 1), "{what}");
+    }
+}
+
+/// A recovery that would hold more than its limit fails the job, with an error
+/// that names the limit: not damage, and not a shorter stream.
+#[test]
+fn a_recovery_past_its_limit_is_a_limit() {
+    for filter in FILTERS {
+        let sound = encode(filter, &sample(300_000));
+        let cut = match filter {
+            // Cut between two runs, a stream is whole: this one ends inside one.
+            "RunLengthDecode" => [&sound[..sound.len() - 1], &[200]].concat(),
+            _ => sound[..sound.len() / 2].to_vec(),
+        };
+        let cut = &cut[..];
+        let read = |input: &[u8], limit: u64| {
+            let mut out = Vec::new();
+            chain_within(&filters(&[filter]), &[], limit, || Ok(Box::new(Pieces(input, 4096))))
+                .and_then(|mut r| r.read_to_end(&mut out).map_err(from_io))
+                .map(|_| out.len())
+        };
+        // A sound stream never asks, whatever the limit.
+        assert!(read(&sound, 10).is_ok(), "{filter}");
+        // A cut of these encodings can be a whole stream.
+        if matches!(filter, "LZWDecode" | "ASCIIHexDecode" | "ASCII85Decode") {
+            continue;
+        }
+        // Too much encoded data, then too much decoded.
+        for limit in [1000, cut.len() as u64] {
+            let decodes_to = whole(cut, &filters(&[filter]), &[]).0.map_or(0, |out| out.len() as u64);
+            if limit > 1000 && decodes_to <= limit {
+                continue;
+            }
+            let got = read(cut, limit);
+            assert!(
+                matches!(&got, Err(Error::ResourceLimit(m)) if m.contains("a damaged stream is recovered")),
+                "{filter} at {limit}: {got:?}"
+            );
+        }
     }
 }
 

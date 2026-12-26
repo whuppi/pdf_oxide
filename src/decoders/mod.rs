@@ -368,7 +368,9 @@ fn decode_chain_within(
         }
         produced = produced.saturating_add(current.len() as u64);
         if produced > limit {
-            return Err(Error::Decode(format!(
+            // ── pdf_manipulator patch: a stream expands to no more than the limit ──
+            return Err(Error::ResourceLimit(format!(
+                // ── end pdf_manipulator patch ──
                 "filter chain of {} filters produced {produced} bytes of intermediate layers by \
                  filter {} ({filter_name}), over its decompression budget of {limit} bytes \
                  (PDF_OXIDE_MAX_DECOMPRESS_MB)",

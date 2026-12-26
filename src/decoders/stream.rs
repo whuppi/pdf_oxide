@@ -16,7 +16,7 @@
 
 use super::flate::{decompression_limit, limit_reached};
 use super::predictor::{decode_predictor, DecodeParams};
-use super::{create_decoder, lzw, normalize_filter_name, MAX_FILTER_CHAIN};
+use super::{create_decoder, lzw, normalize_filter_name, StreamDecoder, MAX_FILTER_CHAIN};
 use crate::encryption::stream::from_io;
 use crate::error::{Error, Result};
 use crate::object::{Object, StreamBody};
@@ -30,6 +30,17 @@ use std::rc::Rc;
 /// recovered from however its decoder likes; past them, the recovery has to
 /// agree with what was served.
 const PROBE: u64 = 64 * 1024;
+/// The most a damaged stream may take to be recovered: its encoded data, and
+/// what that decodes to, are each held whole up to this.
+const RECOVERY_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
+
+fn past_recovery_limit(limit: u64) -> Error {
+    Error::ResourceLimit(format!(
+        "a damaged stream is recovered from no more than {} MB, encoded or decoded",
+        limit.div_ceil(1024 * 1024)
+    ))
+}
+
 /// What a filter asks its input for at a time.
 const PULL: usize = 8 * 1024;
 
@@ -61,6 +72,7 @@ struct Chain<'a> {
     stages: Vec<Stage>,
     open: Box<dyn Fn() -> Result<Box<dyn Read + 'a>> + 'a>,
     limit: u64,
+    recovery_limit: u64,
 }
 
 /// The decoded data of the stream described by `dict`, whose stored data
@@ -80,6 +92,16 @@ pub(crate) fn reader<'a>(
 pub(crate) fn chain<'a>(
     filters: &[(String, Option<DecodeParams>)],
     early_change: &[bool],
+    open: impl Fn() -> Result<Box<dyn Read + 'a>> + 'a,
+) -> Result<Box<dyn Read + 'a>> {
+    chain_within(filters, early_change, RECOVERY_LIMIT_BYTES, open)
+}
+
+/// [`chain`] that recovers a damaged stream of up to `recovery_limit` bytes.
+fn chain_within<'a>(
+    filters: &[(String, Option<DecodeParams>)],
+    early_change: &[bool],
+    recovery_limit: u64,
     open: impl Fn() -> Result<Box<dyn Read + 'a>> + 'a,
 ) -> Result<Box<dyn Read + 'a>> {
     if filters.len() > MAX_FILTER_CHAIN {
@@ -111,6 +133,7 @@ pub(crate) fn chain<'a>(
         stages,
         open: Box::new(open),
         limit: decompression_limit(),
+        recovery_limit,
     });
     build(&chain, upto, &Rc::new(Cell::new(0)))
 }
@@ -228,10 +251,16 @@ impl<'a> Recovering<'a> {
         self.at = 0;
         let input = self.input()?;
         let stage = &self.chain.stages[self.stage];
-        let mut whole = if stage.filter == "LZWDecode" {
-            lzw::decode_lzw(&input, stage.early_change)?
-        } else {
-            create_decoder(stage.filter)?.decode(&input)?
+        let limit = self.chain.recovery_limit;
+        let decoded = match stage.filter {
+            "LZWDecode" => lzw::decode_lzw(&input, stage.early_change),
+            "FlateDecode" => super::FlateDecoder::with_limit(limit.saturating_add(1)).decode(&input),
+            other => create_decoder(other)?.decode(&input),
+        };
+        let mut whole = match decoded {
+            Err(Error::ResourceLimit(_)) => return Err(past_recovery_limit(limit)),
+            Ok(whole) if whole.len() as u64 > limit => return Err(past_recovery_limit(limit)),
+            other => other?,
         };
         // The clean decoder keeps what it decoded up to the very fault; the
         // whole one may keep a little less, and then the stream ends here.
@@ -251,10 +280,15 @@ impl<'a> Recovering<'a> {
 
     /// The filter's whole input, read again from its start.
     fn input(&self) -> Result<Vec<u8>> {
+        let limit = self.chain.recovery_limit;
         let mut input = Vec::new();
         build(&self.chain, self.stage, &Rc::new(Cell::new(0)))?
+            .take(limit.saturating_add(1))
             .read_to_end(&mut input)
             .map_err(from_io)?;
+        if input.len() as u64 > limit {
+            return Err(past_recovery_limit(limit));
+        }
         Ok(input)
     }
 
@@ -331,7 +365,7 @@ impl Read for Layer<'_> {
         let n = self.up.read(out)?;
         self.produced.set(self.produced.get() + n as u64);
         if self.produced.get() > self.limit {
-            return Err(io::Error::other(Error::Decode(format!(
+            return Err(io::Error::other(Error::ResourceLimit(format!(
                 "filter chain produced {} bytes of intermediate layers, over its decompression \
                  budget of {} bytes (PDF_OXIDE_MAX_DECOMPRESS_MB)",
                 self.produced.get(),
