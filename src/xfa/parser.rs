@@ -310,6 +310,9 @@ impl XfaParser {
     fn drive<R: BufRead>(&mut self, reader: R, forced: Option<Section>) -> Result<()> {
         let mut reader = Reader::from_reader(reader);
         reader.config_mut().trim_text(true);
+        // Only an end with nothing open is let through: one that does not match
+        // the open element is an error still.
+        reader.config_mut().allow_unmatched_ends = true;
         let mut buf = Vec::new();
         let mut section = forced;
         let mut depth = 0usize;

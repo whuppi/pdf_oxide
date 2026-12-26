@@ -218,6 +218,7 @@ mod editor_field_removals;
 mod form_audit_findings;
 #[cfg(feature = "rendering")]
 mod widget_text;
+mod xml_stray;
 #[cfg(feature = "rendering")]
 mod zapf_dingbats;
 #[cfg(feature = "rendering")]
