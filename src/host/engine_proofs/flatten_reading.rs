@@ -241,7 +241,7 @@ fn every_edit_after_a_flatten_drops_what_it_read() {
     for (name, before, edit) in OPS {
         // Each is refused without its feature, so it edits nothing there.
         if cfg!(not(feature = "rendering")) && name == "reduceImages"
-            || cfg!(not(feature = "pdfa")) && name == "convertToPdfA"
+            || cfg!(not(all(feature = "pdfa", feature = "rendering"))) && name == "convertToPdfA"
         {
             continue;
         }

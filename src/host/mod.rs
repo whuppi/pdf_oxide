@@ -15,6 +15,7 @@ pub mod content;
 pub(crate) mod column_flow;
 pub(crate) mod deflate;
 pub mod dispatch;
+pub(crate) mod left_out;
 pub(crate) mod duplicates;
 pub(crate) mod form_choice;
 pub(crate) mod journal;
@@ -88,9 +89,9 @@ pub mod font_optimizer;
 pub(crate) mod font_budget;
 pub(crate) mod font_subset;
 // The faces the renderer falls back on; PDF/A's retrofit of them is gated inside.
-#[cfg(feature = "rendering")]
+#[cfg(any(feature = "rendering", feature = "pdfa"))]
 pub(crate) mod font_embed;
-#[cfg(all(feature = "pdfa", feature = "rendering"))]
+#[cfg(feature = "pdfa")]
 pub(crate) mod appearance_fill;
 pub mod images;
 pub mod image_embed;

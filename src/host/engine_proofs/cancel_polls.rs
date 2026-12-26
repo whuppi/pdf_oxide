@@ -315,6 +315,7 @@ fn validate_pdf_a_cancelled_at_any_poll_gives_no_verdict() {
 }
 
 #[cfg(feature = "pdfa")]
+#[cfg(feature = "rendering")]
 /// No Dart battery sees it: a conversion that embeds a font walks every page
 /// for the objects that use it and rewrites each, and the whole conversion is
 /// all or nothing, so each poll is a place to prove the editor is untouched.

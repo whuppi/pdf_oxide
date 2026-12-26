@@ -16,7 +16,7 @@ use crate::cancel::CancelCheck;
 use crate::editor::DocumentEditor;
 use crate::error::Result;
 use crate::fonts::Encoding;
-use crate::host::font_embed::{codes_from, retrofit, standard_text_face};
+use crate::host::font_embed::{codes_from, retrofit};
 use crate::object::{Object, ObjectRef};
 
 /// What a pass staged and what it could not.
@@ -233,8 +233,13 @@ fn embed_fonts(
         let id = match made.get(&base) {
             Some(id) => *id,
             None => {
-                let face = standard_text_face(&base)
-                    .ok_or_else(|| format!("Font '{base}' of a form field has no embeddable substitute"))?;
+                // The face a font the page does not embed gets: the env's.
+                let face = crate::compliance::load_env_font_bytes(&base).ok_or_else(|| {
+                    format!("Font '{base}' of a form field has no face in the instance's fonts; add its family to PdfConfig.fonts")
+                })?;
+                if let Some(reason) = crate::host::font_env::embedding_refusal(&face, true) {
+                    return Err(format!("Font '{base}' cannot be embedded: {reason}"));
+                }
                 let codes = codes_from(
                     &Encoding::Standard("WinAnsiEncoding".to_string()),
                     &HashMap::new(),

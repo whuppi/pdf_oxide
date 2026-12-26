@@ -2706,7 +2706,7 @@ pub(crate) fn decode_jbig2_packed(
     _apply_decode: bool,
 ) -> Result<Vec<u8>> {
     Err(Error::UnsupportedFilter(
-        "JBIG2Decode — rebuild with the `rendering` feature to decode".to_string(),
+        crate::host::left_out::left_out("JBIG2 decoding", "render"),
     ))
 }
 
@@ -2746,7 +2746,7 @@ fn fax_gray(
     _height: u32,
 ) -> Result<Vec<u8>> {
     Err(Error::UnsupportedFilter(
-        "CCITTFaxDecode — rebuild with the `rendering` feature to decode".to_string(),
+        crate::host::left_out::left_out("fax decoding", "render"),
     ))
 }
 // ── end pdf_manipulator patch ──
@@ -3132,7 +3132,7 @@ fn decode_jpx_image(
     _target: Option<(u32, u32)>,
 ) -> Result<(ImageData, u32, u32)> {
     Err(Error::UnsupportedFilter(
-        "JPXDecode (JPEG 2000) — rebuild with the `jpeg2000` feature to decode".to_string(),
+        crate::host::left_out::left_out("JPEG 2000 decoding", "render"),
     ))
 }
 
