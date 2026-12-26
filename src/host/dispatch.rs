@@ -2377,33 +2377,12 @@ fn plan_under(editor: &mut DocumentEditor, page: usize) -> Result<UnderPlan> {
             None => editor.source().load_object(reference),
         }
     }
-    fn dictionary(
-        editor: &mut DocumentEditor,
-        value: Option<&Object>,
-    ) -> Result<std::collections::HashMap<String, Object>> {
-        Ok(match value {
-            Some(Object::Dictionary(d)) => d.clone(),
-            Some(Object::Reference(r)) => read(editor, *r)?.as_dict().cloned().unwrap_or_default(),
-            _ => Default::default(),
-        })
-    }
-
     let (_, page_ref) = editor.source_page(page, "drawing under its content")?;
     let Some(page_dict) = read(editor, page_ref)?.as_dict().cloned() else {
         return Err(Error::InvalidPdf("page not a dict".into()));
     };
-    // /Resources is inheritable (ISO 32000-1 Table 30): a page without its own
-    // uses its parent's, and the dictionary written on it replaces that.
-    let mut holder = page_dict.clone();
-    for _ in 0..64 {
-        if holder.contains_key("Resources") {
-            break;
-        }
-        let Some(parent) = holder.get("Parent").and_then(|p| p.as_reference()) else { break };
-        holder = read(editor, parent)?.as_dict().cloned().unwrap_or_default();
-    }
-    let resources = dictionary(editor, holder.get("Resources"))?;
-    let xobjects = dictionary(editor, resources.get("XObject"))?;
+    let resources = crate::host::page_resources::effective(&page_dict, |r| read(editor, r))?;
+    let xobjects = crate::host::page_resources::category(&resources, "XObject", |r| read(editor, r))?;
     Ok(UnderPlan { page_ref, page_dict, resources, xobjects })
 }
 
