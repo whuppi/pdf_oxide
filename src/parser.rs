@@ -183,8 +183,65 @@ pub fn decode_literal_string_escapes(raw: &[u8]) -> Vec<u8> {
 /// - Nested structures are malformed (unclosed arrays/dicts)
 /// - Hex strings contain invalid hex digits
 pub fn parse_object(input: &[u8]) -> IResult<&[u8], Object> {
-    parse_object_at_depth(input, 0)
+    // ── pdf_manipulator patch: an object expands to no more than the limit ──
+    parse_object_within(input, crate::limits::EXPANSION_LIMIT_BYTES)
+    // ── end pdf_manipulator patch ──
 }
+
+// ── pdf_manipulator patch: an object expands to no more than the limit ──
+/// [`parse_object`] of an object that may take up to `limit` bytes.
+fn parse_object_within(input: &[u8], limit: usize) -> IResult<&[u8], Object> {
+    let held = std::cell::Cell::new(0);
+    parse_object_at_depth(input, 0, Room { held: &held, limit })
+}
+
+/// What the object being parsed holds so far, against what it may.
+#[derive(Clone, Copy)]
+struct Room<'c> {
+    held: &'c std::cell::Cell<usize>,
+    limit: usize,
+}
+
+impl Room<'_> {
+    /// Counts a collection of `len` items about to take one more, when it is
+    /// full and has to double.
+    fn take<'a, T>(self, len: usize, capacity: usize, at: &'a [u8]) -> std::result::Result<(), NomErr<'a>> {
+        if len < capacity {
+            return Ok(());
+        }
+        let more = capacity.max(4).saturating_mul(std::mem::size_of::<T>());
+        let held = self.held.get().saturating_add(more);
+        if held > self.limit {
+            return Err(nom::Err::Failure(nom::error::Error::new(at, PAST_EXPANSION)));
+        }
+        self.held.set(held);
+        Ok(())
+    }
+}
+
+type NomErr<'a> = nom::Err<nom::error::Error<&'a [u8]>>;
+
+/// How a parse refused for the expansion limit fails.
+const PAST_EXPANSION: nom::error::ErrorKind = nom::error::ErrorKind::ManyMN;
+// ── end pdf_manipulator patch ──
+
+// ── pdf_manipulator patch: a limit met inside an object fails its load ──
+/// The limit a parse failed on, or `None` for damage. Damage is read around; a
+/// limit is not, since what the file says there was never read.
+pub(crate) fn limit_of<I>(failure: &nom::Err<nom::error::Error<I>>) -> Option<crate::error::Error> {
+    match failure {
+        nom::Err::Failure(e) if e.code == nom::error::ErrorKind::TooLarge => {
+            Some(crate::error::Error::ResourceLimit(format!(
+                "an object of the file nests deeper than {MAX_OBJECT_DEPTH} levels"
+            )))
+        },
+        nom::Err::Failure(e) if e.code == PAST_EXPANSION => {
+            Some(crate::limits::past_expansion_limit())
+        },
+        _ => None,
+    }
+}
+// ── end pdf_manipulator patch ──
 
 /// How deep `[` and `<<` may nest before the parse is refused.
 ///
@@ -206,7 +263,13 @@ pub fn parse_object(input: &[u8]) -> IResult<&[u8], Object> {
 /// crate.
 pub(crate) const MAX_OBJECT_DEPTH: usize = 256;
 
-fn parse_object_at_depth(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
+// ── pdf_manipulator patch: an object expands to no more than the limit ──
+fn parse_object_at_depth<'a>(
+    input: &'a [u8],
+    depth: usize,
+    room: Room<'_>,
+) -> IResult<&'a [u8], Object> {
+    // ── end pdf_manipulator patch ──
     if depth > MAX_OBJECT_DEPTH {
         return Err(nom::Err::Failure(nom::error::Error::new(
             input,
@@ -272,11 +335,15 @@ fn parse_object_at_depth(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
 
         Token::Name(name) => Ok((input, Object::Name(name))),
 
-        Token::ArrayStart => parse_array(input, depth),
+        // ── pdf_manipulator patch: an object expands to no more than the limit ──
+        Token::ArrayStart => parse_array(input, depth, room),
+        // ── end pdf_manipulator patch ──
 
         Token::DictStart => {
             // Parse dictionary, then check if it's followed by a stream
-            let (remaining, dict_obj) = parse_dictionary(input, depth)?;
+            // ── pdf_manipulator patch: an object expands to no more than the limit ──
+            let (remaining, dict_obj) = parse_dictionary(input, depth, room)?;
+            // ── end pdf_manipulator patch ──
 
             // Check if next token is 'stream' keyword
             if let Ok((stream_input, Token::StreamStart)) = token(remaining) {
@@ -329,7 +396,12 @@ pub(crate) enum Located {
 /// [`parse_object`] that leaves a stream's data where it is.
 pub(crate) fn parse_object_located(input: &[u8]) -> IResult<&[u8], Located> {
     if let Ok((after, Token::DictStart)) = token(input) {
-        let (remaining, dict) = parse_dictionary(after, 0)?;
+        let held = std::cell::Cell::new(0);
+        let room = Room {
+            held: &held,
+            limit: crate::limits::EXPANSION_LIMIT_BYTES,
+        };
+        let (remaining, dict) = parse_dictionary(after, 0, room)?;
         return match (dict, token(remaining)) {
             (Object::Dictionary(dict), Ok((after, Token::StreamStart))) => {
                 let (rest, data) = locate_stream_data(after, &dict)?;
@@ -551,7 +623,9 @@ fn find_endstream(input: &[u8]) -> Option<usize> {
 /// Returns `Err` if:
 /// - Array is not properly closed with `]`
 /// - Array contains malformed objects
-fn parse_array(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
+// ── pdf_manipulator patch: an object expands to no more than the limit ──
+fn parse_array<'a>(input: &'a [u8], depth: usize, room: Room<'_>) -> IResult<&'a [u8], Object> {
+    // ── end pdf_manipulator patch ──
     let mut objects = Vec::new();
     let mut remaining = input;
 
@@ -568,8 +642,11 @@ fn parse_array(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
 
                 // Otherwise, we need to parse this as an object
                 // Put the token back by re-parsing from remaining
-                match parse_object_at_depth(remaining, depth + 1) {
+                // ── pdf_manipulator patch: an object expands to no more than the limit ──
+                match parse_object_at_depth(remaining, depth + 1, room) {
                     Ok((inp, obj)) => {
+                        room.take::<Object>(objects.len(), objects.capacity(), inp)?;
+                        // ── end pdf_manipulator patch ──
                         objects.push(obj);
                         remaining = inp;
                     },
@@ -601,7 +678,14 @@ pub(crate) fn parse_closed_dictionary(input: &[u8]) -> Option<HashMap<String, Ob
     if tok != Token::DictStart {
         return None;
     }
-    let (rest, dict) = parse_dictionary(inp, 0).ok()?;
+    // ── pdf_manipulator patch: an object expands to no more than the limit ──
+    let held = std::cell::Cell::new(0);
+    let room = Room {
+        held: &held,
+        limit: crate::limits::EXPANSION_LIMIT_BYTES,
+    };
+    let (rest, dict) = parse_dictionary(inp, 0, room).ok()?;
+    // ── end pdf_manipulator patch ──
     let consumed = &input[..input.len() - rest.len()];
     if rest.is_empty() || !consumed.ends_with(b">>") {
         return None;
@@ -633,7 +717,13 @@ pub(crate) fn parse_closed_dictionary(input: &[u8]) -> Option<HashMap<String, Ob
 /// - Dictionary is not properly closed with `>>`
 /// - A key is not a name
 /// - Values are malformed
-fn parse_dictionary(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
+// ── pdf_manipulator patch: an object expands to no more than the limit ──
+fn parse_dictionary<'a>(
+    input: &'a [u8],
+    depth: usize,
+    room: Room<'_>,
+) -> IResult<&'a [u8], Object> {
+    // ── end pdf_manipulator patch ──
     let mut dict = HashMap::new();
     let mut remaining = input;
 
@@ -653,7 +743,15 @@ fn parse_dictionary(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
                     Token::Name(key) => {
                         // Parse the value; fall back to lenient token for bare words
                         // (e.g. `OBJR` without a `/` prefix in malformed PDFs)
-                        let value_result = parse_object_at_depth(inp, depth + 1).or_else(|_| {
+                        // ── pdf_manipulator patch: an object expands to no more than the limit ──
+                        let value = parse_object_at_depth(inp, depth + 1, room);
+                        // ── end pdf_manipulator patch ──
+                        // ── pdf_manipulator patch: a limit met inside an object fails its load ──
+                        if value.as_ref().is_err_and(|e| limit_of(e).is_some()) {
+                            return value;
+                        }
+                        let value_result = value.or_else(|_| {
+                            // ── end pdf_manipulator patch ──
                             token_lenient(inp).and_then(|(inp2, tok)| {
                                 if let Token::Name(name) = tok {
                                     Ok((inp2, Object::Name(name)))
@@ -674,6 +772,15 @@ fn parse_dictionary(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
                                 remaining = inp;
                             },
                             Ok((inp, value)) => {
+                                // ── pdf_manipulator patch: an object expands to no more than the limit ──
+                                // An insert makes room before it looks for the
+                                // key, so a key written twice counts alike.
+                                room.take::<(String, Object)>(
+                                    dict.len(),
+                                    dict.capacity(),
+                                    inp,
+                                )?;
+                                // ── end pdf_manipulator patch ──
                                 dict.insert(key, value);
                                 remaining = inp;
                             },
@@ -901,3 +1008,9 @@ pub fn decode_hex(hex_bytes: &[u8]) -> Result<Vec<u8>> {
 #[cfg(test)]
 #[path = "_tests/parser__tests.rs"]
 mod tests;
+
+// ── pdf_manipulator patch: a limit met inside an object fails its load ──
+#[cfg(test)]
+#[path = "_tests/parser__limit_tests.rs"]
+mod limit_tests;
+// ── end pdf_manipulator patch ──

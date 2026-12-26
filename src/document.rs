@@ -8760,6 +8760,11 @@ impl PdfDocument {
                 },
             }),
         };
+        // The object is there and was not read: neither an earlier copy of it
+        // nor a null stands in for it.
+        if let Some(limit) = parsed.as_ref().err().and_then(crate::parser::limit_of) {
+            return Err(limit);
+        }
         let mut obj = match parsed {
             Ok(parsed_obj) => parsed_obj,
             // ── end pdf_manipulator patch ──

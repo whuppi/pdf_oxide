@@ -166,6 +166,21 @@ impl FormBudget {
     }
 }
 
+// ── pdf_manipulator patch: an object expands to no more than the limit ──
+/// The most one parsed object may take. A few kilobytes of a file can ask for
+/// gigabytes, and a phone ends the whole app where a desktop swaps. It bounds
+/// what a file expands to, never what a job holds.
+pub(crate) const EXPANSION_LIMIT_BYTES: usize = 1024 * 1024 * 1024;
+
+/// The refusal of an object past [`EXPANSION_LIMIT_BYTES`].
+pub(crate) fn past_expansion_limit() -> crate::error::Error {
+    crate::error::Error::ResourceLimit(format!(
+        "an object of the file expands past {} MiB",
+        EXPANSION_LIMIT_BYTES / (1024 * 1024)
+    ))
+}
+// ── end pdf_manipulator patch ──
+
 #[cfg(test)]
 #[path = "_tests/limits__tests.rs"]
 mod tests;
