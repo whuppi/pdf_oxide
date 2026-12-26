@@ -346,6 +346,7 @@ impl<'a> TextPass<'a> {
             | Operator::RestoreState
             | Operator::Cm { .. }
             | Operator::SetLineWidth { .. }
+            | Operator::SetLineCap { .. }
             | Operator::SetLineJoin { .. }
             | Operator::SetMiterLimit { .. } => {
                 super::classify::apply_ctm(&mut self.stack, op);
@@ -531,6 +532,22 @@ impl<'a> TextPass<'a> {
         let mut glyphs: Vec<Glyph> = Vec::with_capacity(decoded.len());
         let state = self.stack.current_mut();
         let advance = state.show_advance(glyph_to_text);
+        // A stroked letter reaches half the line's width past its outline.
+        let reach = if matches!(state.render_mode, 1 | 2 | 5 | 6) {
+            let m = &state.ctm;
+            let scale = (m.a.abs() + m.c.abs()).max(m.b.abs() + m.d.abs());
+            state.line_width.abs() / 2.0 * scale
+        } else {
+            0.0
+        };
+        let stroked = |ink: Rect| {
+            Rect::from_points(
+                ink.left() - reach,
+                ink.top() - reach,
+                ink.right() + reach,
+                ink.bottom() + reach,
+            )
+        };
         let mut measured: Vec<(Option<f32>, Option<GlyphInk>)> = Vec::with_capacity(decoded.len());
         if deciding {
             fonts.measure(font, &decoded, &mut |width, ink| measured.push((width, ink)));
@@ -553,7 +570,7 @@ impl<'a> TextPass<'a> {
                     Some(ink) => ink.placed(width * glyph_to_text),
                     None => fonts.glyph_box(font, code, width * glyph_to_text)?,
                 };
-                let placed = super::classify::transform_bbox(&ink, &rendering);
+                let placed = stroked(super::classify::transform_bbox(&ink, &rendering));
                 if self.slack != 0.0 {
                     let rendering = text_rendering_matrix(
                         state.font_size,
@@ -562,7 +579,7 @@ impl<'a> TextPass<'a> {
                         &Matrix::translation(-self.slack, 0.0).multiply(&tm),
                         &state.ctm,
                     );
-                    let earliest = super::classify::transform_bbox(&ink, &rendering);
+                    let earliest = stroked(super::classify::transform_bbox(&ink, &rendering));
                     if self.regions.any_intersects(&placed.union(&earliest), self.min_padding) {
                         return None;
                     }

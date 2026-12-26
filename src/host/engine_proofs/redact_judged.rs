@@ -100,6 +100,23 @@ fn a_glyph_that_states_no_box_is_measured() {
     assert_refused("a form in a glyph", &font("1000 0 d0 /X0 Do"), BOX);
 }
 
+/// Letters that are stroked reach half a line's width past their outline, and a
+/// line with square ends reaches past its last point.
+#[test]
+fn a_stroke_is_judged_with_its_width_and_its_ends() {
+    // The letters stand on y 118 and end at 126.6; twenty points of line reach 136.6.
+    let letters = "20 w 1 Tr BT /F1 12 Tf 1 0 0 1 20 118 Tm (QXZ) Tj ET 0 Tr 1 w\n\
+                   BT /F1 12 Tf 1 0 0 1 20 60 Tm (PUBLIC) Tj ET\n";
+    let source = pages("", "", &[("/Resources << /Font << /F1 5 0 R >> >>", letters)], vec![]);
+    let out = redact(&source, BOX).unwrap();
+    assert!(!contains(&out, b"QXZ"), "a stroked letter that reaches the box is left");
+    // A diagonal line of width 20 with projecting ends reaches 14.1 up from 122.
+    let line = format!("20 w 2 J 41.25 101.5 m 61.75 122 l S 0 J\n{TEXT}");
+    let source = pages("", "", &[("/Resources << /Font << /F1 5 0 R >> >>", &line)], vec![]);
+    let out = redact(&source, BOX).unwrap();
+    assert!(!contains(&out, b"61.75 122 l"), "the line whose end reaches the box is left whole");
+}
+
 const MARKED: &str = "/Span << /MCID 0 >> BDC BT /F1 12 Tf 1 0 0 1 20 150 Tm (QXZ) Tj ET EMC\n\
     BT /F1 12 Tf 1 0 0 1 20 60 Tm (PUBLIC) Tj ET\n";
 

@@ -240,7 +240,9 @@ fn stroke_reach(gs: &GraphicsState, ctm: &Matrix, joined: bool) -> Result<f32> {
     } else {
         1.0
     };
-    Ok(width / 2.0 * miter)
+    // A projecting end is a square on the line: its corners are its diagonal.
+    let end = if gs.line_cap == 2 { std::f32::consts::SQRT_2 } else { 1.0 };
+    Ok(width / 2.0 * miter.max(end))
 }
 
 fn bezier(p0: Point, c1: Point, c2: Point, p3: Point, t: f32) -> Point {
