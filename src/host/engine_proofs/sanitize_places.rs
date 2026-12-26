@@ -311,7 +311,7 @@ fn a_sanitize_counts_what_it_removes() {
     let source = file(
         LINES,
         "/Names << /JavaScript << /Names [(a) 20 0 R (b) 21 0 R] >> /EmbeddedFiles << /Names [(f) 50 0 R] >> >> /Metadata 70 0 R",
-        "/Annots [100 0 R 101 0 R 102 0 R 103 0 R]",
+        "/Annots [100 0 R 101 0 R 102 0 R 103 0 R 106 0 R]",
         "",
         vec![
             text(20, "<< /S /JavaScript /JS (a) >>"),
@@ -325,12 +325,15 @@ fn a_sanitize_counts_what_it_removes() {
             text(103, "<< /Type /Annot /Subtype /Link /Rect [9 69 50 80] /A << /S /Launch /F (x) >> >>"),
             text(104, "<< /Type /Filespec /F (b) /EF << /F 105 0 R >> >>"),
             data(105, "/Type /EmbeddedFile", b"b"),
+            // This one writes its file specification inside the annotation.
+            text(106, "<< /Type /Annot /Subtype /FileAttachment /Rect [9 89 50 99] /FS << /Type /Filespec /F (c) /EF << /F 107 0 R >> >> >>"),
+            data(107, "/Type /EmbeddedFile", b"c"),
         ],
     );
     let mut editor = open_editor_from_bytes(&source, "sanitize_places");
     let counts = sanitize(&mut editor, &SANITIZE_CATEGORIES).unwrap();
     let counted = SANITIZE_CATEGORIES.map(|category| sanitize_count(&counts, category));
-    assert_eq!(counted, [1, 0, 2, 2, 0, 2, 1]);
+    assert_eq!(counted, [1, 0, 2, 3, 0, 2, 1]);
 }
 
 fn value_of(pdf: &[u8], name: &str) -> String {

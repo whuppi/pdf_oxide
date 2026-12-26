@@ -289,12 +289,10 @@ impl ObjectScrub<'_> {
             if let Some(kind) = whole {
                 match kind {
                     Whole::Media => self.counts.multimedia += 1,
-                    // Its file is counted where it is held.
-                    Whole::File => {},
-                    // Its actions are counted, here when it is written here.
-                    Whole::Link => {
-                        if let Object::Dictionary(link) = &element {
-                            self.dict(&mut link.clone());
+                    // What it holds is counted, here when it is written here.
+                    Whole::File | Whole::Link => {
+                        if let Object::Dictionary(held) = &element {
+                            self.dict(&mut held.clone());
                         }
                     },
                     Whole::Action(Stripped::Script) => self.counts.javascript += 1,
@@ -428,8 +426,9 @@ pub fn sanitize_object(
     };
     if let Object::Dictionary(d) = obj {
         if let Some(whole) = scrub.goes_whole(d) {
-            // A link goes for the actions it lost: they are counted.
-            if matches!(whole, Whole::Link) {
+            // The actions a link lost, and a file written inside the annotation
+            // that attaches it, are counted here.
+            if matches!(whole, Whole::Link | Whole::File) {
                 scrub.dict(&mut d.clone());
             }
             collect_ref_ids(obj, scrub.roots);

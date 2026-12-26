@@ -170,6 +170,7 @@ fn drawn_box(
         *to = Some(to.map_or(more, |to| to.union(&more)));
     };
     for operator in operators.by_ref() {
+        crate::cancel::poll().ok()?;
         let operator = operator.ok()?;
         let mut points: SmallVec<[(f32, f32); 4]> = SmallVec::new();
         let (mut fills, mut strokes, mut ends) = (false, false, false);
