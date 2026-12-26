@@ -127,6 +127,7 @@ fn a_hit_leaves_the_lines_around_it_at_ordinary_leading() {
     }
 }
 
+#[cfg(feature = "rendering")]
 /// The same round trip at each leading from 1.1 to 1.5 em, on every page
 /// rotation.
 #[test]
@@ -134,6 +135,7 @@ fn a_hit_leaves_the_lines_around_it_at_every_leading_and_rotation() {
     round_trip_at_leadings(&[1.1, 1.2, 1.3, 1.4, 1.5]);
 }
 
+#[cfg(feature = "rendering")]
 /// Text set solid: the ink of one line meets the ink of the next.
 #[test]
 #[ignore = "Helvetica's ink is one em tall, so at 1.0 em leading the boxes of two lines touch and \
@@ -142,6 +144,7 @@ fn a_hit_leaves_the_lines_around_it_when_they_are_set_solid() {
     round_trip_at_leadings(&[1.0]);
 }
 
+#[cfg(feature = "rendering")]
 fn round_trip_at_leadings(leadings: &[f32]) {
     for rotate in [0, 90, 180, 270] {
         for &leading in leadings {
