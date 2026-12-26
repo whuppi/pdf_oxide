@@ -2402,7 +2402,7 @@ pub(crate) fn load_env_font_bytes(font_name: &str) -> Option<(Vec<u8>, String)> 
 // ── pdf_manipulator patch: a substitute face never changes a font's advances ──
 /// The first code `shown` draws whose width in the file's `/Widths` differs
 /// from the advance of `face` for its character by more than one unit of 1000.
-#[cfg(feature = "rendering")]
+#[cfg(any(feature = "rendering", feature = "pdfa"))]
 fn advance_difference(
     face: &[u8],
     codes: &crate::host::font_embed::Codes,
@@ -2428,7 +2428,7 @@ fn advance_difference(
 /// The width in thousandths of the em the file gives each code the stand-in
 /// embeds: its `/Widths` entry, else `/MissingWidth` for a code the content
 /// draws, else the face's own advance for one it does not.
-#[cfg(feature = "rendering")]
+#[cfg(any(feature = "rendering", feature = "pdfa"))]
 fn file_widths(
     doc: &PdfDocument,
     dict: &std::collections::HashMap<String, Object>,
@@ -2469,7 +2469,7 @@ fn file_widths(
 /// `None` for any other family, for a font object whose descriptor says
 /// Symbolic or Script (ISO 32000-1 Table 123, bits 3 and 4), and for one with
 /// no `/Widths`.
-#[cfg(feature = "rendering")]
+#[cfg(any(feature = "rendering", feature = "pdfa"))]
 fn load_nearest_font_bytes(
     font_name: &str,
     objects: &[(FontAt, std::collections::HashMap<String, Object>)],

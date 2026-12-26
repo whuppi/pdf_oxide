@@ -251,7 +251,7 @@ pub fn install(env: FontEnv) {
 
 #[cfg(feature = "system-fonts")]
 pub(crate) use database::FontDb;
-#[cfg(feature = "rendering")]
+#[cfg(any(feature = "rendering", feature = "pdfa"))]
 pub(crate) use database::is_of_a_bundled_family;
 
 #[cfg(feature = "system-fonts")]

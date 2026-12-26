@@ -6,6 +6,8 @@
 //! or a CMYK JPEG, and reading the drawn pixels against the tag is only
 //! possible here.
 
+#![cfg(all(feature = "rendering", feature = "test-support"))]
+
 use crate::cancel::CancelCheck;
 use crate::host::positioned_write::CountingWriter;
 use crate::host::probe::build_image_page;

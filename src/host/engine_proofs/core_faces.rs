@@ -4,7 +4,7 @@
 //! is only like one is given neither.
 
 use super::support::{obj, stream_object, write_pdf};
-#[cfg(feature = "extract")]
+#[cfg(any(feature = "extract", feature = "rendering"))]
 use crate::cancel::CancelCheck;
 use crate::fonts::FontInfo;
 use crate::object::ObjectRef;
