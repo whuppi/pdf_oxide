@@ -40,6 +40,7 @@ fn seen(header: &[u8]) -> Option<bool> {
     doc.load_object(ObjectRef::new(4, 0)).expect("loads").as_dict()?.get("Seen")?.as_bool()
 }
 
+/// No Dart battery lays these bytes between a header's words.
 #[test]
 fn a_comment_anywhere_in_a_header_is_skipped() {
     for header in [
@@ -63,6 +64,7 @@ fn a_header_with_bytes_outside_any_text_encoding_is_read() {
     }
 }
 
+/// No Dart battery reads one object by its number.
 #[test]
 fn a_reference_to_an_object_the_file_holds_none_of_is_null() {
     for listed in [false, true] {
