@@ -255,9 +255,9 @@ fn under_watermark(editor: &mut DocumentEditor) {
     .unwrap();
 }
 
-/// The content of page 0 and the names of its fonts and XObjects, in the saved
-/// file.
-fn saved_page(editor: &mut DocumentEditor) -> (String, Vec<String>, Vec<String>) {
+/// The content of page 0, the names of its XObjects and the text it extracts
+/// to, in the saved file.
+fn saved_page(editor: &mut DocumentEditor) -> (String, Vec<String>, String) {
     let doc = PdfDocument::from_bytes(editor.save_to_bytes().unwrap()).unwrap();
     let page = doc.get_page(0).unwrap();
     let resources = doc.resolve_object(page.as_dict().unwrap().get("Resources").unwrap()).unwrap();
@@ -275,10 +275,11 @@ fn saved_page(editor: &mut DocumentEditor) -> (String, Vec<String>, Vec<String>)
             .unwrap_or_default()
     };
     let content = String::from_utf8_lossy(&doc.get_page_content_data(0).unwrap()).into_owned();
-    (content, names("Font"), names("XObject"))
+    let xobjects = names("XObject");
+    (content, xobjects, doc.extract_text(0).unwrap())
 }
 
-/// The under watermark draws with a font the page's staged `/Resources` name.
+/// The under watermark is a form the page's staged `/Resources` name.
 /// A move inside a form rebuilds those resources, so it has to start from the
 /// staged ones, in either order of the two edits.
 #[test]
@@ -295,10 +296,12 @@ fn a_move_inside_a_form_keeps_the_font_of_an_under_watermark() {
             moved(&mut editor);
             under_watermark(&mut editor);
         }
-        let (content, fonts, xobjects) = saved_page(&mut editor);
-        assert!(content.contains("UNDER"), "{watermark_first}: {content}");
-        assert_eq!(fonts, ["WMF0"], "{watermark_first}");
+        let (content, xobjects, text) = saved_page(&mut editor);
+        assert!(content.trim_start().starts_with("q 1 0 0 1") && content.contains("/WM0 Do"), "{content}");
+        assert!(content.find("/WM0 Do") < content.find("/Fm1 Do"), "{watermark_first}: {content}");
+        assert!(xobjects.contains(&"WM0".to_string()), "{watermark_first}: {xobjects:?}");
         assert!(xobjects.contains(&"Fm1".to_string()), "{watermark_first}");
+        assert!(text.contains("UNDER"), "{watermark_first}: {text}");
         let mut saved = reopened(&mut editor);
         assert!(
             seen(&mut saved, 0).contains(&(path(&["Fm1"]), "Im1".to_string(), [200.0, 300.0, 40.0, 20.0])),
@@ -323,9 +326,11 @@ fn a_move_on_the_page_keeps_an_under_watermark() {
             moved(&mut editor);
             under_watermark(&mut editor);
         }
-        let (content, fonts, _) = saved_page(&mut editor);
-        assert!(content.contains("UNDER"), "{watermark_first}: {content}");
-        assert_eq!(fonts, ["WMF0"], "{watermark_first}");
+        let (content, xobjects, text) = saved_page(&mut editor);
+        assert!(content.contains("/WM0 Do"), "{watermark_first}: {content}");
+        assert!(content.find("/WM0 Do") < content.find("/Im0 Do"), "{watermark_first}: {content}");
+        assert!(xobjects.contains(&"WM0".to_string()), "{watermark_first}: {xobjects:?}");
+        assert!(text.contains("UNDER"), "{watermark_first}: {text}");
         let mut saved = reopened(&mut editor);
         let listed = seen(&mut saved, 0);
         assert!(
