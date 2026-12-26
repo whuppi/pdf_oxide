@@ -302,7 +302,10 @@ impl<R: Read> Iterator for Lines<R> {
         if let Some(line) = self.pushed.take() {
             return Some(line);
         }
-        self.next_bytes().map(|line| String::from_utf8_lossy(&line).into_owned())
+        // A table line is ASCII: its bytes become the text without a copy.
+        self.next_bytes().map(|line| {
+            String::from_utf8(line).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+        })
     }
 }
 
