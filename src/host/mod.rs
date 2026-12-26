@@ -98,7 +98,6 @@ pub mod images;
 pub mod image_embed;
 pub(crate) mod staged;
 pub(crate) mod incremental;
-#[cfg(feature = "rendering")]
 pub(crate) mod named_glyphs;
 pub(crate) mod ink_index;
 pub(crate) mod consumed_ids;
