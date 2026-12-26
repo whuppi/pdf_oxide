@@ -251,6 +251,8 @@ fn flatten_provides_font_resource_for_appearance() {
     );
 }
 
+// A Japanese value needs a face that has it, which `cjk-form-fonts` brings.
+#[cfg(feature = "cjk-form-fonts")]
 #[test]
 fn flatten_renders_cjk_value() {
     // The literal is encoded, so we assert structure: a text-showing operator
@@ -282,6 +284,8 @@ fn flatten_renders_emoji_value() {
 // fields, then flatten.
 // ---------------------------------------------------------------------------
 
+// Japanese values need a face that has them, which `cjk-form-fonts` brings.
+#[cfg(feature = "cjk-form-fonts")]
 #[test]
 fn fixture_fill_and_flatten_renders_and_cleans_up() {
     let bytes = cjk_form();

@@ -4,6 +4,7 @@
 //! the page does not use.
 
 use crate::cancel::CancelCheck;
+use crate::content::Operator;
 use crate::document::PdfDocument;
 use crate::editor::DocumentEditor;
 use crate::host::dispatch::{
@@ -89,6 +90,41 @@ fn assert_inherited_kept(bytes: &[u8], page: usize, what: &str) {
     assert_eq!(kept, Some(ObjectRef::new(7, 0)), "{what}, page {page}: the page's FlatAnnot0 was taken");
 }
 
+/// A redacted page lists no name it does not draw, so that nothing the
+/// redaction took stays listed. What it draws is all kept and resolves.
+fn assert_drawn_kept(bytes: &[u8], page: usize, what: &str) {
+    let doc = PdfDocument::from_bytes(bytes.to_vec()).unwrap();
+    let load = |o: &Object| match o {
+        Object::Reference(r) => doc.load_object(*r).unwrap(),
+        other => other.clone(),
+    };
+    let resources = resources_of(bytes.to_vec(), page);
+    let content = doc.get_page_content_data(page).unwrap();
+    let drawn: Vec<(&str, String)> = crate::content::parse_content_stream(&content)
+        .unwrap()
+        .into_iter()
+        .filter_map(|operator| match operator {
+            Operator::Tf { font, .. } => Some(("Font", font)),
+            Operator::Do { name } => Some(("XObject", name)),
+            _ => None,
+        })
+        .collect();
+    for (category, name) in [("Font", "F1"), ("XObject", "FlatAnnot0")] {
+        assert!(drawn.contains(&(category, name.to_string())), "{what}, page {page}: /{name} is not drawn: {drawn:?}");
+    }
+    for (category, name) in &drawn {
+        let entries = resources.get(*category).map(load);
+        let entry = entries.as_ref().and_then(|e| e.as_dict()).and_then(|d| d.get(name));
+        assert!(
+            entry.is_some_and(|entry| !matches!(load(entry), Object::Null)),
+            "{what}, page {page}: /{category} has no /{name}: {resources:?}"
+        );
+    }
+    let xobjects = load(&resources["XObject"]);
+    let kept = xobjects.as_dict().unwrap()["FlatAnnot0"].as_reference();
+    assert_eq!(kept, Some(ObjectRef::new(7, 0)), "{what}, page {page}: the page's FlatAnnot0 was taken");
+}
+
 fn edited(edit: impl FnOnce(&mut DocumentEditor)) -> Vec<u8> {
     let mut editor = open_editor_from_bytes(&inherited(), "inherited_resources");
     edit(&mut editor);
@@ -159,7 +195,7 @@ fn a_redaction_of_a_flattened_page_takes_no_name_the_page_uses() {
         edit_add_redaction(e, 1, [280.0, 280.0, 290.0, 290.0], None).unwrap();
         edit_apply_redactions(e, &CancelCheck::none()).unwrap();
     });
-    assert_inherited_kept(&out, 1, "flatten then redaction");
+    assert_drawn_kept(&out, 1, "flatten then redaction");
     assert_eq!(xobjects_of(&out).len(), 2, "the inherited one and the stamp");
 }
 
@@ -184,7 +220,7 @@ fn a_redaction_keeps_what_the_page_inherits() {
         edit_add_redaction(e, 1, [280.0, 280.0, 290.0, 290.0], None).unwrap();
         edit_apply_redactions(e, &CancelCheck::none()).unwrap();
     });
-    assert_inherited_kept(&out, 1, "redaction");
+    assert_drawn_kept(&out, 1, "redaction");
 }
 
 /// Same case for a page taken from another document.
