@@ -351,6 +351,12 @@ getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"],
 
 [dev-dependencies]
 tempfile = "3.27"
+# ── pdf_manipulator patch: the proofs' reference decodes the same samples on every CPU ──
+# `platform_independent` turns off jpeg-decoder's SIMD paths, which round one
+# level apart from its scalar ones on x86. A dev-dependency's features reach no
+# build of the library.
+jpeg-decoder = { version = "0.3", features = ["platform_independent"] }
+# ── end pdf_manipulator patch ──
 crc32fast = "1.5"
 wasm-bindgen-test = "0.3"
 hex-literal = "1.1.0"
