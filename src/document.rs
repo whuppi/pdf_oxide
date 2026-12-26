@@ -16592,7 +16592,7 @@ impl PdfDocument {
                 merged.text.push(' ');
             }
             merged.text.push_str(&s.text);
-            merged.ink = crate::fonts::ink::InkExtent::joined(merged.ink, s.ink);
+            merged.ink = crate::fonts::ink::SpanInk::joined(merged.ink, s.ink);
             x_max = x_max.max(s.bbox.x + s.bbox.width);
             merged.bbox.y = merged.bbox.y.min(s.bbox.y);
         }

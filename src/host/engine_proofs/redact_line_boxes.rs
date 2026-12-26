@@ -206,7 +206,7 @@ fn the_ink_of_a_span_is_a_box_that_takes_the_span_alone() {
             let source = three_lines(font, leading, "Td");
             let spans = PdfDocument::from_bytes(source.clone()).unwrap().extract_spans(0).unwrap();
             let hit = spans.iter().find(|span| span.text.contains("SECRET")).unwrap();
-            let ink = hit.ink.unwrap();
+            let ink = hit.ink.unwrap().extent();
             assert!(ink.top < 0.8 && ink.bottom > -0.3, "{}: {ink:?}", font.name);
             let (low, high) = (ink.bottom * hit.font_size, ink.top * hit.font_size);
             let left = left_of_each_line(&source, leading, low, high);

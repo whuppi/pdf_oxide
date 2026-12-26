@@ -377,7 +377,7 @@ impl Counter<'_> {
         let xobjects = xobject_refs(self.source, resources)?;
         for name in scope.used.xobjects() {
             crate::cancel::poll()?;
-            if let Some(form) = xobjects.get(name.as_str()) {
+            if let Some(form) = xobjects.get(name) {
                 self.count_form(*form, resources, 0)?;
             }
         }

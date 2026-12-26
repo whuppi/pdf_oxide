@@ -217,7 +217,7 @@ fn ink_box(span: &TextSpan) -> ((f32, f32), f32) {
     if span.char_widths.is_empty() {
         return ((x, y), height);
     }
-    let ink = span.ink.unwrap_or(crate::fonts::ink::InkExtent::EM);
+    let ink = span.ink.map_or(crate::fonts::ink::InkExtent::EM, crate::fonts::ink::SpanInk::extent);
     let below = (span.text_rise + ink.bottom) * height;
     let below = if span.mirrored { -below } else { below };
     let (sin, cos) = span.rotation_degrees.to_radians().sin_cos();

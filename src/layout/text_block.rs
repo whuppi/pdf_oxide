@@ -246,9 +246,10 @@ pub struct TextSpan {
     /// The lowest and highest ink of the glyphs the span shows, in ems from its
     /// baseline before the text rise. `None` for a span that inks nothing (a
     /// space, or one made up for a gap) and for one whose text is the
-    /// `/ActualText` of its glyphs: take `InkExtent::EM` where a box is needed.
+    /// `/ActualText` of its glyphs: take `InkExtent::EM` where a box is needed. Packed: see
+    /// [`crate::fonts::ink::SpanInk`].
     #[serde(skip)]
-    pub ink: Option<crate::fonts::ink::InkExtent>,
+    pub ink: Option<crate::fonts::ink::SpanInk>,
     // ── end pdf_manipulator patch ──
     /// Baseline shift of this run as a ratio of font size (`Ts ÷ font_size`),
     /// from the text-rise text-state parameter (ISO 32000-1 §9.3.7). `Ts > 0`

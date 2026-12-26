@@ -336,7 +336,7 @@ pub struct Scope {
     pub dropped_images: Vec<ObjectRef>,
     /// The resource names the operators the stream keeps use, of every kind:
     /// the rewritten resources hold these and the copies, and nothing else.
-    pub(crate) used: crate::host::resource_prune::Names,
+    pub(crate) used: crate::host::resource_prune::KeptNames,
     /// Whether a name the stream used now names a copy, or nothing: another
     /// resource dictionary may still hold the original under a name no
     /// content uses.

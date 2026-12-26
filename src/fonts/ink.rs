@@ -77,6 +77,70 @@ impl Default for InkExtent {
     }
 }
 
+/// The ink of a text span, kept in four bytes: thousandths of an em, the
+/// bottom rounded down and the top up, so the box never loses ink. A span
+/// record is held once for every run of a page, and the two floats of an
+/// [`InkExtent`] with their tag made each record eight bytes longer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SpanInk {
+    bottom: i16,
+    /// The top plus [`Self::BIAS`], never zero, so `Option<SpanInk>` takes no
+    /// tag.
+    top: std::num::NonZeroU16,
+}
+
+impl SpanInk {
+    const BIAS: i32 = 32_768;
+
+    /// A value an outline gives is a whole number of font units; one within
+    /// this of a thousandth is that thousandth, written inexactly.
+    const SLACK: f32 = 1.0e-3;
+
+    fn thousandths(ems: f32, up: bool) -> i32 {
+        let exact = ems * 1000.0;
+        let near = exact.round();
+        let whole = if (exact - near).abs() <= Self::SLACK {
+            near
+        } else if up {
+            exact.ceil()
+        } else {
+            exact.floor()
+        };
+        // A float past the range of an `i32` saturates.
+        whole as i32
+    }
+
+    /// The smallest packed extent that covers `extent`.
+    #[must_use]
+    pub fn of(extent: InkExtent) -> Self {
+        let bottom = Self::thousandths(extent.bottom, false).clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+        let top = Self::thousandths(extent.top, true).saturating_add(Self::BIAS).clamp(1, i32::from(u16::MAX));
+        Self {
+            bottom: bottom as i16,
+            top: std::num::NonZeroU16::new(top as u16).unwrap_or(std::num::NonZeroU16::MIN),
+        }
+    }
+
+    /// The extent, in ems from the baseline.
+    #[must_use]
+    pub fn extent(self) -> InkExtent {
+        InkExtent {
+            bottom: f32::from(self.bottom) / 1000.0,
+            top: (i32::from(self.top.get()) - Self::BIAS) as f32 / 1000.0,
+        }
+    }
+
+    /// The ink of two spans together; a span that shows no glyph adds none.
+    pub(crate) fn joined(one: Option<Self>, other: Option<Self>) -> Option<Self> {
+        match (one, other) {
+            (Some(one), Some(other)) => {
+                Some(Self { bottom: one.bottom.min(other.bottom), top: one.top.max(other.top) })
+            },
+            (one, other) => one.or(other),
+        }
+    }
+}
+
 /// The ink of one glyph, in ems from its origin.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GlyphInk {
@@ -203,14 +267,20 @@ pub(crate) fn standard_vertical(base_font: &str) -> Option<&'static StandardVert
     STANDARD.iter().find(|font| font.name == name)
 }
 
+/// The codes in one block of a simple font's memo.
+const BLOCK: usize = 16;
+
 /// What the outlines of a code say: its ink, `None` when it inks nothing.
 type Ink = Result<Option<GlyphInk>, Unreadable>;
 
 /// The extents a font has been asked for, each worked out once.
 #[derive(Debug, Default)]
 pub struct InkMemo {
-    /// By single-byte code.
-    simple: OnceLock<Box<[OnceLock<Ink>; 256]>>,
+    /// By single-byte code, in blocks of [`BLOCK`] codes, each made when one
+    /// of its codes is first asked for: a font pays for the codes a page
+    /// shows, and a page of thousands of fonts that each show one letter does
+    /// not hold a table of 256 for every one.
+    simple: [OnceLock<Box<[OnceLock<Ink>; BLOCK]>>; 256 / BLOCK],
     /// By CID.
     composite: Mutex<HashMap<u16, Ink>>,
     band: OnceLock<InkExtent>,
@@ -252,11 +322,10 @@ impl FontInfo {
     fn known_ink(&self, code: u16) -> Ink {
         match u8::try_from(code) {
             Ok(byte) if self.subtype != "Type0" => {
-                let codes = self
-                    .ink
-                    .simple
-                    .get_or_init(|| Box::new([const { OnceLock::new() }; 256]));
-                *codes[usize::from(byte)].get_or_init(|| self.read_ink(code))
+                let byte = usize::from(byte);
+                let block = self.ink.simple[byte / BLOCK]
+                    .get_or_init(|| Box::new([const { OnceLock::new() }; BLOCK]));
+                *block[byte % BLOCK].get_or_init(|| self.read_ink(code))
             },
             _ => {
                 use crate::cache::MutexExt;

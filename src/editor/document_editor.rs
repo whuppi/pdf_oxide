@@ -5524,7 +5524,7 @@ impl DocumentEditor {
     ) -> Result<Object> {
         let source = forms.source;
         let mut resources_dict = resources.as_dict().cloned().unwrap_or_default();
-        let mut used = scope.used.clone();
+        let mut used = scope.used.names();
         crate::host::resource_prune::complete(&mut used, &resources_dict, contents, forms)?;
         // The copies, under the names the pass wrote.
         let mut copies: HashMap<&str, Vec<(String, Object)>> = HashMap::new();

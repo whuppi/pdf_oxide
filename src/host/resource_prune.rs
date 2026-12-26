@@ -288,6 +288,101 @@ pub(crate) struct Names {
     pub(crate) sets: [HashSet<String>; 7],
 }
 
+/// The names the content a redaction wrote resolves, by kind. A redaction
+/// holds one for the page and one for every copy of a form until the save, and
+/// a form names a font or two: up to [`KeptNames::FEW`] names are a list in the
+/// bytes of the names, where the seven sets of a [`Names`] take 336 bytes
+/// empty. More than that are the sets, so a page of thousands of names is
+/// still looked up by hash.
+#[derive(Clone, Debug)]
+pub(crate) enum KeptNames {
+    Few(Vec<(u8, Box<str>)>),
+    Many(Box<Names>),
+}
+
+impl Default for KeptNames {
+    fn default() -> Self {
+        Self::Few(Vec::new())
+    }
+}
+
+impl PartialEq for KeptNames {
+    fn eq(&self, other: &Self) -> bool {
+        self.names() == other.names()
+    }
+}
+
+impl KeptNames {
+    const FEW: usize = 16;
+
+    /// Adds the names `op` uses.
+    pub(crate) fn record(&mut self, op: &Operator) {
+        let Some(kind) = kind_of(op) else { return };
+        for name in consumed_names(op).iter() {
+            self.add(kind, name);
+        }
+    }
+
+    /// Adds `name`, a property list.
+    pub(crate) fn add_properties(&mut self, name: &str) {
+        self.add(PROPERTIES, name);
+    }
+
+    /// Whether the subdictionary `key` of the resources needs its entry `name`.
+    pub(crate) fn uses(&self, key: &str, name: &str) -> bool {
+        match self {
+            Self::Many(names) => names.uses(key, name),
+            Self::Few(few) => KINDS.iter().position(|kind| *kind == key).is_some_and(|kind| {
+                few.iter().any(|(k, n)| usize::from(*k) == kind && &**n == name)
+            }),
+        }
+    }
+
+    /// The names of the XObjects.
+    pub(crate) fn xobjects(&self) -> Vec<&str> {
+        match self {
+            Self::Many(names) => names.xobjects().iter().map(String::as_str).collect(),
+            Self::Few(few) => {
+                few.iter().filter(|(k, _)| usize::from(*k) == XOBJECT).map(|(_, n)| &**n).collect()
+            },
+        }
+    }
+
+    /// The same names as sets.
+    pub(crate) fn names(&self) -> Names {
+        match self {
+            Self::Many(names) => (**names).clone(),
+            Self::Few(few) => {
+                let mut names = Names::default();
+                for (kind, name) in few {
+                    names.add(usize::from(*kind), name);
+                }
+                names
+            },
+        }
+    }
+
+    fn add(&mut self, kind: usize, name: &str) {
+        let few = match self {
+            Self::Many(names) => return names.add(kind, name),
+            Self::Few(few) => few,
+        };
+        if few.iter().any(|(k, n)| usize::from(*k) == kind && &**n == name) {
+            return;
+        }
+        if few.len() < Self::FEW {
+            // One name at a time: the list is short, and a growth by halves
+            // would hold room for four where a form has one.
+            few.reserve_exact(1);
+            few.push((kind as u8, name.into()));
+            return;
+        }
+        let mut names = self.names();
+        names.add(kind, name);
+        *self = Self::Many(Box::new(names));
+    }
+}
+
 /// A kept page of the document the save writes from.
 pub(crate) struct ScopePage {
     pub id: u32,
@@ -1764,7 +1859,15 @@ fn painted(
 
 /// Adds the names `op` used to `names`, by the kind of resource they name.
 fn record(op: &Operator, consumed: &[&str], names: &mut Names) {
-    let kind = match op {
+    let Some(kind) = kind_of(op) else { return };
+    for name in consumed {
+        names.add(kind, name);
+    }
+}
+
+/// The kind of resource the names `op` uses name, when it uses any.
+fn kind_of(op: &Operator) -> Option<usize> {
+    Some(match op {
         Operator::Tf { .. } => FONT,
         Operator::Do { .. } => XOBJECT,
         Operator::SetFillColorSpace { .. }
@@ -1775,11 +1878,8 @@ fn record(op: &Operator, consumed: &[&str], names: &mut Names) {
         Operator::PaintShading { .. } => SHADING,
         Operator::BeginMarkedContentDict { .. } => PROPERTIES,
         Operator::Other { name, .. } if name == "DP" => PROPERTIES,
-        _ => return,
-    };
-    for name in consumed {
-        names.add(kind, name);
-    }
+        _ => return None,
+    })
 }
 
 fn dict_of(obj: &Object) -> Option<&Dict> {

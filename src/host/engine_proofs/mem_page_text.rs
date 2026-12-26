@@ -823,6 +823,9 @@ fn a_span_costs_what_its_fields_and_its_buffers_hold() {
         println!("  padding {padding}");
         let sizes: usize = fields.iter().map(|f| f.2).sum();
         assert_eq!(sizes + padding, record, "the fields and the padding are the record");
+        // The ink of a span sits in bytes the record had spare: a field that
+        // makes the record longer is paid once for every run of a page.
+        assert!(record <= 192, "the span record is {record} bytes, over 192");
 
         let text: usize = spans.iter().map(|s| s.text.capacity()).sum();
         let widths: usize = spans.iter().map(|s| 4 * s.char_widths.capacity()).sum();
@@ -860,4 +863,67 @@ fn a_span_costs_what_its_fields_and_its_buffers_hold() {
             per(positional)
         );
     });
+}
+
+/// The ink a span keeps is four bytes with no tag, covers the extent it was
+/// made from, and gives a font's thousandths back as they were written. No
+/// Dart battery can observe this: a search hit's box is the same to a point's
+/// thousandth, and only the engine sees the bytes of a span.
+#[test]
+fn the_ink_of_a_span_is_four_bytes_that_cover_its_extent() {
+    use crate::fonts::ink::{InkExtent, SpanInk};
+    assert_eq!(std::mem::size_of::<Option<SpanInk>>(), 4);
+    // What the standard fonts state, in thousandths: unchanged.
+    for (bottom, top) in [(-0.30, 1.0), (-0.225, 0.775), (-0.218, 0.782), (-0.269, 0.935), (0.0, 0.0)] {
+        let extent = InkExtent { bottom, top };
+        assert_eq!(SpanInk::of(extent).extent(), extent);
+    }
+    // An outline in other units: never smaller, and within a thousandth.
+    for units in [2048.0_f32, 1024.0, 4096.0, 2816.0] {
+        for (low, high) in [(-431.0_f32, 1466.0), (-1.0, 1.0), (-600.0, 2900.0), (37.0, 1409.0)] {
+            let extent = InkExtent { bottom: low / units, top: high / units };
+            let kept = SpanInk::of(extent).extent();
+            assert!(kept.bottom <= extent.bottom + 1.0e-6 && kept.top >= extent.top - 1.0e-6, "{extent:?} kept as {kept:?}");
+            assert!(extent.bottom - kept.bottom < 0.0011 && kept.top - extent.top < 0.0011, "{extent:?} kept as {kept:?}");
+        }
+    }
+    // Past what the bytes hold, the nearest end, never a wrapped value.
+    let far = SpanInk::of(InkExtent { bottom: -1.0e9, top: 1.0e9 }).extent();
+    assert!(far.bottom <= -32.0 && far.top >= 32.0, "{far:?}");
+    // Two spans together reach as far as either.
+    let one = SpanInk::of(InkExtent { bottom: -0.2, top: 0.7 });
+    let other = SpanInk::of(InkExtent { bottom: -0.1, top: 0.9 });
+    assert_eq!(SpanInk::joined(Some(one), Some(other)).unwrap().extent(), InkExtent { bottom: -0.2, top: 0.9 });
+    assert_eq!(SpanInk::joined(None, Some(other)), Some(other));
+    assert_eq!(SpanInk::joined(None, None), None);
+}
+
+/// The names a redacted content keeps are a short list while they are few and
+/// the sets past that, and say the same either way. The memprobe row
+/// `redact forms` holds the engine to the bytes: one of these is held for every
+/// copy of a form until the save.
+#[test]
+fn the_names_a_redaction_keeps_are_a_list_while_few_and_sets_after() {
+    use crate::host::resource_prune::KeptNames;
+    assert!(std::mem::size_of::<KeptNames>() <= 24, "{}", std::mem::size_of::<KeptNames>());
+    let mut kept = KeptNames::default();
+    for i in 0..16 {
+        kept.add_properties(&format!("P{i}"));
+        kept.add_properties(&format!("P{i}"));
+    }
+    assert!(matches!(&kept, KeptNames::Few(few) if few.len() == 16), "{kept:?}");
+    let few = kept.clone();
+    kept.add_properties("P16");
+    assert!(matches!(kept, KeptNames::Many(_)), "{kept:?}");
+    for i in 0..17 {
+        assert!(kept.uses("Properties", &format!("P{i}")), "P{i}");
+        assert_eq!(few.uses("Properties", &format!("P{i}")), i < 16, "P{i}");
+        assert!(!kept.uses("Font", &format!("P{i}")), "a name is kept under its kind");
+    }
+    assert!(!kept.uses("Properties", "P17") && kept.xobjects().is_empty());
+    let mut again = few.clone();
+    again.add_properties("P16");
+    assert_eq!(again, kept);
+    assert_ne!(few, kept);
+    assert_eq!(few.names(), { let mut n = kept.names(); n.sets[6].remove("P16"); n });
 }

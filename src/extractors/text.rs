@@ -5714,7 +5714,7 @@ impl<'doc> TextExtractor<'doc> {
                     current.text.len()
                 );
 
-                current.ink = InkExtent::joined(current.ink, span.ink);
+                current.ink = crate::fonts::ink::SpanInk::joined(current.ink, span.ink);
 
                 // Put modified current back
                 // ── pdf_manipulator patch: the open span's character count and script are kept ──
@@ -8086,7 +8086,7 @@ impl<'doc> TextExtractor<'doc> {
             rtl_draw_logical: false,
             mirrored: buffer.mirrored,
             page_rotation_applied: 0,
-            ink: buffer.ink,
+            ink: buffer.ink.map(crate::fonts::ink::SpanInk::of),
         };
         self.span_sequence_counter += 1;
 
@@ -8645,7 +8645,7 @@ impl<'doc> TextExtractor<'doc> {
             rtl_draw_logical: false,
             mirrored: run_is_mirrored(&state.ctm.multiply(&state.text_matrix)),
             page_rotation_applied: 0,
-            ink,
+            ink: ink.map(crate::fonts::ink::SpanInk::of),
         };
 
         // Step 6: Increment sequence counter and add to spans
@@ -9598,7 +9598,7 @@ impl<'doc> TextExtractor<'doc> {
                     rtl_draw_logical: false,
                     mirrored: buffer.mirrored,
                     page_rotation_applied: 0,
-                    ink: buffer.ink,
+                    ink: buffer.ink.map(crate::fonts::ink::SpanInk::of),
                 };
                 self.span_sequence_counter += 1;
 
