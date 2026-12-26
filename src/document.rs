@@ -3935,8 +3935,10 @@ impl PdfDocument {
 
         // A header that cannot be read: the offset may point into the object's
         // body or past its start, so the header before it is tried, then the
-        // one a scan of the file finds. No header anywhere is no object, which
-        // is the null object (7.3.10).
+        // one a scan of the file finds. An entry at offset 0 with no header
+        // anywhere is how a broken writer lists no object: the null object
+        // (7.3.10). Any other entry names bytes that were the object, so it is
+        // an error, and a save does not drop it.
         let parsed = header.and_then(|(number, generation, body_at)| Some((number?, generation?, body_at)));
         let Some((obj_num, gen_num, content_start)) = parsed else {
             if !already_corrected {
@@ -3948,7 +3950,7 @@ impl PdfDocument {
                     Ok(found) if found != offset => {
                         return self.load_uncompressed_object_impl::<N>(obj_ref, found, true, facts);
                     },
-                    Err(Error::ObjectNotFound(..)) => {
+                    Err(Error::ObjectNotFound(..)) if offset == 0 => {
                         log::warn!("Object {} {} is nowhere in the file, treating as Null per §7.3.10", obj_ref.id, obj_ref.gen);
                         return Ok(Object::Null);
                     },
@@ -5515,7 +5517,8 @@ impl PdfDocument {
     /// kid counts its own `/Count` when it has kids and one page when it has
     /// none (ISO 32000-1 7.7.3.2). A count that is too small would hide the
     /// pages past it, and a save would drop them; the answer is never less than
-    /// `count`, and is worked out once.
+    /// `count`, and is worked out once. A count that is the number of kids is
+    /// not checked.
     fn page_count_its_kids_bear_out(&self, root: &HashMap<String, Object>, count: usize) -> Result<usize> {
         // A count of none has its own rescue in `page_count`.
         if count == 0 {
@@ -5524,8 +5527,14 @@ impl PdfDocument {
         if let Some(&checked) = self.checked_page_count.get() {
             return Ok(checked);
         }
+        let kids = root.get("Kids").and_then(|k| k.as_array()).map_or(&[][..], |k| k.as_slice());
+        // A flat tree that counts its kids is believed: loading them all is
+        // one read of the source for every page of an ordinary file.
+        if kids.len() == count {
+            return Ok(count);
+        }
         let mut below = 0usize;
-        for kid in root.get("Kids").and_then(|k| k.as_array()).into_iter().flatten() {
+        for kid in kids {
             crate::cancel::poll()?;
             let node = kid.as_reference().and_then(|r| self.load_object(r).ok());
             let held = match node.as_ref().and_then(|n| n.as_dict()) {

@@ -75,3 +75,15 @@ fn a_reference_to_an_object_the_file_holds_none_of_is_null() {
         }
     }
 }
+
+/// No Dart battery reads one object by its number. The table says object 4 is
+/// in use where no header is, and the file holds none: it was there, so it is
+/// not the null object.
+#[test]
+fn an_entry_that_points_at_no_object_is_an_error() {
+    let mut pdf = file(b"4 0 obj\n", false);
+    let header = pdf.windows(8).position(|w| w == b"4 0 obj\n").expect("the header");
+    pdf[header..header + 7].copy_from_slice(b"garbage");
+    let doc = PdfDocument::from_bytes(pdf).expect("opens");
+    assert!(doc.load_object(ObjectRef::new(4, 0)).is_err());
+}
