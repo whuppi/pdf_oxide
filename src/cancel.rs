@@ -146,9 +146,9 @@ impl CancelCheck {
 /// Iterations of an inner loop between two polls of a [`CancelCheck`]: a
 /// poll is a relaxed atomic load, cheap, but not free in a loop whose body is
 /// a few instructions.
-pub(crate) const STRIDE: u32 = 4096;
+pub(crate) const POLL_STRIDE: u32 = 4096;
 
-/// Polls a [`CancelCheck`] once per [`STRIDE`] iterations of an inner loop.
+/// Polls a [`CancelCheck`] once per [`POLL_STRIDE`] iterations of an inner loop.
 pub(crate) struct Stride<'a> {
     cancel: Option<&'a CancelCheck>,
     count: u32,
@@ -165,10 +165,10 @@ impl<'a> Stride<'a> {
         Self { cancel: None, count: 0 }
     }
 
-    /// Counts one iteration; every [`STRIDE`]th one checks for a cancel.
+    /// Counts one iteration; every [`POLL_STRIDE`]th one checks for a cancel.
     pub(crate) fn tick(&mut self) -> Result<()> {
         self.count = self.count.wrapping_add(1);
-        if self.count % STRIDE != 0 {
+        if self.count % POLL_STRIDE != 0 {
             return Ok(());
         }
         match self.cancel {
