@@ -123,6 +123,14 @@ pub struct SignatureInfo {
     /// Signing time as printed in the signature, in seconds since the
     /// epoch; `None` when absent or unparsable.
     pub signing_time: Option<i64>,
+    /// What follows the revision the signature covers: `none`,
+    /// `validationData`, `signatures`, `formFilling`, `annotations` or
+    /// `other`.
+    pub updates_after_signing: &'static str,
+    /// The most the signature's `/DocMDP` permits after it.
+    pub permitted_updates: Option<&'static str>,
+    /// The size of that revision, in bytes from the file's start.
+    pub signed_size_bytes: Option<u64>,
     /// The certificate whose key was checked.
     #[cfg(feature = "signatures")]
     pub(crate) certificate: Option<super::verify::CertificateFacts>,
@@ -454,19 +462,35 @@ pub fn search_text(
     }
 }
 
+/// The signature fields whose value is not blank.
+#[cfg(feature = "signatures")]
+fn signed_fields(doc: &PdfDocument) -> Result<Vec<super::signature_fields::SignatureField>> {
+    let mut fields = Vec::new();
+    for field in super::signature_fields::signature_fields(doc)? {
+        let blank = match field.value.as_reference() {
+            Some(r) => doc.load_object(r)? == crate::object::Object::Null,
+            None => false,
+        };
+        if !blank {
+            fields.push(field);
+        }
+    }
+    Ok(fields)
+}
+
 /// Enumerate digital signatures in the document, each one's digest and
 /// signer key checked against the bytes its `/ByteRange` covers.
 pub fn get_signatures(_doc: &mut PdfDocument) -> Result<SignaturesResult> {
     #[cfg(feature = "signatures")]
     {
-        let sigs = crate::signatures::enumerate_signatures(_doc)?;
-        let statuses = super::verify::verify_all(_doc, &sigs)?;
-        let signatures = sigs
-            .iter()
-            .zip(statuses)
-            .map(|(s, status)| {
+        let fields = signed_fields(_doc)?;
+        let statuses = super::verify::verify_all(_doc, &fields)?;
+        let signatures = statuses
+            .into_iter()
+            .map(|status| {
                 use super::verify::SigCheck;
                 let valid = status.check == SigCheck::Valid;
+                let stated = status.stated;
                 SignatureInfo {
                     status: match status.check {
                         SigCheck::Valid => "valid",
@@ -476,10 +500,13 @@ pub fn get_signatures(_doc: &mut PdfDocument) -> Result<SignaturesResult> {
                     covers_whole_document: status.covers_whole_document,
                     digest: status.digest,
                     signer_name: status.certificate.as_ref().filter(|_| valid).and_then(|c| c.common_name.clone()),
-                    stated_name: s.signer_name.clone(),
-                    reason: s.reason.clone(),
-                    location: s.location.clone(),
-                    signing_time: s.signing_time.as_deref().and_then(crate::signatures::parse_pdf_date_to_epoch),
+                    stated_name: stated.signer_name,
+                    reason: stated.reason,
+                    location: stated.location,
+                    signing_time: stated.signing_time.as_deref().and_then(crate::signatures::parse_pdf_date_to_epoch),
+                    updates_after_signing: status.updates.wire(),
+                    permitted_updates: status.permitted.map(super::signature_changes::Updates::wire),
+                    signed_size_bytes: status.signed_size,
                     certificate: status.certificate,
                 }
             })
@@ -498,8 +525,8 @@ pub fn get_signatures(_doc: &mut PdfDocument) -> Result<SignaturesResult> {
 pub fn verify_signatures(doc: &mut PdfDocument) -> Result<Option<&'static str>> {
     #[cfg(feature = "signatures")]
     {
-        let sigs = crate::signatures::enumerate_signatures(doc)?;
-        let statuses = super::verify::verify_all(doc, &sigs)?;
+        let fields = signed_fields(doc)?;
+        let statuses = super::verify::verify_all(doc, &fields)?;
         Ok(super::verify::document_status(&statuses))
     }
     #[cfg(not(feature = "signatures"))]

@@ -24,7 +24,10 @@ op_unit!(
             w.put_map_list("signatures", result.signatures.len(), |i, item| {
                 let s = &result.signatures[i];
                 item.put_str("status", s.status);
-                item.put_bool("coversWholeDocument", s.covers_whole_document);
+                item.put_str("updatesAfterSigning", s.updates_after_signing);
+                if let Some(limit) = s.permitted_updates {
+                    item.put_str("permittedUpdates", limit);
+                }
                 let texts = [
                     ("digest", s.digest),
                     ("signerName", s.signer_name.as_deref()),
@@ -39,6 +42,9 @@ op_unit!(
                 }
                 if let Some(secs) = s.signing_time {
                     item.put_i64("signingTime", secs);
+                }
+                if let Some(size) = s.signed_size_bytes {
+                    item.put_i64("signedSizeBytes", size as i64);
                 }
                 #[cfg(feature = "signatures")]
                 if let Some(cert) = &s.certificate {
