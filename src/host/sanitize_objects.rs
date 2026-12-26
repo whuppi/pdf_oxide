@@ -1,7 +1,7 @@
 //! Sanitize for every object but the catalog: what `sanitize_catalog` does
 //! to the catalog, `sanitize_object` does to each other object, so a page's
 //! `/AA`, a field's action, a link's JavaScript, a file attachment annotation
-//! and an image's XMP packet go too. A pure function over one object, with
+//! and an image's metadata go too. A pure function over one object, with
 //! the document injected as a resolver.
 
 use std::collections::HashMap;
@@ -22,6 +22,12 @@ fn is_name(d: &HashMap<String, Object>, key: &str, value: &str) -> bool {
     matches!(d.get(key), Some(Object::Name(n)) if n == value)
 }
 
+/// The annotations whose payload is a file or media: each goes whole with the
+/// attachments. Sound, movie, screen, 3D and rich media annotations hold their
+/// media as a stream, a file or a model.
+const MEDIA_ANNOTATIONS: [&str; 6] =
+    ["FileAttachment", "Sound", "Movie", "Screen", "RichMedia", "3D"];
+
 /// What one pass over a non-catalog object removes.
 struct ObjectScrub<'a> {
     opts: &'a RedactionOptions,
@@ -31,6 +37,13 @@ struct ObjectScrub<'a> {
 }
 
 impl ObjectScrub<'_> {
+    fn resolved(&self, obj: &Object) -> Option<Object> {
+        match obj {
+            Object::Reference(r) => (self.resolve)(r.id),
+            other => Some(other.clone()),
+        }
+    }
+
     /// `obj`, or the object a reference names, satisfies `test`.
     fn is(&self, obj: &Object, test: impl Fn(&HashMap<String, Object>) -> bool) -> bool {
         match obj {
@@ -43,21 +56,51 @@ impl ObjectScrub<'_> {
     }
 
     fn is_javascript_action(&self, obj: &Object) -> bool {
-        self.is(obj, |d| is_name(d, "S", "JavaScript") || d.contains_key("JS"))
+        self.is(obj, |d| self.runs_javascript(d))
     }
 
-    fn is_file_attachment(&self, obj: &Object) -> bool {
-        self.is(obj, |d| is_name(d, "Subtype", "FileAttachment"))
+    /// A script, an action that holds one beside what it does, or a link to a
+    /// `javascript:` address, which a viewer runs as one.
+    fn runs_javascript(&self, d: &HashMap<String, Object>) -> bool {
+        is_name(d, "S", "JavaScript")
+            || d.contains_key("JS")
+            || (is_name(d, "S", "URI")
+                && d.get("URI").and_then(|uri| self.resolved(uri)).is_some_and(|uri| match uri {
+                    Object::String(uri) => {
+                        let uri = crate::object::decode_pdf_text_string(&uri);
+                        // An address is read past the blanks and breaks in it.
+                        let scheme: String = uri
+                            .chars()
+                            .filter(|c| !c.is_whitespace() && !c.is_control())
+                            .take("javascript:".len())
+                            .collect();
+                        scheme.eq_ignore_ascii_case("javascript:")
+                    },
+                    _ => false,
+                }))
+    }
+
+    fn is_media(&self, obj: &Object) -> bool {
+        self.is(obj, is_media_annotation)
     }
 
     fn dict(&mut self, d: &mut HashMap<String, Object>) -> bool {
         let mut changed = false;
         let keys: Vec<String> = d.keys().cloned().collect();
+        let sound_action = is_name(d, "S", "Sound");
         for key in keys {
             let value = &d[&key];
             let removed = match key.as_str() {
-                "AA" if self.opts.remove_javascript => Some(&mut self.counts.javascript),
-                "A" | "Next" | "OpenAction"
+                "AA" | "OnInstantiate" if self.opts.remove_javascript => {
+                    Some(&mut self.counts.javascript)
+                },
+                "Scripts"
+                    if self.opts.remove_javascript
+                        && matches!(self.resolved(value), Some(Object::Array(_))) =>
+                {
+                    Some(&mut self.counts.javascript)
+                },
+                "A" | "PA" | "Next" | "OpenAction"
                     if self.opts.remove_javascript && self.is_javascript_action(value) =>
                 {
                     Some(&mut self.counts.javascript)
@@ -65,7 +108,12 @@ impl ObjectScrub<'_> {
                 "EF" | "AF" if self.opts.remove_embedded_files => {
                     Some(&mut self.counts.embedded_files)
                 },
-                "Metadata" if self.opts.scrub_metadata => Some(&mut self.counts.metadata_streams),
+                "Sound" if self.opts.remove_embedded_files && sound_action => {
+                    Some(&mut self.counts.embedded_files)
+                },
+                "Metadata" | "PieceInfo" if self.opts.scrub_metadata => {
+                    Some(&mut self.counts.metadata_streams)
+                },
                 _ => None,
             };
             if let Some(count) = removed {
@@ -84,10 +132,10 @@ impl ObjectScrub<'_> {
         changed
     }
 
-    /// Drops the elements that are JavaScript actions or file attachment
-    /// annotations. A referenced element is loaded only when `resolve_refs`
-    /// says the array can hold one (`/Annots`, `/Next`, or an indirect array,
-    /// whose key is not known here); an inline element is always read.
+    /// Drops the elements that are JavaScript actions or media annotations. A
+    /// referenced element is loaded only when `resolve_refs` says the array
+    /// can hold one (`/Annots`, `/Next`, or an indirect array, whose key is
+    /// not known here); an inline element is always read.
     fn array(&mut self, a: &mut Vec<Object>, resolve_refs: bool) -> bool {
         let mut changed = false;
         let mut kept = Vec::with_capacity(a.len());
@@ -95,7 +143,7 @@ impl ObjectScrub<'_> {
             let readable = resolve_refs || !matches!(element, Object::Reference(_));
             let count = if readable && self.opts.remove_javascript && self.is_javascript_action(&element) {
                 Some(&mut self.counts.javascript)
-            } else if readable && self.opts.remove_embedded_files && self.is_file_attachment(&element) {
+            } else if readable && self.opts.remove_embedded_files && self.is_media(&element) {
                 Some(&mut self.counts.embedded_files)
             } else {
                 None
@@ -120,53 +168,88 @@ impl ObjectScrub<'_> {
             _ => false,
         }
     }
+
+    /// Whether the object `d` itself goes: what still names it, such as the
+    /// structure tree, a popup or a reply, must not keep it in the file.
+    fn goes_whole(&self, d: &HashMap<String, Object>) -> bool {
+        (self.opts.remove_javascript && d.contains_key("S") && self.runs_javascript(d))
+            || (self.opts.remove_embedded_files && is_media_annotation(d))
+    }
+}
+
+/// Whether `d` is an annotation of one of [`MEDIA_ANNOTATIONS`]: a model stream
+/// and a 3D view have a `/Subtype` too, but no `/Rect`.
+fn is_media_annotation(d: &HashMap<String, Object>) -> bool {
+    MEDIA_ANNOTATIONS.iter().any(|subtype| is_name(d, "Subtype", subtype))
+        && !d.get("Type").and_then(Object::as_name).is_some_and(|kind| kind != "Annot")
 }
 
 /// One non-catalog object with what `opts` strips removed, or `None` when
 /// nothing changed. The scrub reaches every inline dictionary and array
 /// inside the object:
 ///
-/// * `remove_javascript`     → every `/AA`; any `/A`, `/Next` or `/OpenAction`
-///   value, and any element of a `/Next` array, that is a JavaScript action
-///   (`/S /JavaScript` or a `/JS` key), inline or referenced
+/// * `remove_javascript`     → every `/AA`; any `/A`, `/PA`, `/Next` or
+///   `/OpenAction` value, and any element of a `/Next` array, that is a
+///   JavaScript action (`/S /JavaScript`, a `/JS` key, or a link to a
+///   `javascript:` address), inline or referenced; the script a 3D model runs
+///   (`/OnInstantiate`) and those of rich media (`/Scripts`)
 /// * `remove_embedded_files` → every `/EF` and `/AF`; elements of an `/Annots`
-///   array that are `FileAttachment` annotations (an indirect `/Annots` array
-///   is an object of its own and loses them when it is the object scrubbed)
-/// * `scrub_metadata`        → every `/Metadata`
+///   array that are [`MEDIA_ANNOTATIONS`] (an indirect `/Annots` array is an
+///   object of its own and loses them when it is the object scrubbed); the
+///   sound of a sound action
+/// * `scrub_metadata`        → every `/Metadata` and `/PieceInfo`, and the
+///   metadata inside a JPEG or JPEG 2000 file
 ///
+/// An object that is itself such an action or annotation becomes null.
 /// `resolve` loads an indirect object. The ids every removed value
 /// references go to `roots`, for the engine to drop what nothing else reaches.
+///
+/// # Errors
+/// When an image file cannot be read to the end.
 pub fn sanitize_object(
     obj: &Object,
     opts: &RedactionOptions,
     resolve: impl Fn(u32) -> Option<Object>,
     roots: &mut Vec<u32>,
     counts: &mut SanitizeCounts,
-) -> Option<Object> {
+) -> crate::error::Result<Option<Object>> {
     let mut scrub = ObjectScrub {
         opts,
         resolve: &resolve,
         roots,
         counts,
     };
-    match obj {
+    if let Object::Dictionary(d) = obj {
+        if scrub.goes_whole(d) {
+            collect_ref_ids(obj, scrub.roots);
+            return Ok(Some(Object::Null));
+        }
+    }
+    Ok(match obj {
         Object::Dictionary(d) => {
             let mut d = d.clone();
             scrub.dict(&mut d).then_some(Object::Dictionary(d))
         },
         Object::Stream { dict, body } => {
             let mut dict = dict.clone();
-            scrub.dict(&mut dict).then(|| Object::Stream {
-                dict,
-                body: body.clone(),
-            })
+            let mut changed = scrub.dict(&mut dict);
+            let mut body = std::borrow::Cow::Borrowed(body);
+            if opts.scrub_metadata {
+                let image = crate::host::image_metadata::without_metadata(&dict, &body, &resolve)?;
+                if let Some((without, left)) = image {
+                    (dict, body) = (without, std::borrow::Cow::Owned(left));
+                    counts.metadata_streams += 1;
+                    changed = true;
+                }
+            }
+            changed.then(|| Object::Stream { dict, body: body.into_owned() })
         },
         Object::Array(a) => {
             let mut a = a.clone();
             scrub.array(&mut a, true).then_some(Object::Array(a))
         },
         _ => None,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -197,7 +280,7 @@ mod tests {
     ) -> (Option<Object>, Vec<u32>, SanitizeCounts) {
         let mut roots = Vec::new();
         let mut counts = SanitizeCounts::default();
-        let out = sanitize_object(obj, opts, resolve, &mut roots, &mut counts);
+        let out = sanitize_object(obj, opts, resolve, &mut roots, &mut counts).unwrap();
         (out, roots, counts)
     }
 

@@ -99,7 +99,8 @@ fn as_owned_dict(
 ///
 /// * `scrub_metadata`      → `/Metadata` (catalog XMP)
 /// * `remove_javascript`   → `/OpenAction`, `/AA`, `/Names/JavaScript`
-/// * `remove_embedded_files` → `/Names/EmbeddedFiles`
+/// * `remove_embedded_files` → `/Names/EmbeddedFiles`, `/Names/Renditions`
+///   and `/Names/AlternatePresentations`
 ///
 /// `/Names` is re-emitted inline with the scrubbed sub-entries removed;
 /// if it ends up empty it is dropped entirely. `resolve` dereferences an
@@ -149,6 +150,14 @@ pub fn sanitize_catalog(
                     collect_ref_ids(&o, &mut roots);
                     counts.embedded_files += 1;
                 }
+                // backport of upstream 0.3.81: the other trees that hold media
+                for key in ["Renditions", "AlternatePresentations"] {
+                    if let Some(o) = names.remove(key) {
+                        collect_ref_ids(&o, &mut roots);
+                        counts.embedded_files += 1;
+                    }
+                }
+                // end backport
             }
             if names.is_empty() {
                 out.remove("Names");

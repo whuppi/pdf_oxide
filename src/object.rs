@@ -34,6 +34,9 @@ pub struct Extent {
     obj: ObjectRef,
     /// The stream is never enciphered: see [`crate::encryption::stream::is_exempt`].
     exempt: bool,
+    /// Ranges of the decrypted data that a reader leaves out: the metadata of
+    /// an image file, dropped without holding the image.
+    dropped: Option<Arc<[crate::host::image_metadata::Range]>>,
 }
 
 impl Extent {
@@ -44,7 +47,7 @@ impl Extent {
         obj: ObjectRef,
         dict: &std::collections::HashMap<String, Object>,
     ) -> Self {
-        Self { source, start, len, obj, exempt: crate::encryption::stream::is_exempt(dict) }
+        Self { source, start, len, obj, exempt: crate::encryption::stream::is_exempt(dict), dropped: None }
     }
 
     /// The stored length, which for an encrypted source is the length of the
@@ -76,6 +79,13 @@ impl Extent {
     }
 
     fn raw_reader(&self) -> Result<Box<dyn Read + '_>> {
+        if let Some(dropped) = &self.dropped {
+            let whole = Self { dropped: None, ..self.clone() };
+            return Ok(Box::new(crate::host::image_metadata::Without::new(
+                whole.owned_reader()?,
+                Arc::clone(dropped),
+            )));
+        }
         let stored = self.stored_reader();
         if self.exempt {
             return Ok(Box::new(stored));
@@ -92,6 +102,13 @@ impl Extent {
     /// [`Self::raw_reader`] that owns what it reads from, so it can outlive
     /// the borrow of the object it was made from.
     fn owned_reader(&self) -> Result<Box<dyn Read>> {
+        if let Some(dropped) = &self.dropped {
+            let whole = Self { dropped: None, ..self.clone() };
+            return Ok(Box::new(crate::host::image_metadata::Without::new(
+                whole.owned_reader()?,
+                Arc::clone(dropped),
+            )));
+        }
         let stored =
             crate::source::OwnedSourceRead::new(Arc::clone(&self.source), self.start, self.len);
         if self.exempt {
@@ -112,6 +129,7 @@ impl PartialEq for Extent {
         Arc::ptr_eq(&self.source, &other.source)
             && self.start == other.start
             && self.len == other.len
+            && self.dropped == other.dropped
     }
 }
 
@@ -123,7 +141,7 @@ impl std::fmt::Debug for Extent {
 
 impl StreamBody {
     /// The stored length: the bytes held, or the window's length (for an
-    /// encrypted source, the ciphertext's).
+    /// encrypted source, the ciphertext's; with ranges left out, theirs too).
     pub fn len(&self) -> u64 {
         match self {
             StreamBody::Inline(bytes) => bytes.len() as u64,
@@ -179,13 +197,33 @@ impl StreamBody {
     /// constant memory.
     pub fn decrypted_len(&self) -> Result<u64> {
         match self {
-            StreamBody::Extent(extent) if !extent.exempt && extent.source.handler().is_some() => {
+            StreamBody::Extent(extent)
+                if extent.dropped.is_some()
+                    || (!extent.exempt && extent.source.handler().is_some()) =>
+            {
                 let mut counter = crate::source::Counter::default();
                 std::io::copy(&mut extent.raw_reader()?, &mut counter)
                     .map_err(crate::encryption::stream::from_io)?;
                 Ok(counter.0)
             },
             other => Ok(other.len()),
+        }
+    }
+
+    /// This data without `ranges`, which are sorted, apart and counted in the
+    /// decrypted data. An extent stays one.
+    pub(crate) fn without(&self, ranges: Vec<crate::host::image_metadata::Range>) -> Result<Self> {
+        match self {
+            StreamBody::Extent(extent) if extent.dropped.is_none() => {
+                Ok(StreamBody::Extent(Extent { dropped: Some(ranges.into()), ..extent.clone() }))
+            },
+            body => {
+                let mut kept = Vec::new();
+                crate::host::image_metadata::Without::new(body.raw_reader()?, ranges.into())
+                    .read_to_end(&mut kept)
+                    .map_err(crate::encryption::stream::from_io)?;
+                Ok(kept.into())
+            },
         }
     }
 

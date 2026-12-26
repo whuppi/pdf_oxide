@@ -13158,7 +13158,7 @@ impl DocumentEditor {
             |id| self.source.load_object(ObjectRef { id, gen: 0 }).ok(),
             &mut removed_roots,
             &mut counts,
-        )
+        )?
         .unwrap_or(catalog_object);
         let mut ids = self.source.all_object_ids();
         ids.extend(self.modified_objects.keys().copied());
@@ -13184,7 +13184,7 @@ impl DocumentEditor {
                         },
                         &mut removed_roots,
                         &mut counts,
-                    ) {
+                    )? {
                         staged.push((id, scrubbed));
                     }
                 }
