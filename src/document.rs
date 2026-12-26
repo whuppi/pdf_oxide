@@ -704,6 +704,9 @@ pub struct PdfDocument {
     page_walks: AtomicUsize,
     /// The pages of a tree whose root `/Count` was held against its kids.
     checked_page_count: std::sync::OnceLock<usize>,
+    /// Whether the tree names a freed object as a kid, so its walked pages are
+    /// all the pages there are.
+    freed_kid: AtomicBool,
     /// Catalogs read, for the proofs: each read copies the whole catalog.
     #[cfg(test)]
     pub(crate) catalog_reads: AtomicUsize,
@@ -1374,6 +1377,7 @@ impl PdfDocument {
             page_walks: _,
             // Of the source's own tree, which no edit changes.
             checked_page_count: _,
+            freed_kid: _,
             #[cfg(test)]
                 catalog_reads: _,
             #[cfg(test)]
@@ -1674,7 +1678,7 @@ impl PdfDocument {
         // ── pdf_manipulator patch: the Source reports to the document's warning sink ──
         let warnings = Arc::new(crate::extractors::warnings::WarningSink::new());
         // ── end pdf_manipulator patch ──
-        let document = Self {
+        let mut document = Self {
             // ── pdf_manipulator patch: the reader and the encryption handler live in the Source ──
             source: Arc::new(Source::new(reader, Arc::clone(&warnings))),
             // ── end pdf_manipulator patch ──
@@ -1714,6 +1718,7 @@ impl PdfDocument {
             page_walks: AtomicUsize::new(0),
             // ── pdf_manipulator patch: backport of upstream 0.3.81: a page tree that counts too few keeps its pages ──
             checked_page_count: std::sync::OnceLock::new(),
+            freed_kid: AtomicBool::new(false),
             // ── end pdf_manipulator patch ──
             #[cfg(test)]
             catalog_reads: AtomicUsize::new(0),
@@ -1764,6 +1769,10 @@ impl PdfDocument {
         // for a truncated file) into the object cache. They have no byte offset,
         // so `load_object` - which checks the cache before the xref - is the only
         // way to reach them. Done before encryption init so the /Root resolves.
+        // ── pdf_manipulator patch: a freed page is not a page ──
+        document.believe_the_bodies_over_long_entries()?;
+        // ── end pdf_manipulator patch ──
+
         if !synthetic_objects.is_empty() {
             let mut cache = document.object_cache.lock_or_recover();
             for (obj_ref, obj) in synthetic_objects {
@@ -2786,6 +2795,66 @@ impl PdfDocument {
             crate::xref::XRefEntryType::Compressed => 0,
             _ => e.generation,
         })
+    }
+
+    /// In a table of 21-byte entries, a free entry whose object is still in
+    /// the file is that object, for every reader and writer of this document
+    /// alike: the other readers rebuild such a table. A table rebuilt already
+    /// is not touched.
+    fn believe_the_bodies_over_long_entries(&mut self) -> Result<()> {
+        if self.xref_repaired || !self.xref.long_entries {
+            return Ok(());
+        }
+        let free: Vec<u32> = self.xref.entries.iter().filter(|(&id, e)| id != 0 && !e.in_use).map(|(&id, _)| id).collect();
+        if free.is_empty() {
+            return Ok(());
+        }
+        let bodies = crate::host::scan::object_offsets(&self.source)?;
+        for id in free {
+            if let Some(&offset) = bodies.get(&id) {
+                self.xref.add_entry(id, crate::xref::XRefEntry::new(offset, 0, true));
+            }
+        }
+        Ok(())
+    }
+
+    /// The most kids of a page tree node that are loaded to check a count.
+    const MOST_KIDS_LOADED: usize = 64;
+
+    /// The pages of a tree that names a freed object as a kid, else `None`.
+    /// Such a kid is the null object and no page, so `/Count` is not to be
+    /// believed: the pages are walked and indexed, and every page number is
+    /// read from that index. A wide node that counts its kids is taken to
+    /// hold pages only, so a long flat tree loads no page for this.
+    fn pages_beside_freed_kids(&self, root: ObjectRef) -> Result<Option<usize>> {
+        if self.xref_repaired || !self.xref.entries.iter().any(|(&id, e)| id != 0 && !e.in_use) {
+            return Ok(None);
+        }
+        let mut visited: HashSet<ObjectRef> = HashSet::new();
+        let mut stack = vec![root];
+        while let Some(node_ref) = stack.pop() {
+            crate::cancel::poll()?;
+            if !visited.insert(node_ref) {
+                continue;
+            }
+            let Ok(node) = self.load_object(node_ref) else { continue };
+            let Some(dict) = node.as_dict() else { continue };
+            let Some(kids) = dict.get("Kids").and_then(|k| k.as_array()) else { continue };
+            let pages_only = kids.len() > Self::MOST_KIDS_LOADED
+                && dict.get("Count").and_then(|c| c.as_integer()) == i64::try_from(kids.len()).ok();
+            for kid in kids.iter().filter_map(|k| k.as_reference()) {
+                if self.is_free_entry(kid.id) {
+                    self.freed_kid.store(true, Ordering::Release);
+                    self.page_cache_populated.store(true, Ordering::Release);
+                    self.populate_page_cache()?;
+                    return Ok(self.page_tree_index.lock_or_recover().as_ref().map(|index| index.pages.len()));
+                }
+                if !pages_only {
+                    stack.push(kid);
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Whether the cross-reference table marks `id` as a free entry. An
@@ -5837,7 +5906,17 @@ impl PdfDocument {
         }
 
         // ── pdf_manipulator patch: backport of upstream 0.3.81: a page tree that counts too few keeps its pages ──
-        self.page_count_its_kids_bear_out(pages_dict, count as usize)
+        if count == 0 {
+            return Ok(0);
+        }
+        if let Some(&checked) = self.checked_page_count.get() {
+            return Ok(checked);
+        }
+        let checked = match self.pages_beside_freed_kids(pages_ref)? {
+            Some(pages) => pages,
+            None => self.page_count_its_kids_bear_out(pages_dict, count as usize)?,
+        };
+        Ok(*self.checked_page_count.get_or_init(|| checked))
         // ── end pdf_manipulator patch ──
     }
 
@@ -5849,20 +5928,12 @@ impl PdfDocument {
     /// `count`, and is worked out once. A count that is the number of kids is
     /// not checked, nor one above it under a root of more than 64 kids.
     fn page_count_its_kids_bear_out(&self, root: &HashMap<String, Object>, count: usize) -> Result<usize> {
-        // A count of none has its own rescue in `page_count`.
-        if count == 0 {
-            return Ok(0);
-        }
-        if let Some(&checked) = self.checked_page_count.get() {
-            return Ok(checked);
-        }
         let kids = root.get("Kids").and_then(|k| k.as_array()).map_or(&[][..], |k| k.as_slice());
         // Loading every kid is a read of the source for each, so an ordinary
         // tree must not pay it: a count that is the number of kids is believed,
         // and so is a larger one under a root too wide to load for a check. A
         // count below the number of kids is always checked.
-        const MOST_KIDS_LOADED: usize = 64;
-        if kids.len() == count || (count > kids.len() && kids.len() > MOST_KIDS_LOADED) {
+        if kids.len() == count || (count > kids.len() && kids.len() > Self::MOST_KIDS_LOADED) {
             return Ok(count);
         }
         let mut below = 0usize;
@@ -5883,7 +5954,7 @@ impl PdfDocument {
         } else {
             count
         };
-        Ok(*self.checked_page_count.get_or_init(|| checked))
+        Ok(checked)
     }
     // ── end pdf_manipulator patch ──
 
@@ -6003,6 +6074,11 @@ impl PdfDocument {
                     .lock_or_recover()
                     .put(page_index, page.clone());
                 return Ok(page);
+            }
+            // A page a freed node leaves behind is in the file and in no tree:
+            // the scan for a broken tree would answer with it.
+            if page_index >= index.pages.len() && self.freed_kid.load(Ordering::Acquire) {
+                return Err(Error::InvalidPdf(format!("Page {page_index} not found")));
             }
         }
         // ── end pdf_manipulator patch ──

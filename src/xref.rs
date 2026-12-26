@@ -98,6 +98,10 @@ pub struct CrossRefTable {
     pub(crate) layout_faulty: bool,
     /// Whether the file holds a cross-reference stream (ISO 19005-1, 6.1.4).
     pub(crate) uses_stream: bool,
+    /// Whether an entry is 21 bytes, a space before a CR and LF, where ISO
+    /// 32000-1 7.5.4 has 20. PDFium, qpdf and Poppler all reject such a table
+    /// and read the objects from the file, so its free marks are not believed.
+    pub(crate) long_entries: bool,
     // ── end pdf_manipulator patch ──
 }
 
@@ -110,6 +114,7 @@ impl CrossRefTable {
             // ── pdf_manipulator patch: how a table is laid out in the file ──
             layout_faulty: false,
             uses_stream: false,
+            long_entries: false,
             // ── end pdf_manipulator patch ──
         }
     }
@@ -184,6 +189,7 @@ impl CrossRefTable {
         // ── pdf_manipulator patch: how a table is laid out in the file ──
         self.layout_faulty |= other.layout_faulty;
         self.uses_stream |= other.uses_stream;
+        self.long_entries |= other.long_entries;
         // ── end pdf_manipulator patch ──
         // Add entries from other that don't exist in self
         for (obj_num, entry) in other.entries {
@@ -654,6 +660,11 @@ fn parse_traditional_xref<R: Read + Seek>(reader: &mut R, offset: u64) -> Result
                 break;
             };
             let trimmed = line.trim();
+            // ── end pdf_manipulator patch ──
+
+            // ── pdf_manipulator patch: a freed page is not a page ──
+            // "nnnnnnnnnn ggggg n " is 19 bytes, so with CR and LF it is 21.
+            xref.long_entries |= line.len() == 19 && line.ends_with(' ') && lines.crlf;
             // ── end pdf_manipulator patch ──
 
             // Skip empty lines (don't increment counter)

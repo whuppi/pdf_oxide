@@ -13,6 +13,12 @@
 //! is loaded from the scanned offset. If no marker exists, the spec's null
 //! fallback still applies.
 //!
+// ── pdf_manipulator patch: a freed page is not a page ──
+//! The table written here has 21-byte entries, which PDFium, qpdf and Poppler
+//! all reject, reading both pages from the file: these tests follow them. A
+//! table of 20-byte entries is believed, and there the freed page is no page.
+// ── end pdf_manipulator patch ──
+//!
 //! These tests synthesise a 2-page PDF, flip the xref entry for page 2 to
 //! `f` (the exact shape the SEBI PDF exhibits), and assert that page count
 //! plus content of BOTH pages is still reachable.
