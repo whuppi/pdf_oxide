@@ -116,8 +116,11 @@ impl ObjectSerializer {
             Object::Dictionary(dict) => {
                 self.write_dictionary_encrypted(w, dict, obj_num, gen_num, handler)
             },
-            Object::Stream { dict, data } => {
-                self.write_stream_encrypted(w, dict, data, obj_num, gen_num, handler)
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            Object::Stream { dict, body } => {
+                let data = body.read_whole_shared().map_err(std::io::Error::other)?;
+                self.write_stream_encrypted(w, dict, &data, obj_num, gen_num, handler)
+            // ── end pdf_manipulator patch ──
             },
             Object::Reference(r) => write!(w, "{} {} R", r.id, r.gen),
         }
@@ -211,7 +214,12 @@ impl ObjectSerializer {
             Object::Name(n) => self.write_name(w, n),
             Object::Array(arr) => self.write_array(w, arr),
             Object::Dictionary(dict) => self.write_dictionary(w, dict),
-            Object::Stream { dict, data } => self.write_stream(w, dict, data),
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            Object::Stream { dict, body } => {
+                let data = body.read_whole_shared().map_err(std::io::Error::other)?;
+                self.write_stream(w, dict, &data)
+            },
+            // ── end pdf_manipulator patch ──
             Object::Reference(r) => write!(w, "{} {} R", r.id, r.gen),
         }
     }

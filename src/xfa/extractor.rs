@@ -92,9 +92,13 @@ impl XfaExtractor {
         let xfa_obj = Self::resolve_object(doc, xfa_obj)?;
 
         match &xfa_obj {
-            Object::Stream { dict, data } => {
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            Object::Stream { dict, body } => {
+            // ── end pdf_manipulator patch ──
                 // Single stream containing complete XDP
-                Self::decode_stream_data(dict, data)
+                // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                Self::decode_stream_data(dict, &body.read_whole_shared()?)
+                // ── end pdf_manipulator patch ──
             },
             Object::Array(arr) => {
                 // Array of name/stream pairs
@@ -129,9 +133,13 @@ impl XfaExtractor {
         let xfa_obj = Self::resolve_object(doc, xfa_obj)?;
 
         match &xfa_obj {
-            Object::Stream { dict, data } => {
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            Object::Stream { dict, body } => {
+            // ── end pdf_manipulator patch ──
                 // Single stream - return as single "xdp" packet
-                let decoded = Self::decode_stream_data(dict, data)?;
+                // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                let decoded = Self::decode_stream_data(dict, &body.read_whole_shared()?)?;
+                // ── end pdf_manipulator patch ──
                 Ok(vec![("xdp".to_string(), decoded)])
             },
             Object::Array(arr) => {
@@ -195,8 +203,10 @@ impl XfaExtractor {
             // Skip the name, get the stream
             if i + 1 < arr.len() {
                 let stream_obj = Self::resolve_object(doc, &arr[i + 1])?;
-                if let Object::Stream { dict, data } = &stream_obj {
-                    let decoded = Self::decode_stream_data(dict, data)?;
+                // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                if let Object::Stream { dict, body } = &stream_obj {
+                    let decoded = Self::decode_stream_data(dict, &body.read_whole_shared()?)?;
+                // ── end pdf_manipulator patch ──
                     // Each packet is decoded under the decompression limit;
                     // the packets together are held to it too.
                     let limit = usize::try_from(crate::decoders::decompression_limit())
@@ -236,8 +246,10 @@ impl XfaExtractor {
 
                 // Get the stream data
                 let stream_obj = Self::resolve_object(doc, &arr[i + 1])?;
-                if let Object::Stream { dict, data } = &stream_obj {
-                    let decoded = Self::decode_stream_data(dict, data)?;
+                // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                if let Object::Stream { dict, body } = &stream_obj {
+                    let decoded = Self::decode_stream_data(dict, &body.read_whole_shared()?)?;
+                // ── end pdf_manipulator patch ──
                     packets.push((name, decoded));
                 }
             }

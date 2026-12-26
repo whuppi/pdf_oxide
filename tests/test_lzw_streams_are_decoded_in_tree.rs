@@ -54,7 +54,9 @@ fn test_an_lzw_stream_crossing_every_code_length_decodes() {
         dict: [("Filter".to_string(), Object::Name("LZWDecode".to_string()))]
             .into_iter()
             .collect(),
-        data: encoded.into(),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: encoded.into(),
+        // ── end pdf_manipulator patch ──
     };
     assert_eq!(stream.decode_stream_data().unwrap(), data);
 }

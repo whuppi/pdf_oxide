@@ -18,7 +18,9 @@ fn stream(entries: Vec<(&str, Object)>, data: Vec<u8>) -> Object {
         .collect();
     Object::Stream {
         dict,
-        data: data.into(),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: data.into(),
+        // ── end pdf_manipulator patch ──
     }
 }
 

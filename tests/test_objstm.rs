@@ -18,7 +18,9 @@ fn create_test_object_stream(n: i64, first: i64, data: &[u8]) -> Object {
 
     Object::Stream {
         dict,
-        data: Bytes::from(data.to_vec()),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: Bytes::from(data.to_vec()).into(),
+        // ── end pdf_manipulator patch ──
     }
 }
 
@@ -134,7 +136,9 @@ fn test_parse_object_stream_missing_n() {
 
     let stream = Object::Stream {
         dict,
-        data: Bytes::from(b"1 0 42".to_vec()),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: Bytes::from(b"1 0 42".to_vec()).into(),
+        // ── end pdf_manipulator patch ──
     };
 
     let result = parse_object_stream(&stream);
@@ -149,7 +153,9 @@ fn test_parse_object_stream_missing_first() {
 
     let stream = Object::Stream {
         dict,
-        data: Bytes::from(b"1 0 42".to_vec()),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: Bytes::from(b"1 0 42".to_vec()).into(),
+        // ── end pdf_manipulator patch ──
     };
 
     let result = parse_object_stream(&stream);

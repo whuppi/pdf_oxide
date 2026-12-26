@@ -88,7 +88,9 @@ fn sampled(m: usize, table: &[u8]) -> Object {
     d.insert("BitsPerSample".to_string(), Object::Integer(8));
     Object::Stream {
         dict: d,
-        data: bytes::Bytes::copy_from_slice(table),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::copy_from_slice(table).into(),
+        // ── end pdf_manipulator patch ──
     }
 }
 
@@ -147,7 +149,9 @@ fn sampled_with(entries: &[(&str, Object)], table: &[u8]) -> Object {
             .iter()
             .map(|(k, v)| (k.to_string(), v.clone()))
             .collect(),
-        data: bytes::Bytes::copy_from_slice(table),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::copy_from_slice(table).into(),
+        // ── end pdf_manipulator patch ──
     }
 }
 

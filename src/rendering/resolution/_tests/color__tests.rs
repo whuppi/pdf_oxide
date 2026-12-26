@@ -261,7 +261,9 @@ fn separation_type4_tint_transform_compiles_once_per_page() {
     func_dict.insert("Domain".into(), Object::Array(vec![Object::Integer(0), Object::Integer(1)]));
     let func_obj = Object::Stream {
         dict: func_dict,
-        data: b"{ 0.0 exch 0.0 0.0 }".to_vec().into(),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: b"{ 0.0 exch 0.0 0.0 }".to_vec().into(),
+        // ── end pdf_manipulator patch ──
     };
     let space = Object::Array(vec![
         Object::Name("Separation".into()),
@@ -341,7 +343,9 @@ fn separation_with_type4_calculator_evaluates_program() {
 
     let func_obj = Object::Stream {
         dict: func_dict,
-        data: program.to_vec().into(),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: program.to_vec().into(),
+        // ── end pdf_manipulator patch ──
     };
 
     let arr = vec![
@@ -378,7 +382,9 @@ fn separation_full_tint_with_type4_no_longer_renders_solid_black() {
     func_dict.insert("FunctionType".into(), Object::Integer(4));
     let func_obj = Object::Stream {
         dict: func_dict,
-        data: program.to_vec().into(),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: program.to_vec().into(),
+        // ── end pdf_manipulator patch ──
     };
     let arr = vec![
         Object::Name("Separation".into()),
@@ -430,7 +436,9 @@ fn type0_sampled_function_single_dimension_matches_prior_linear_interpolation() 
     func_dict.insert("BitsPerSample".into(), Object::Integer(8));
     let func_obj = Object::Stream {
         dict: func_dict,
-        data: vec![0u8, 128, 255].into(),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: vec![0u8, 128, 255].into(),
+        // ── end pdf_manipulator patch ──
     };
     let out = shared_eval(&func_obj, &[0.25]).expect("in supported envelope");
     assert_eq!(out.len(), 1);
@@ -464,7 +472,9 @@ fn type0_sampled_function_two_dimensional_input_uses_all_components() {
     // Sample order per SS 7.10.2 (dim 0 fastest): (0,0) (1,0) (0,1) (1,1).
     let func_obj = Object::Stream {
         dict: func_dict,
-        data: vec![0u8, 0, 0, 255].into(),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: vec![0u8, 0, 0, 255].into(),
+        // ── end pdf_manipulator patch ──
     };
     let out = shared_eval(&func_obj, &[0.25, 0.75]).expect("in supported envelope");
     assert_eq!(out.len(), 1);
@@ -521,7 +531,9 @@ fn devicen_two_channel_type0_tint_transform_resolves_via_all_components() {
     ];
     let func_obj = Object::Stream {
         dict: func_dict,
-        data: samples.into(),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: samples.into(),
+        // ── end pdf_manipulator patch ──
     };
     let arr = vec![
         Object::Name("DeviceN".into()),
@@ -610,7 +622,9 @@ fn iccbased_with_n4_routes_through_cmyk_fallback() {
     stream_dict.insert("N".into(), Object::Integer(4));
     let icc_stream = Object::Stream {
         dict: stream_dict,
-        data: Vec::new().into(),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: Vec::new().into(),
+        // ── end pdf_manipulator patch ──
     };
     let arr = vec![Object::Name("ICCBased".into()), icc_stream];
     let space = Object::Array(arr);
@@ -655,7 +669,9 @@ fn test_unusable_default_icc_falls_back_to_its_alternate_once() {
             ("N".to_string(), Object::Integer(4)),
             ("Alternate".to_string(), Object::Name("DeviceCMYK".into())),
         ]),
-        data: bytes::Bytes::from_static(b"not a profile"),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from_static(b"not a profile").into(),
+        // ── end pdf_manipulator patch ──
     };
     let default_cmyk = Object::Array(vec![Object::Name("ICCBased".into()), profile]);
     let ctx = ResolutionContext::new(&doc, &spaces).with_defaults(None, None, Some(&default_cmyk));
@@ -1023,7 +1039,9 @@ fn function_dict(entries: &[(&str, Object)]) -> HashMap<String, Object> {
 fn sampled_function(entries: &[(&str, Object)], data: &[u8]) -> Object {
     Object::Stream {
         dict: function_dict(entries),
-        data: data.to_vec().into(),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: data.to_vec().into(),
+        // ── end pdf_manipulator patch ──
     }
 }
 
@@ -1095,7 +1113,9 @@ fn tint_transforms() -> Vec<(&'static str, usize, Object)> {
             ("Domain", reals(&[0.0, 1.0])),
             ("Range", reals(&[0.0, 1.0, 0.0, 1.0, 0.0, 1.0])),
         ]),
-        data: b"{ dup dup mul exch dup 0.5 mul exch 1 exch sub }"
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: b"{ dup dup mul exch dup 0.5 mul exch 1 exch sub }"
+        // ── end pdf_manipulator patch ──
             .to_vec()
             .into(),
     };

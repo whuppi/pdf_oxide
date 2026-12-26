@@ -148,7 +148,9 @@ fn test_object_stream_decode_no_filter() {
 
     let stream = Object::Stream {
         dict,
-        data: Bytes::from_static(b"Hello, World!"),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: Bytes::from_static(b"Hello, World!").into(),
+        // ── end pdf_manipulator patch ──
     };
 
     let decoded = stream.decode_stream_data().unwrap();
@@ -169,7 +171,9 @@ fn test_object_stream_decode_with_flate() {
 
     let stream = Object::Stream {
         dict,
-        data: Bytes::from(compressed),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: Bytes::from(compressed).into(),
+        // ── end pdf_manipulator patch ──
     };
 
     let decoded = stream.decode_stream_data().unwrap();
@@ -200,7 +204,9 @@ fn test_object_stream_decode_with_multiple_filters() {
 
     let stream = Object::Stream {
         dict,
-        data: Bytes::from(hex_encoded.into_bytes()),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: Bytes::from(hex_encoded.into_bytes()).into(),
+        // ── end pdf_manipulator patch ──
     };
 
     let decoded = stream.decode_stream_data().unwrap();

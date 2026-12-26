@@ -138,7 +138,9 @@ fn pipeline_resolves_spaced_separation_with_type4_end_to_end() {
     func_dict.insert("FunctionType".into(), Object::Integer(4));
     let func_obj = Object::Stream {
         dict: func_dict,
-        data: program.to_vec().into(),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: program.to_vec().into(),
+        // ── end pdf_manipulator patch ──
     };
     let space = Object::Array(vec![
         Object::Name("Separation".into()),

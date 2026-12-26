@@ -369,7 +369,9 @@ impl WatermarkAnnotation {
             "N".to_string(),
             Object::Stream {
                 dict: ap_stream_dict,
-                data: bytes::Bytes::from(ap_stream),
+                // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                body: bytes::Bytes::from(ap_stream).into(),
+                // ── end pdf_manipulator patch ──
             },
         );
 

@@ -4428,7 +4428,9 @@ impl PageRenderer {
                             .unwrap_or(false);
                         let synthetic = Object::Stream {
                             dict: expanded,
-                            data: bytes::Bytes::from(data.clone()),
+                            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                            body: bytes::Bytes::from(data.clone()).into(),
+                            // ── end pdf_manipulator patch ──
                         };
                         if is_image_mask {
                             if let Err(e) = self.render_image_mask(

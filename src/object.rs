@@ -8,6 +8,73 @@
     clippy::cast_possible_wrap
 )]
 use crate::error::{Error, Result};
+// ── pdf_manipulator patch: stream bodies are StreamBody ──
+use std::io::Read;
+// ── end pdf_manipulator patch ──
+
+// ── pdf_manipulator patch: stream bodies are StreamBody ──
+/// The data of a stream before its filters.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StreamBody {
+    /// Held in memory, as it is stored.
+    Inline(bytes::Bytes),
+}
+
+impl StreamBody {
+    /// The stored length.
+    pub fn len(&self) -> u64 {
+        match self {
+            StreamBody::Inline(bytes) => bytes.len() as u64,
+        }
+    }
+
+    /// Whether no data is stored.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The held bytes.
+    pub fn inline(&self) -> Option<&bytes::Bytes> {
+        match self {
+            StreamBody::Inline(bytes) => Some(bytes),
+        }
+    }
+
+    /// The data with its filters still applied, read in pieces.
+    pub fn raw_reader(&self) -> Result<Box<dyn Read + '_>> {
+        match self {
+            StreamBody::Inline(bytes) => Ok(Box::new(&bytes[..])),
+        }
+    }
+
+    /// The whole data with its filters still applied; a body held in memory
+    /// is shared, not copied.
+    pub(crate) fn read_whole_shared(&self) -> Result<bytes::Bytes> {
+        match self {
+            StreamBody::Inline(bytes) => Ok(bytes.clone()),
+        }
+    }
+
+    /// The whole data in one buffer: the one named whole read of raw bytes.
+    pub fn read_whole_raw(&self) -> Result<Vec<u8>> {
+        match self {
+            StreamBody::Inline(bytes) => Ok(bytes.to_vec()),
+        }
+    }
+}
+
+impl From<bytes::Bytes> for StreamBody {
+    fn from(bytes: bytes::Bytes) -> Self {
+        StreamBody::Inline(bytes)
+    }
+}
+
+impl From<Vec<u8>> for StreamBody {
+    fn from(bytes: Vec<u8>) -> Self {
+        StreamBody::Inline(bytes.into())
+    }
+}
+// ── end pdf_manipulator patch ──
 
 /// PDF object representation.
 #[derive(Debug, Clone, PartialEq)]
@@ -33,7 +100,9 @@ pub enum Object {
         /// Stream dictionary
         dict: std::collections::HashMap<String, Object>,
         /// Stream data
-        data: bytes::Bytes,
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: StreamBody,
+        // ── end pdf_manipulator patch ──
     },
     /// Indirect object reference
     Reference(ObjectRef),
@@ -110,6 +179,19 @@ impl Object {
     pub fn text_string(s: impl AsRef<str>) -> Self {
         Object::String(encode_pdf_text_string(s.as_ref()))
     }
+
+    // ── pdf_manipulator patch: stream bodies are StreamBody ──
+    /// Create a stream object holding `data` in memory.
+    pub fn stream(
+        dict: std::collections::HashMap<String, Object>,
+        data: impl Into<bytes::Bytes>,
+    ) -> Object {
+        Object::Stream {
+            dict,
+            body: StreamBody::Inline(data.into()),
+        }
+    }
+    // ── end pdf_manipulator patch ──
 
     /// Get the type name of this object (without data).
     ///
@@ -261,7 +343,10 @@ impl Object {
                      which is not loaded"
                 )))
             },
-            Object::Stream { dict, data } => {
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            Object::Stream { dict, body } => {
+                let data = body.read_whole_shared()?;
+            // ── end pdf_manipulator patch ──
                 // Step 1: Decrypt stream data BEFORE applying filters
                 // PDF Spec: Section 7.6.2 - Encryption must be applied before compression
                 //
@@ -276,7 +361,9 @@ impl Object {
                         data.len()
                     );
                     // For encrypted streams, pass raw data without trimming
-                    match decrypt(data) {
+                    // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                    match decrypt(&data) {
+                    // ── end pdf_manipulator patch ──
                         Ok(data) => {
                             log::debug!("Decryption successful: {} bytes", data.len());
                             std::borrow::Cow::Owned(data)

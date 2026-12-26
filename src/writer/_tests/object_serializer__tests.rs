@@ -11,7 +11,9 @@ fn stream(tag: &str) -> Object {
     d.insert("Subtype".to_string(), Object::Name("Form".to_string()));
     Object::Stream {
         dict: d,
-        data: bytes::Bytes::from(tag.to_string()),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from(tag.to_string()).into(),
+        // ── end pdf_manipulator patch ──
     }
 }
 
@@ -296,7 +298,9 @@ fn test_serialize_stream() {
 
     let stream = Object::Stream {
         dict,
-        data: bytes::Bytes::from_static(b"stream data"),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from_static(b"stream data").into(),
+        // ── end pdf_manipulator patch ──
     };
 
     let result = s.serialize_to_string(&stream).unwrap();
@@ -320,7 +324,9 @@ fn test_a_stream_states_the_length_of_the_data_it_writes() {
         dict.insert("Length".to_string(), stale);
         let stream = Object::Stream {
             dict,
-            data: bytes::Bytes::from_static(b"stream data"),
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            body: bytes::Bytes::from_static(b"stream data").into(),
+            // ── end pdf_manipulator patch ──
         };
         let result = s.serialize_to_string(&stream).unwrap();
         assert!(result.contains("/Length 11"), "{result}");

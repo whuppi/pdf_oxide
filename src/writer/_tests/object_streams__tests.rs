@@ -8,7 +8,9 @@ fn plain(id: u32, generation: u16, object: &Object) -> Result<Vec<u8>> {
 fn test_streams_and_nonzero_generations_stay_outside_object_streams() {
     let stream = Object::Stream {
         dict: HashMap::new(),
-        data: bytes::Bytes::from_static(b"q Q"),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from_static(b"q Q").into(),
+        // ── end pdf_manipulator patch ──
     };
     let objects = vec![
         (1, 0, Object::Integer(7)),

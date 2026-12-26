@@ -798,12 +798,16 @@ impl BoundedObjectCache {
             return 64;
         }
         match obj {
-            Object::Stream { dict, data } => {
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            Object::Stream { dict, body } => {
+            // ── end pdf_manipulator patch ──
                 let dict_size: usize = dict
                     .iter()
                     .map(|(k, v)| k.len() + 32 + Self::estimate_size_depth(v, depth - 1))
                     .sum();
-                data.len() + dict_size + 64
+                // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                body.inline().map_or(0, |data| data.len()) + dict_size + 64
+                // ── end pdf_manipulator patch ──
             },
             Object::Dictionary(d) => {
                 let inner: usize = d
@@ -3746,6 +3750,9 @@ fn read_eol_line<R: BufRead + ?Sized>(reader: &mut R, out: &mut Vec<u8>) -> std:
 }
 
 /// A font's object graph is nested deeper than the identity walk follows,
+// ── pdf_manipulator patch: stream bodies are StreamBody ──
+/// or holds a stream whose data cannot be read,
+// ── end pdf_manipulator patch ──
 /// so the font has no identity digest and is not cached by identity.
 #[derive(Debug)]
 struct FontGraphTooDeep;
@@ -4798,11 +4805,17 @@ impl PdfDocument {
         // filter. Algorithm 1 is not applied: the named filter decrypts it
         // with the file key as is (Identity, the default, leaves it), and
         // the remaining filters follow.
-        if let Object::Stream { dict, data } = stream_obj {
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        if let Object::Stream { dict, body } = stream_obj {
+        // ── end pdf_manipulator patch ──
             if let Some((name, rest)) = split_crypt_filter(dict, |o| self.resolve_object(o).ok()) {
                 let decrypted = match self.encryption_handler.lock_or_recover().as_ref() {
-                    Some(handler) => handler.decrypt_with_crypt_filter(&name, data)?,
-                    None if name == "Identity" => data.to_vec(),
+                    // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                    Some(handler) => {
+                        handler.decrypt_with_crypt_filter(&name, &body.read_whole_shared()?)?
+                    },
+                    None if name == "Identity" => body.read_whole_raw()?,
+                    // ── end pdf_manipulator patch ──
                     None => {
                         return Err(Error::InvalidPdf(format!(
                             "stream {} {} names the crypt filter /{name} in an unencrypted \
@@ -4813,7 +4826,9 @@ impl PdfDocument {
                 };
                 return Object::Stream {
                     dict: rest,
-                    data: decrypted.into(),
+                    // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                    body: decrypted.into(),
+                    // ── end pdf_manipulator patch ──
                 }
                 .decode_stream_data();
             }
@@ -4884,7 +4899,9 @@ impl PdfDocument {
     ) -> Result<(HashMap<String, Object>, Vec<u8>)> {
         let obj = self.load_object(obj_ref)?;
         let obj = self.with_direct_filter_entries(&obj).unwrap_or(obj);
-        let Object::Stream { dict, data } = obj else {
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        let Object::Stream { dict, body } = obj else {
+        // ── end pdf_manipulator patch ──
             return Err(Error::InvalidPdf(format!(
                 "object {} {} is not a stream",
                 obj_ref.id, obj_ref.gen
@@ -4898,8 +4915,12 @@ impl PdfDocument {
         }
         if let Some((name, rest)) = split_crypt_filter(&dict, |o| self.resolve_object(o).ok()) {
             let decrypted = match self.encryption_handler.lock_or_recover().as_ref() {
-                Some(handler) => handler.decrypt_with_crypt_filter(&name, &data)?,
-                None if name == "Identity" => data.to_vec(),
+                // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                Some(handler) => {
+                    handler.decrypt_with_crypt_filter(&name, &body.read_whole_shared()?)?
+                },
+                None if name == "Identity" => body.read_whole_raw()?,
+                // ── end pdf_manipulator patch ──
                 None => {
                     return Err(Error::InvalidPdf(format!(
                         "stream {} {} names the crypt filter /{name} in an unencrypted document",
@@ -4909,8 +4930,10 @@ impl PdfDocument {
             };
             return Ok((rest, decrypted));
         }
-        match self.decrypt_stream_for_copy(Object::Stream { dict, data }, obj_ref)? {
-            Object::Stream { dict, data } => Ok((dict, data.to_vec())),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        match self.decrypt_stream_for_copy(Object::Stream { dict, body }, obj_ref)? {
+            Object::Stream { dict, body } => Ok((dict, body.read_whole_raw()?)),
+        // ── end pdf_manipulator patch ──
             _ => unreachable!("decrypt_stream_for_copy returns the stream it is given"),
         }
     }
@@ -4973,7 +4996,9 @@ impl PdfDocument {
         external.insert("Length".to_string(), Object::Integer(bytes.len() as i64));
         let external = Object::Stream {
             dict: external,
-            data: bytes.into(),
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            body: bytes.into(),
+            // ── end pdf_manipulator patch ──
         };
         Ok(Some(external.decode_stream_data()?))
     }
@@ -4999,7 +5024,9 @@ impl PdfDocument {
         obj: Object,
         obj_ref: ObjectRef,
     ) -> Result<Object> {
-        let Object::Stream { mut dict, data } = obj else {
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        let Object::Stream { mut dict, body } = obj else {
+        // ── end pdf_manipulator patch ──
             return Ok(obj);
         };
         // The cross-reference stream is never encrypted (ISO 32000-1:2008
@@ -5010,12 +5037,16 @@ impl PdfDocument {
             .and_then(|t| t.as_name())
             .is_some_and(|name| name == "XRef");
         if is_unencrypted_stream_type {
-            return Ok(Object::Stream { dict, data });
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            return Ok(Object::Stream { dict, body });
+            // ── end pdf_manipulator patch ──
         }
         let handler_ref = self.encryption_handler.lock_or_recover();
         let Some(handler) = handler_ref.as_ref() else {
             drop(handler_ref);
-            return Ok(Object::Stream { dict, data });
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            return Ok(Object::Stream { dict, body });
+            // ── end pdf_manipulator patch ──
         };
         // Table 20: a clear metadata stream (/EncryptMetadata false) is
         // copied as it is.
@@ -5023,8 +5054,13 @@ impl PdfDocument {
             && !handler.metadata_is_encrypted()
         {
             drop(handler_ref);
-            return Ok(Object::Stream { dict, data });
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            return Ok(Object::Stream { dict, body });
+            // ── end pdf_manipulator patch ──
         }
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        let data = body.read_whole_shared()?;
+        // ── end pdf_manipulator patch ──
         let decrypted = if dict.get("Type").and_then(|t| t.as_name()) == Some("EmbeddedFile") {
             handler.decrypt_embedded_file(&data, obj_ref.id, obj_ref.gen as u32)?
         } else {
@@ -5034,7 +5070,9 @@ impl PdfDocument {
         dict.insert("Length".to_string(), Object::Integer(decrypted.len() as i64));
         Ok(Object::Stream {
             dict,
-            data: decrypted.into(),
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            body: decrypted.into(),
+            // ── end pdf_manipulator patch ──
         })
     }
 
@@ -8812,14 +8850,16 @@ impl PdfDocument {
         // for `endstream`; the bytes read by the resolved `/Length` are the
         // data.
         if let (
-            Object::Stream {
-                data: stream_data, ..
-            },
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            Object::Stream { body, .. },
+            // ── end pdf_manipulator patch ──
             Some(exact),
         ) = (&mut obj, exact_stream_data)
         {
-            if stream_data.len() != exact.len() {
-                *stream_data = exact.into();
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            if body.len() != exact.len() as u64 {
+                *body = exact.into();
+            // ── end pdf_manipulator patch ──
             }
         }
 
@@ -8853,7 +8893,9 @@ impl PdfDocument {
     /// either when it is an array — resolved to direct objects, or `None`
     /// when they already are.
     fn with_direct_filter_entries(&self, stream_obj: &Object) -> Option<Object> {
-        let Object::Stream { dict, data } = stream_obj else {
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        let Object::Stream { dict, body } = stream_obj else {
+        // ── end pdf_manipulator patch ──
             return None;
         };
         let indirect = |o: &Object| match o {
@@ -8882,7 +8924,9 @@ impl PdfDocument {
         }
         Some(Object::Stream {
             dict: direct,
-            data: data.clone(),
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            body: body.clone(),
+            // ── end pdf_manipulator patch ──
         })
     }
 
@@ -10893,7 +10937,9 @@ impl PdfDocument {
             return Ok(None);
         };
         let at = thumb.as_reference();
-        let Object::Stream { dict, data } = self.resolve_object(thumb)? else {
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        let Object::Stream { dict, body } = self.resolve_object(thumb)? else {
+        // ── end pdf_manipulator patch ──
             return Err(Error::InvalidPdf(format!("page {page_index}: /Thumb is not a stream")));
         };
         // §12.3.4: only Width, Height, ColorSpace, BitsPerComponent and
@@ -10915,7 +10961,9 @@ impl PdfDocument {
                 image.insert(key.to_string(), v.clone());
             }
         }
-        let stream = Object::Stream { dict: image, data };
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        let stream = Object::Stream { dict: image, body };
+        // ── end pdf_manipulator patch ──
         crate::extractors::images::extract_image_from_xobject(Some(self), &stream, at, None)
             .map(Some)
     }
@@ -44662,15 +44710,22 @@ impl PdfDocument {
                 }
                 Ok(())
             },
-            Object::Stream { dict, data } => {
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            Object::Stream { dict, body } => {
+            // ── end pdf_manipulator patch ──
                 hasher.update(&[9]);
                 self.digest_dictionary(dict, depth, fast_digest, skeleton, seen, hasher)?;
                 if skeleton {
                     // The skeleton stands a stream's bytes for their length.
                     hasher.update(&[10]);
-                    hasher.update(&(data.len() as u64).to_le_bytes());
+                    // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                    hasher.update(&body.len().to_le_bytes());
+                    // ── end pdf_manipulator patch ──
                 } else {
-                    hasher.update(&self.font_stream_data_digest(origin, data, fast_digest));
+                    // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                    let data = body.read_whole_shared().map_err(|_| FontGraphTooDeep)?;
+                    hasher.update(&self.font_stream_data_digest(origin, &data, fast_digest));
+                    // ── end pdf_manipulator patch ──
                 }
                 Ok(())
             },
@@ -52406,7 +52461,9 @@ impl PdfDocument {
 
                 let resolved_xobject;
                 let xobject_for_extract = if needs_cs_resolve {
-                    if let Object::Stream { dict, data } = &xobject {
+                    // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                    if let Object::Stream { dict, body } = &xobject {
+                    // ── end pdf_manipulator patch ──
                         let mut new_dict = dict.clone();
                         if let Some(Object::Reference(cs_ref)) = dict.get("ColorSpace") {
                             if let Ok(resolved_cs) = self.load_object(*cs_ref) {
@@ -52415,7 +52472,9 @@ impl PdfDocument {
                         }
                         resolved_xobject = Object::Stream {
                             dict: new_dict,
-                            data: data.clone(),
+                            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                            body: body.clone(),
+                            // ── end pdf_manipulator patch ──
                         };
                         &resolved_xobject
                     } else {
@@ -52817,7 +52876,9 @@ impl PdfDocument {
         // Build a temporary stream object from the dictionary and data
         let stream_obj = Object::Stream {
             dict: expanded_dict,
-            data: bytes::Bytes::copy_from_slice(data),
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            body: bytes::Bytes::copy_from_slice(data).into(),
+            // ── end pdf_manipulator patch ──
         };
         // An inline stencil mask is listed as an XObject one is.
         let stream_obj = stencil_mask_as_gray(&stream_obj).unwrap_or(stream_obj);
@@ -68225,7 +68286,9 @@ mod tests {
         dict.insert("Length".to_string(), Object::Reference(ObjectRef::new(10, 0)));
         let obj = Object::Stream {
             dict,
-            data: bytes::Bytes::from_static(b""),
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            body: bytes::Bytes::from_static(b"").into(),
+            // ── end pdf_manipulator patch ──
         };
         let refs = PdfDocument::find_references(&obj);
         assert_eq!(refs.len(), 1);
@@ -70346,7 +70409,9 @@ mod tests {
         let doc = PdfDocument::from_bytes(build_minimal_pdf(b"")).unwrap();
         let program = |bytes: &[u8]| Object::Stream {
             dict: std::collections::HashMap::new(),
-            data: bytes::Bytes::copy_from_slice(bytes),
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            body: bytes::Bytes::copy_from_slice(bytes).into(),
+            // ── end pdf_manipulator patch ──
         };
         doc.object_cache
             .lock_or_recover()
@@ -70395,7 +70460,9 @@ mod tests {
         let doc = PdfDocument::from_bytes(build_minimal_pdf(b"")).unwrap();
         let program = |bytes: &[u8]| Object::Stream {
             dict: std::collections::HashMap::new(),
-            data: bytes::Bytes::copy_from_slice(bytes),
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            body: bytes::Bytes::copy_from_slice(bytes).into(),
+            // ── end pdf_manipulator patch ──
         };
         for (id, bytes) in [
             (300, &b"program one"[..]),
@@ -70542,7 +70609,9 @@ mod tests {
             dict: [("UseCMap".to_string(), Object::Name(base.to_string()))]
                 .into_iter()
                 .collect(),
-            data: bytes::Bytes::from_static(b"1 begincodespacerange <00> <FF> endcodespacerange"),
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            body: bytes::Bytes::from_static(b"1 begincodespacerange <00> <FF> endcodespacerange").into(),
+            // ── end pdf_manipulator patch ──
         };
         put(140, cmap("UniJIS-UCS2-H"));
         put(141, cmap("UniGB-UCS2-H"));
@@ -70577,7 +70646,9 @@ mod tests {
         let doc = PdfDocument::from_bytes(build_minimal_pdf(b"")).unwrap();
         let cmap = |body: &'static [u8]| Object::Stream {
             dict: std::collections::HashMap::new(),
-            data: bytes::Bytes::from_static(body),
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            body: bytes::Bytes::from_static(body).into(),
+            // ── end pdf_manipulator patch ──
         };
         doc.object_cache.lock_or_recover().insert(
             ObjectRef::new(100, 0),
@@ -70607,7 +70678,9 @@ mod tests {
         let doc = PdfDocument::from_bytes(build_minimal_pdf(b"")).unwrap();
         let glyph = |body: &'static [u8]| Object::Stream {
             dict: HashMap::new(),
-            data: bytes::Bytes::from_static(body),
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            body: bytes::Bytes::from_static(body).into(),
+            // ── end pdf_manipulator patch ──
         };
         for (id, body) in [
             (160, &b"0 0 m 1 1 l S"[..]),
@@ -70675,7 +70748,9 @@ mod tests {
     fn test_font_identity_digest_hashes_a_shared_stream_once_and_alike() {
         let program = || Object::Stream {
             dict: std::collections::HashMap::new(),
-            data: bytes::Bytes::from_static(b"shared font program bytes"),
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            body: bytes::Bytes::from_static(b"shared font program bytes").into(),
+            // ── end pdf_manipulator patch ──
         };
         let font = |name: &str| {
             let mut descriptor = std::collections::HashMap::new();
@@ -77139,7 +77214,9 @@ mod lazy_object_stream_tests;
 /// one-bit DeviceGray image of the same samples, for the image listing; `None`
 /// for any other XObject.
 fn stencil_mask_as_gray(xobject: &Object) -> Option<Object> {
-    let Object::Stream { dict, data } = xobject else {
+    // ── pdf_manipulator patch: stream bodies are StreamBody ──
+    let Object::Stream { dict, body } = xobject else {
+    // ── end pdf_manipulator patch ──
         return None;
     };
     let stencil = dict.get("ImageMask").and_then(Object::as_bool) == Some(true);
@@ -77152,7 +77229,9 @@ fn stencil_mask_as_gray(xobject: &Object) -> Option<Object> {
     dict.insert("BitsPerComponent".to_string(), Object::Integer(1));
     Some(Object::Stream {
         dict,
-        data: data.clone(),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: body.clone(),
+        // ── end pdf_manipulator patch ──
     })
 }
 

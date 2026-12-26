@@ -2489,8 +2489,10 @@ fn deep_size(object: &Object) -> usize {
                 size = size.saturating_add(entries.keys().map(String::len).sum::<usize>());
                 stack.extend(entries.values());
             },
-            Object::Stream { dict, data } => {
-                size = size.saturating_add(data.len());
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            Object::Stream { dict, body } => {
+                size = size.saturating_add(body.inline().map_or(0, |data| data.len()));
+            // ── end pdf_manipulator patch ──
                 size = size.saturating_add(dict.keys().map(String::len).sum::<usize>());
                 stack.extend(dict.values());
             },

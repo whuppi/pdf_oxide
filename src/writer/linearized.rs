@@ -221,12 +221,16 @@ fn renumber(object: &Object, map: &HashMap<u32, (u16, u32)>) -> Object {
                 .map(|(k, v)| (k.clone(), renumber(v, map)))
                 .collect(),
         ),
-        Object::Stream { dict, data } => Object::Stream {
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        Object::Stream { dict, body } => Object::Stream {
+        // ── end pdf_manipulator patch ──
             dict: dict
                 .iter()
                 .map(|(k, v)| (k.clone(), renumber(v, map)))
                 .collect(),
-            data: data.clone(),
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            body: body.clone(),
+            // ── end pdf_manipulator patch ──
         },
         other => other.clone(),
     }
@@ -993,7 +997,9 @@ pub(crate) fn write_linearized(
         }
         Object::Stream {
             dict,
-            data: bytes::Bytes::from(data),
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            body: bytes::Bytes::from(data).into(),
+            // ── end pdf_manipulator patch ──
         }
     };
     let hint_bytes =

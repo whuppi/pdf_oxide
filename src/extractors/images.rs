@@ -4675,7 +4675,9 @@ impl<'doc> PdfImageHandle<'doc> {
         prefix_dict.insert("Length".to_string(), Object::Integer(data.len() as i64));
         let decoded = Object::Stream {
             dict: prefix_dict,
-            data: data.into(),
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            body: data.into(),
+            // ── end pdf_manipulator patch ──
         }
         .decode_stream_data()?;
         Ok(EncodedImageBytes {
@@ -4999,7 +5001,9 @@ pub(crate) fn image_handle_from_inline<'doc>(
     let compressed_bytes = bytes::Bytes::from(data);
     let stream_object = Object::Stream {
         dict: stream_dict,
-        data: compressed_bytes.clone(),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: compressed_bytes.clone().into(),
+        // ── end pdf_manipulator patch ──
     };
 
     Some(PdfImageHandle {

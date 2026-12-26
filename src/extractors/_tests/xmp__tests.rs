@@ -6,7 +6,9 @@ use super::*;
 fn test_an_undecryptable_metadata_stream_is_read_only_if_it_is_a_clear_packet() {
     let stream = |data: &[u8]| Object::Stream {
         dict: std::collections::HashMap::new(),
-        data: bytes::Bytes::from(data.to_vec()),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from(data.to_vec()).into(),
+        // ── end pdf_manipulator patch ──
     };
     let packet = b"\xEF\xBB\xBF\n<?xpacket begin=\"\"?><x:xmpmeta/>";
     assert_eq!(XmpExtractor::unencrypted_packet(&stream(packet)).as_deref(), Some(&packet[..]));

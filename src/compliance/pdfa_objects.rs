@@ -723,12 +723,20 @@ fn check_image(x: &object_rules::XObjectUse, level: PdfALevel, result: &mut Vali
     }
     if jpx && !part1(level) {
         // The stream's own data, undecoded: JPXDecode is the data's format.
-        let Object::Stream { data, .. } = &x.stream else {
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        let Object::Stream { body, .. } = &x.stream else {
+        // ── end pdf_manipulator patch ──
             return;
         };
         // Data whose JP2 header this reader cannot take (a bare codestream,
         // or one behind another filter) leaves the rule open, not passed.
-        let Some(h) = object_rules::jpx_header(data) else {
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        let Some(h) = body
+            .read_whole_shared()
+            .ok()
+            .and_then(|data| object_rules::jpx_header(&data))
+        else {
+        // ── end pdf_manipulator patch ──
             not_evaluated(result, "InvalidImageColorSpace", &x.location);
             return;
         };

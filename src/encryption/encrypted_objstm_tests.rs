@@ -448,11 +448,15 @@ fn test_copying_an_object_stream_decrypts_it() {
     let copied = doc
         .decrypt_stream_for_copy(stream, stream_ref)
         .expect("decrypt for copy");
-    let crate::object::Object::Stream { data, .. } = copied else {
+    // ── pdf_manipulator patch: stream bodies are StreamBody ──
+    let crate::object::Object::Stream { body, .. } = copied else {
+    // ── end pdf_manipulator patch ──
         panic!("not a stream");
     };
     assert_eq!(
-        &data[..],
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        &body.inline().expect("an inline body")[..],
+        // ── end pdf_manipulator patch ──
         &objstm_payload()[..],
         "the copied object stream still holds ciphertext"
     );

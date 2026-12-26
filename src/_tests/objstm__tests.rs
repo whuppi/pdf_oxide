@@ -28,7 +28,9 @@ fn test_one_member_parses_as_it_does_within_the_whole_stream() {
         dict.insert("First".to_string(), Object::Integer(first));
         let stream = Object::Stream {
             dict,
-            data: Bytes::from(combined),
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            body: Bytes::from(combined).into(),
+            // ── end pdf_manipulator patch ──
         };
         let decoded = decode_object_stream(&stream, None, 0, 0).unwrap();
         let whole = decoded.parse_all();
@@ -103,7 +105,9 @@ fn test_parse_object_stream_basic() {
 
     let stream = Object::Stream {
         dict,
-        data: Bytes::from(combined),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: Bytes::from(combined).into(),
+        // ── end pdf_manipulator patch ──
     };
 
     let objects = parse_object_stream(&stream).unwrap();
@@ -119,7 +123,9 @@ fn object_stream(n: i64, first: i64, data: Vec<u8>) -> Object {
     dict.insert("First".to_string(), Object::Integer(first));
     Object::Stream {
         dict,
-        data: Bytes::from(data),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: Bytes::from(data).into(),
+        // ── end pdf_manipulator patch ──
     }
 }
 
@@ -168,7 +174,9 @@ fn test_parse_object_stream_missing_type() {
 
     let stream = Object::Stream {
         dict,
-        data: Bytes::from(b"1 0 42".to_vec()),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: Bytes::from(b"1 0 42".to_vec()).into(),
+        // ── end pdf_manipulator patch ──
     };
 
     // Should still work - Type is optional if we trust the caller
@@ -184,7 +192,9 @@ fn test_parse_object_stream_missing_n() {
 
     let stream = Object::Stream {
         dict,
-        data: Bytes::from(b"1 0 42".to_vec()),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: Bytes::from(b"1 0 42".to_vec()).into(),
+        // ── end pdf_manipulator patch ──
     };
 
     let result = parse_object_stream(&stream);
@@ -199,7 +209,9 @@ fn test_parse_object_stream_missing_first() {
 
     let stream = Object::Stream {
         dict,
-        data: Bytes::from(b"1 0 42".to_vec()),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: Bytes::from(b"1 0 42".to_vec()).into(),
+        // ── end pdf_manipulator patch ──
     };
 
     let result = parse_object_stream(&stream);
@@ -215,7 +227,9 @@ fn test_parse_object_stream_invalid_n() {
 
     let stream = Object::Stream {
         dict,
-        data: Bytes::from(b"1 0 42".to_vec()),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: Bytes::from(b"1 0 42".to_vec()).into(),
+        // ── end pdf_manipulator patch ──
     };
 
     let result = parse_object_stream(&stream);
@@ -231,7 +245,9 @@ fn test_parse_object_stream_data_too_short() {
 
     let stream = Object::Stream {
         dict,
-        data: Bytes::from(b"1 0 42".to_vec()),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: Bytes::from(b"1 0 42".to_vec()).into(),
+        // ── end pdf_manipulator patch ──
     };
 
     let result = parse_object_stream(&stream);

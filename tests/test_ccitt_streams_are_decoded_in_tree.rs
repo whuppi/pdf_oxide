@@ -57,7 +57,9 @@ fn test_a_stream_with_leading_zero_bytes_decodes() {
         ]
         .into_iter()
         .collect(),
-        data: vec![0x00, 0x00, 0xC0].into(),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: vec![0x00, 0x00, 0xC0].into(),
+        // ── end pdf_manipulator patch ──
     };
     // Table 11: with /BlackIs1 false a 1 bit is white.
     assert_eq!(stream.decode_stream_data().unwrap(), vec![0xFF, 0xFF]);

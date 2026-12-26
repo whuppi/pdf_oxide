@@ -23,7 +23,9 @@ fn shared_offset_stream(n: usize) -> Object {
     dict.insert("First".to_string(), Object::Integer(pairs.len() as i64));
     Object::Stream {
         dict,
-        data: format!("{pairs}{body}").into_bytes().into(),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: format!("{pairs}{body}").into_bytes().into(),
+        // ── end pdf_manipulator patch ──
     }
 }
 
@@ -38,7 +40,9 @@ fn test_objects_at_increasing_offsets_are_each_read() {
     dict.insert("First".to_string(), Object::Integer(pairs.len() as i64));
     let stream = Object::Stream {
         dict,
-        data: format!("{pairs}{body}").into_bytes().into(),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: format!("{pairs}{body}").into_bytes().into(),
+        // ── end pdf_manipulator patch ──
     };
     let objects = parse_object_stream(&stream).expect("parse");
     assert_eq!(objects.len(), 2, "{objects:?}");

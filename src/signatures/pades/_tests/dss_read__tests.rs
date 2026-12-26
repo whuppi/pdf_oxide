@@ -4,7 +4,9 @@ use std::collections::HashMap;
 fn stream(body: &[u8]) -> Object {
     Object::Stream {
         dict: HashMap::new(),
-        data: body.to_vec().into(),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: body.to_vec().into(),
+        // ── end pdf_manipulator patch ──
     }
 }
 fn refr(id: u32) -> Object {

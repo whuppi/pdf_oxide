@@ -54,7 +54,9 @@ fn document(data: &[u8]) -> Vec<u8> {
 fn stream_data(pdf: Vec<u8>) -> Vec<u8> {
     let doc = PdfDocument::from_bytes(pdf).unwrap();
     match doc.load_object(ObjectRef::new(4, 0)).unwrap() {
-        Object::Stream { data, .. } => data.to_vec(),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        Object::Stream { body, .. } => body.read_whole_raw().expect("the raw data"),
+        // ── end pdf_manipulator patch ──
         other => panic!("object 4 is not a stream: {other:?}"),
     }
 }

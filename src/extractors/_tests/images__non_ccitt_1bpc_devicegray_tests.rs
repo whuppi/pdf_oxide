@@ -44,7 +44,9 @@ fn devicegray_1bpc_xobject(flate: bool, decode: Option<[i64; 2]>) -> Object {
 
     Object::Stream {
         dict,
-        data: bytes::Bytes::from(data),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from(data).into(),
+        // ── end pdf_manipulator patch ──
     }
 }
 

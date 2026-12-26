@@ -234,8 +234,10 @@ fn whole_document(bytes: Vec<u8>) -> Result<crate::writer::whole_file::WholeDocu
         let mut object = doc.load_object(ObjectRef::new(id, generation))?;
         // A stream states the length of the data it holds, whatever its
         // /Length said: the reader may have found the data's end itself.
-        if let Object::Stream { dict, data } = &mut object {
-            dict.insert("Length".to_string(), Object::Integer(data.len() as i64));
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        if let Object::Stream { dict, body } = &mut object {
+            dict.insert("Length".to_string(), Object::Integer(body.len() as i64));
+        // ── end pdf_manipulator patch ──
         }
         objects.insert(id, (generation, object));
     }
@@ -2909,9 +2911,13 @@ impl DocumentEditor {
                 }
                 Ok(Object::Array(new_arr))
             },
-            Object::Stream { dict, data } => Ok(Object::Stream {
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            Object::Stream { dict, body } => Ok(Object::Stream {
+            // ── end pdf_manipulator patch ──
                 dict: self.import_entries(source, dict, numbers, collected, shared)?,
-                data: data.clone(),
+                // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                body: body.clone(),
+                // ── end pdf_manipulator patch ──
             }),
             // Primitive types need no remapping
             _ => Ok(obj.clone()),
@@ -3832,7 +3838,9 @@ impl DocumentEditor {
         dict.insert("Length".to_string(), Object::Integer(body.len() as i64));
         Ok(Some(Object::Stream {
             dict,
-            data: bytes::Bytes::from(body.into_bytes()),
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            body: bytes::Bytes::from(body.into_bytes()).into(),
+            // ── end pdf_manipulator patch ──
         }))
     }
 
@@ -5371,7 +5379,9 @@ impl DocumentEditor {
             meta_ref.id,
             Object::Stream {
                 dict,
-                data: synced.into_bytes().into(),
+                // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                body: synced.into_bytes().into(),
+                // ── end pdf_manipulator patch ──
             },
         );
         Ok(())
@@ -5971,18 +5981,30 @@ impl DocumentEditor {
         /// Compress a stream object with FlateDecode if it has no filter yet.
         fn compress_stream_if_raw(obj: Object) -> Object {
             match obj {
-                Object::Stream { mut dict, data } => {
+                // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                Object::Stream { mut dict, body } => {
+                // ── end pdf_manipulator patch ──
                     // An XMP metadata stream stays as it is: PDF/A forbids a
                     // filter on it (ISO 19005-1 §6.7.3, 19005-2 §6.6.2.1), and
                     // readers that scan a file's bytes for the packet expect
                     // it plain.
                     let metadata = dict.get("Type").and_then(|t| t.as_name()) == Some("Metadata");
                     if dict.contains_key("Filter") || metadata {
-                        return Object::Stream { dict, data };
+                        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                        return Object::Stream { dict, body };
+                        // ── end pdf_manipulator patch ──
                     }
+                    // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                    // Data that cannot be read here fails the write itself.
+                    let Ok(data) = body.read_whole_shared() else {
+                        return Object::Stream { dict, body };
+                    };
+                    // ── end pdf_manipulator patch ──
                     let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
                     if std::io::Write::write_all(&mut enc, &data).is_err() {
-                        return Object::Stream { dict, data };
+                        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                        return Object::Stream { dict, body };
+                        // ── end pdf_manipulator patch ──
                     }
                     match enc.finish() {
                         Ok(compressed) => {
@@ -5996,10 +6018,14 @@ impl DocumentEditor {
                             );
                             Object::Stream {
                                 dict,
-                                data: compressed.into(),
+                                // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                                body: compressed.into(),
+                                // ── end pdf_manipulator patch ──
                             }
                         },
-                        Err(_) => Object::Stream { dict, data },
+                        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                        Err(_) => Object::Stream { dict, body },
+                        // ── end pdf_manipulator patch ──
                     }
                 },
                 other => other,
@@ -6422,7 +6448,9 @@ impl DocumentEditor {
                 let stream_dict = file.build_stream_dict();
                 let stream_obj = Object::Stream {
                     dict: stream_dict,
-                    data: file.data.clone().into(),
+                    // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                    body: file.data.clone().into(),
+                    // ── end pdf_manipulator patch ──
                 };
                 let offset = writer.stream_position()?;
                 let bytes =
@@ -6602,11 +6630,15 @@ impl DocumentEditor {
                     d.insert("AF".to_string(), Object::Array(af));
                     Object::Dictionary(d)
                 },
-                Object::Stream { mut dict, data } => {
+                // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                Object::Stream { mut dict, body } => {
+                // ── end pdf_manipulator patch ──
                     let mut af = existing_af(&dict)?;
                     af.push(Object::Reference(*spec));
                     dict.insert("AF".to_string(), Object::Array(af));
-                    Object::Stream { dict, data }
+                    // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                    Object::Stream { dict, body }
+                    // ── end pdf_manipulator patch ──
                 },
                 _ => continue,
             };
@@ -7928,7 +7960,9 @@ impl DocumentEditor {
                                             // Create stream object for the content
                                             let content_stream_obj = Object::Stream {
                                                 dict: HashMap::new(),
-                                                data: content_bytes.into(),
+                                                // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                                                body: content_bytes.into(),
+                                                // ── end pdf_manipulator patch ──
                                             };
 
                                             // Use the pre-allocated content ID (page /Contents already updated)
@@ -7978,7 +8012,9 @@ impl DocumentEditor {
                                                                 Ok(modified_content) => {
                                                                     let modified_stream = Object::Stream {
                                                                         dict: HashMap::new(),
-                                                                        data: modified_content.into(),
+                                                                        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                                                                        body: modified_content.into(),
+                                                                        // ── end pdf_manipulator patch ──
                                                                     };
                                                                     let offset = writer.stream_position()?;
                                                                     let bytes = serialize_obj(&serializer,
@@ -8046,7 +8082,9 @@ impl DocumentEditor {
                                                                         Ok(modified_content) => {
                                                                             let modified_stream = Object::Stream {
                                                                                 dict: HashMap::new(),
-                                                                                data: modified_content.into(),
+                                                                                // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                                                                                body: modified_content.into(),
+                                                                                // ── end pdf_manipulator patch ──
                                                                             };
                                                                             let offset = writer.stream_position()?;
                                                                             let bytes = serialize_obj(&serializer,
@@ -8403,7 +8441,9 @@ impl DocumentEditor {
                                         // Create stream object for the overlay
                                         let overlay_stream = Object::Stream {
                                             dict: HashMap::new(),
-                                            data: overlay_content.into(),
+                                            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                                            body: overlay_content.into(),
+                                            // ── end pdf_manipulator patch ──
                                         };
                                         let offset = writer.stream_position()?;
                                         let bytes = serialize_obj(
@@ -8436,7 +8476,9 @@ impl DocumentEditor {
                                         {
                                             let additions_stream = Object::Stream {
                                                 dict: HashMap::new(),
-                                                data: content_bytes.into(),
+                                                // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                                                body: content_bytes.into(),
+                                                // ── end pdf_manipulator patch ──
                                             };
                                             let offset = writer.stream_position()?;
                                             let bytes = serialize_obj(
@@ -8654,7 +8696,9 @@ impl DocumentEditor {
                                         // Create stream object
                                         let form_stream = Object::Stream {
                                             dict: form_dict,
-                                            data: appearance.content.clone().into(),
+                                            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                                            body: appearance.content.clone().into(),
+                                            // ── end pdf_manipulator patch ──
                                         };
 
                                         let offset = writer.stream_position()?;
@@ -8692,7 +8736,9 @@ impl DocumentEditor {
 
                                     let overlay_stream = Object::Stream {
                                         dict: HashMap::new(),
-                                        data: overlay_content.into(),
+                                        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                                        body: overlay_content.into(),
+                                        // ── end pdf_manipulator patch ──
                                     };
 
                                     let offset = writer.stream_position()?;
@@ -8714,7 +8760,9 @@ impl DocumentEditor {
 
                                     let overlay_stream = Object::Stream {
                                         dict: HashMap::new(),
-                                        data: overlay_content.into(),
+                                        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                                        body: overlay_content.into(),
+                                        // ── end pdf_manipulator patch ──
                                     };
 
                                     let offset = writer.stream_position()?;
@@ -8738,7 +8786,9 @@ impl DocumentEditor {
                                 {
                                     let redacted_stream = Object::Stream {
                                         dict: HashMap::new(),
-                                        data: redacted_bytes.clone().into(),
+                                        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                                        body: redacted_bytes.clone().into(),
+                                        // ── end pdf_manipulator patch ──
                                     };
                                     let offset = writer.stream_position()?;
                                     let bytes = serialize_obj(
@@ -8754,7 +8804,9 @@ impl DocumentEditor {
                                 if let Some((patched_bytes, patched_id)) = &patched_stream {
                                     let patched_obj = Object::Stream {
                                         dict: HashMap::new(),
-                                        data: patched_bytes.clone().into(),
+                                        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                                        body: patched_bytes.clone().into(),
+                                        // ── end pdf_manipulator patch ──
                                     };
                                     let offset = writer.stream_position()?;
                                     let bytes = serialize_obj(
@@ -8804,7 +8856,9 @@ impl DocumentEditor {
                                             *id,
                                             Object::Stream {
                                                 dict,
-                                                data: ov.content.clone().into(),
+                                                // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                                                body: ov.content.clone().into(),
+                                                // ── end pdf_manipulator patch ──
                                             },
                                         )
                                     })
@@ -8878,7 +8932,9 @@ impl DocumentEditor {
                                         // Create stream object
                                         let form_stream = Object::Stream {
                                             dict: form_dict,
-                                            data: appearance.content.clone().into(),
+                                            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                                            body: appearance.content.clone().into(),
+                                            // ── end pdf_manipulator patch ──
                                         };
 
                                         let offset = writer.stream_position()?;
@@ -8918,7 +8974,9 @@ impl DocumentEditor {
 
                                     let overlay_stream = Object::Stream {
                                         dict: HashMap::new(),
-                                        data: overlay_content.into(),
+                                        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                                        body: overlay_content.into(),
+                                        // ── end pdf_manipulator patch ──
                                     };
 
                                     let offset = writer.stream_position()?;
@@ -9018,7 +9076,9 @@ impl DocumentEditor {
                     dict.insert("Length".to_string(), Object::Integer(text.len() as i64));
                     let stream = Object::Stream {
                         dict,
-                        data: text.to_vec().into(),
+                        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                        body: text.to_vec().into(),
+                        // ── end pdf_manipulator patch ──
                     };
                     let offset = writer.stream_position()?;
                     let bytes = serialize_obj(&serializer, id, 0, &stream, &encryption_handler)?;
@@ -13145,12 +13205,16 @@ impl DocumentEditor {
                     .cloned()
                     .or_else(|| self.current_object(*r));
                 match target {
-                    Some(Object::Stream { data, .. }) => data.is_empty(),
+                    // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                    Some(Object::Stream { body, .. }) => body.is_empty(),
+                    // ── end pdf_manipulator patch ──
                     Some(other) => depth < 4 && self.page_content_is_empty(&other, depth + 1),
                     None => true,
                 }
             },
-            Object::Stream { data, .. } => data.is_empty(),
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            Object::Stream { body, .. } => body.is_empty(),
+            // ── end pdf_manipulator patch ──
             _ => false,
         }
     }
@@ -15396,7 +15460,9 @@ impl DocumentEditor {
         let mut bytes_removed: u64 = 0;
         let account = |obj: &Object, b: &mut u64| {
             *b += match obj {
-                Object::Stream { data, .. } => data.len() as u64 + 64,
+                // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                Object::Stream { body, .. } => body.len() + 64,
+                // ── end pdf_manipulator patch ──
                 _ => 48,
             };
         };
@@ -16672,7 +16738,9 @@ impl DocumentEditor {
 
         Ok(Object::Stream {
             dict,
-            data: image.data.clone().into(),
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            body: image.data.clone().into(),
+            // ── end pdf_manipulator patch ──
         })
     }
 }
@@ -18584,7 +18652,9 @@ mod tests {
             &mut output,
             &Object::Stream {
                 dict: HashMap::new(),
-                data: bytes::Bytes::from_static(b"data"),
+                // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                body: bytes::Bytes::from_static(b"data").into(),
+                // ── end pdf_manipulator patch ──
             },
         );
         assert_eq!(&output, b"(stream)");
@@ -18607,7 +18677,9 @@ mod tests {
         );
 
         let obj = DocumentEditor::build_image_xobject(&image).unwrap();
-        if let Object::Stream { dict, data } = obj {
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        if let Object::Stream { dict, body } = obj {
+        // ── end pdf_manipulator patch ──
             assert_eq!(dict.get("Type").unwrap(), &Object::Name("XObject".to_string()));
             assert_eq!(dict.get("Subtype").unwrap(), &Object::Name("Image".to_string()));
             assert_eq!(dict.get("Width").unwrap().as_integer().unwrap(), 100);
@@ -18723,12 +18795,16 @@ mod tests {
             2,
         );
         image.color_space = crate::elements::ColorSpace::Gray;
-        let Object::Stream { dict, data } = DocumentEditor::build_image_xobject(&image).unwrap()
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        let Object::Stream { dict, body } = DocumentEditor::build_image_xobject(&image).unwrap()
+        // ── end pdf_manipulator patch ──
         else {
             panic!("Expected Stream object");
         };
         assert!(!dict.contains_key("Filter"), "uncompressed samples carry no filter");
-        assert_eq!(&data[..], &[1, 2, 3, 4]);
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        assert_eq!(&body.inline().expect("an inline body")[..], &[1, 2, 3, 4]);
+        // ── end pdf_manipulator patch ──
     }
 
     #[test]
@@ -18914,11 +18990,15 @@ mod tests {
         let obj = DocumentEditor::build_image_xobject(&image).unwrap();
         if let Object::Stream {
             dict,
-            data: stream_data,
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            body: stream_data,
+            // ── end pdf_manipulator patch ──
         } = obj
         {
             assert_eq!(dict.get("Length").unwrap().as_integer().unwrap(), 5);
-            assert_eq!(stream_data.as_ref(), &data[..]);
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            assert_eq!(stream_data.inline().expect("an inline body").as_ref(), &data[..]);
+            // ── end pdf_manipulator patch ──
         } else {
             panic!("Expected Stream object");
         }

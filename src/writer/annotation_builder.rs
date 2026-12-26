@@ -778,7 +778,9 @@ pub(crate) fn empty_bordered_appearance(rect: Rect) -> Object {
         "N".to_string(),
         Object::Stream {
             dict: form,
-            data: content.into_bytes().into(),
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            body: content.into_bytes().into(),
+            // ── end pdf_manipulator patch ──
         },
     );
     Object::Dictionary(ap)
@@ -809,7 +811,9 @@ fn poster_image_objects(
             mask_id,
             Object::Stream {
                 dict: mask_dict,
-                data: mask.clone().into(),
+                // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                body: mask.clone().into(),
+                // ── end pdf_manipulator patch ──
             },
         ));
     }
@@ -819,7 +823,9 @@ fn poster_image_objects(
             image_id,
             Object::Stream {
                 dict: image_dict,
-                data: image.data.into(),
+                // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                body: image.data.into(),
+                // ── end pdf_manipulator patch ──
             },
         ),
     );
@@ -866,7 +872,9 @@ fn poster_appearance(
         form_id,
         Object::Stream {
             dict: form,
-            data: content.into_bytes().into(),
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            body: content.into_bytes().into(),
+            // ── end pdf_manipulator patch ──
         },
     ));
     Ok(objects)
@@ -963,7 +971,9 @@ impl Annotation {
             dict.insert("Length".to_string(), Object::Integer(data.len() as i64));
             Object::Stream {
                 dict,
-                data: data.into(),
+                // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                body: data.into(),
+                // ── end pdf_manipulator patch ──
             }
         }
         // An embedded file stream and the file specification naming it

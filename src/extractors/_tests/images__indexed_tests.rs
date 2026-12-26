@@ -339,7 +339,9 @@ fn extract_image_errors_when_indexed_lookup_is_array() {
     );
     let xobject = Object::Stream {
         dict,
-        data: bytes::Bytes::from_static(&[0, 1]),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from_static(&[0, 1]).into(),
+        // ── end pdf_manipulator patch ──
     };
 
     let err = extract_image_from_xobject(None, &xobject, None, None)

@@ -2191,7 +2191,9 @@ impl PdfWriter {
                     img_id,
                     Object::Stream {
                         dict,
-                        data: bytes::Bytes::from(data.data.clone()),
+                        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                        body: bytes::Bytes::from(data.data.clone()).into(),
+                        // ── end pdf_manipulator patch ──
                     },
                     Vec::new(),
                 ));
@@ -2202,7 +2204,9 @@ impl PdfWriter {
                         sm_id,
                         Object::Stream {
                             dict: sm_dict,
-                            data: bytes::Bytes::from(sm_data.clone()),
+                            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                            body: bytes::Bytes::from(sm_data.clone()).into(),
+                            // ── end pdf_manipulator patch ──
                         },
                         Vec::new(),
                     ));
@@ -2388,7 +2392,9 @@ impl PdfWriter {
                         stream_id,
                         Object::Stream {
                             dict,
-                            data: content.clone().into_bytes().into(),
+                            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                            body: content.clone().into_bytes().into(),
+                            // ── end pdf_manipulator patch ──
                         },
                     ));
                     states.insert(name.clone(), Object::Reference(ObjectRef::new(stream_id, 0)));
@@ -2596,7 +2602,9 @@ impl PdfWriter {
                 content_id,
                 Object::Stream {
                     dict: content_dict,
-                    data: bytes::Bytes::from(content_bytes),
+                    // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                    body: bytes::Bytes::from(content_bytes).into(),
+                    // ── end pdf_manipulator patch ──
                 },
                 Vec::new(),
             ));
@@ -2987,7 +2995,9 @@ impl PdfWriter {
                 xmp_id,
                 Object::Stream {
                     dict: xmp_dict,
-                    data: bytes::Bytes::from(xmp),
+                    // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                    body: bytes::Bytes::from(xmp).into(),
+                    // ── end pdf_manipulator patch ──
                 },
             );
             catalog_entries.push(("Metadata", ObjectSerializer::reference(xmp_id, 0)));
@@ -3003,7 +3013,9 @@ impl PdfWriter {
                 xmp_id,
                 Object::Stream {
                     dict: xmp_dict,
-                    data: bytes::Bytes::from(xmp),
+                    // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                    body: bytes::Bytes::from(xmp).into(),
+                    // ── end pdf_manipulator patch ──
                 },
             );
             catalog_entries.push(("Metadata", ObjectSerializer::reference(xmp_id, 0)));
@@ -3378,10 +3390,21 @@ fn feed_canonical_object(hasher: &mut sha2::Sha256, obj: &Object) {
             hasher.update([7u8]);
             feed_canonical_dict(hasher, dict);
         },
-        Object::Stream { dict, data } => {
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        Object::Stream { dict, body } => {
+        // ── end pdf_manipulator patch ──
             hasher.update([8u8]);
             feed_canonical_dict(hasher, dict);
-            feed_len_prefixed(hasher, data);
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            match body.read_whole_shared() {
+                Ok(data) => feed_len_prefixed(hasher, &data),
+                // Writing the object fails on the same data.
+                Err(e) => {
+                    hasher.update([255u8]);
+                    feed_len_prefixed(hasher, e.to_string().as_bytes());
+                },
+            }
+            // ── end pdf_manipulator patch ──
         },
         Object::Reference(r) => {
             hasher.update([9u8]);

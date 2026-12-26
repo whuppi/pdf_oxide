@@ -252,7 +252,9 @@ fn test_extract_jpeg_image_from_xobject() {
     let jpeg_data = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
     let xobject = Object::Stream {
         dict,
-        data: bytes::Bytes::from(jpeg_data.clone()),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from(jpeg_data.clone()).into(),
+        // ── end pdf_manipulator patch ──
     };
 
     let image = extract_image_from_xobject(None, &xobject, None, None).unwrap();
@@ -287,7 +289,9 @@ fn test_extract_raw_rgb_image_from_xobject() {
     ];
     let xobject = Object::Stream {
         dict,
-        data: bytes::Bytes::from(pixel_data.clone()),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from(pixel_data.clone()).into(),
+        // ── end pdf_manipulator patch ──
     };
 
     let image = extract_image_from_xobject(None, &xobject, None, None).unwrap();
@@ -317,7 +321,9 @@ fn test_extract_raw_grayscale_image_from_xobject() {
     let pixel_data = vec![0, 85, 170, 255];
     let xobject = Object::Stream {
         dict,
-        data: bytes::Bytes::from(pixel_data.clone()),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from(pixel_data.clone()).into(),
+        // ── end pdf_manipulator patch ──
     };
 
     let image = extract_image_from_xobject(None, &xobject, None, None).unwrap();
@@ -346,7 +352,9 @@ fn test_extract_raw_cmyk_image_from_xobject() {
     let pixel_data = vec![255, 0, 0, 0]; // Pure cyan
     let xobject = Object::Stream {
         dict,
-        data: bytes::Bytes::from(pixel_data.clone()),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from(pixel_data.clone()).into(),
+        // ── end pdf_manipulator patch ──
     };
 
     let image = extract_image_from_xobject(None, &xobject, None, None).unwrap();
@@ -369,7 +377,9 @@ fn test_extract_image_error_cases() {
         let dict = HashMap::new();
         let xobject = Object::Stream {
             dict,
-            data: bytes::Bytes::from(vec![]),
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            body: bytes::Bytes::from(vec![]).into(),
+            // ── end pdf_manipulator patch ──
         };
         assert!(extract_image_from_xobject(None, &xobject, None, None).is_err());
     }
@@ -380,7 +390,9 @@ fn test_extract_image_error_cases() {
         dict.insert("Subtype".to_string(), Object::Name("Form".to_string()));
         let xobject = Object::Stream {
             dict,
-            data: bytes::Bytes::from(vec![]),
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            body: bytes::Bytes::from(vec![]).into(),
+            // ── end pdf_manipulator patch ──
         };
         assert!(extract_image_from_xobject(None, &xobject, None, None).is_err());
     }
@@ -393,7 +405,9 @@ fn test_extract_image_error_cases() {
         dict.insert("ColorSpace".to_string(), Object::Name("DeviceRGB".to_string()));
         let xobject = Object::Stream {
             dict,
-            data: bytes::Bytes::from(vec![]),
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            body: bytes::Bytes::from(vec![]).into(),
+            // ── end pdf_manipulator patch ──
         };
         assert!(extract_image_from_xobject(None, &xobject, None, None).is_err());
     }
@@ -406,7 +420,9 @@ fn test_extract_image_error_cases() {
         dict.insert("ColorSpace".to_string(), Object::Name("DeviceRGB".to_string()));
         let xobject = Object::Stream {
             dict,
-            data: bytes::Bytes::from(vec![]),
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            body: bytes::Bytes::from(vec![]).into(),
+            // ── end pdf_manipulator patch ──
         };
         assert!(extract_image_from_xobject(None, &xobject, None, None).is_err());
     }
@@ -419,7 +435,9 @@ fn test_extract_image_error_cases() {
         dict.insert("Height".to_string(), Object::Integer(100));
         let xobject = Object::Stream {
             dict,
-            data: bytes::Bytes::from(vec![]),
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            body: bytes::Bytes::from(vec![]).into(),
+            // ── end pdf_manipulator patch ──
         };
         assert!(extract_image_from_xobject(None, &xobject, None, None).is_err());
     }
@@ -439,7 +457,9 @@ fn test_jpeg_filter_array_detection() {
     let jpeg_data = vec![0xFF, 0xD8, 0xFF, 0xE0];
     let xobject = Object::Stream {
         dict,
-        data: bytes::Bytes::from(jpeg_data.clone()),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from(jpeg_data.clone()).into(),
+        // ── end pdf_manipulator patch ──
     };
 
     let image = extract_image_from_xobject(None, &xobject, None, None).unwrap();
@@ -464,7 +484,9 @@ fn test_bits_per_component_default() {
 
     let xobject = Object::Stream {
         dict,
-        data: bytes::Bytes::from(vec![0; 300]), // 10x10 RGB
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from(vec![0; 300]).into(), // 10x10 RGB
+        // ── end pdf_manipulator patch ──
     };
 
     let image = extract_image_from_xobject(None, &xobject, None, None).unwrap();
@@ -499,7 +521,9 @@ fn test_large_image_dimensions() {
     let jpeg_data = vec![0xFF, 0xD8, 0xFF, 0xE0];
     let xobject = Object::Stream {
         dict,
-        data: bytes::Bytes::from(jpeg_data),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from(jpeg_data).into(),
+        // ── end pdf_manipulator patch ──
     };
 
     let image = extract_image_from_xobject(None, &xobject, None, None).unwrap();
@@ -550,7 +574,9 @@ fn test_jpeg_with_flatedecode_chain() {
 
     let xobject = Object::Stream {
         dict,
-        data: bytes::Bytes::from(compressed),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from(compressed).into(),
+        // ── end pdf_manipulator patch ──
     };
 
     let image = extract_image_from_xobject(None, &xobject, None, None).unwrap();
@@ -585,7 +611,9 @@ fn test_jpeg_single_dctdecode_passthrough() {
 
     let xobject = Object::Stream {
         dict,
-        data: bytes::Bytes::from(jpeg_data.clone()),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from(jpeg_data.clone()).into(),
+        // ── end pdf_manipulator patch ──
     };
 
     let image = extract_image_from_xobject(None, &xobject, None, None).unwrap();
@@ -615,7 +643,9 @@ fn test_jpeg_single_dctdecode_in_array_passthrough() {
 
     let xobject = Object::Stream {
         dict,
-        data: bytes::Bytes::from(jpeg_data.clone()),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from(jpeg_data.clone()).into(),
+        // ── end pdf_manipulator patch ──
     };
 
     let image = extract_image_from_xobject(None, &xobject, None, None).unwrap();

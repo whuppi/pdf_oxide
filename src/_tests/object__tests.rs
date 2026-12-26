@@ -45,7 +45,9 @@ fn test_jbig2_on_a_stream_that_is_not_an_image_is_refused() {
             .collect();
     let s = Object::Stream {
         dict,
-        data: vec![0u8; 4].into(),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: vec![0u8; 4].into(),
+        // ── end pdf_manipulator patch ──
     };
     assert!(matches!(s.decode_stream_data(), Err(Error::UnsupportedFilter(_))));
 }
@@ -72,7 +74,9 @@ fn test_an_external_file_stream_is_not_decoded_from_its_in_file_bytes() {
     dict.insert("Length".to_string(), Object::Integer(11));
     let stream = Object::Stream {
         dict,
-        data: bytes::Bytes::from_static(b"placeholder"),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from_static(b"placeholder").into(),
+        // ── end pdf_manipulator patch ──
     };
     match stream.decode_stream_data_with_decryption(None, 1, 0) {
         Err(crate::error::Error::Unsupported(msg)) => {
@@ -147,7 +151,9 @@ fn test_object_stream_dict_access() {
     dict.insert("Length".to_string(), Object::Integer(100));
     let obj = Object::Stream {
         dict,
-        data: bytes::Bytes::from_static(b"stream data"),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from_static(b"stream data").into(),
+        // ── end pdf_manipulator patch ──
     };
 
     // Stream objects should also be accessible as dictionaries
@@ -195,7 +201,9 @@ fn test_decode_stream_no_filter() {
     dict.insert("Length".to_string(), Object::Integer(5));
     let obj = Object::Stream {
         dict,
-        data: bytes::Bytes::from_static(b"Hello"),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from_static(b"Hello").into(),
+        // ── end pdf_manipulator patch ──
     };
 
     let decoded = obj.decode_stream_data().unwrap();
@@ -208,7 +216,9 @@ fn test_decode_stream_single_filter() {
     dict.insert("Filter".to_string(), Object::Name("ASCIIHexDecode".to_string()));
     let obj = Object::Stream {
         dict,
-        data: bytes::Bytes::from_static(b"48656C6C6F"), // "Hello" in hex
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from_static(b"48656C6C6F").into(), // "Hello" in hex
+        // ── end pdf_manipulator patch ──
     };
 
     let decoded = obj.decode_stream_data().unwrap();
@@ -225,7 +235,9 @@ fn test_decode_stream_filter_array() {
     );
     let obj = Object::Stream {
         dict,
-        data: bytes::Bytes::from_static(b"48656C6C6F"),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from_static(b"48656C6C6F").into(),
+        // ── end pdf_manipulator patch ──
     };
 
     let decoded = obj.decode_stream_data().unwrap();
@@ -397,7 +409,9 @@ fn test_type_name_all_variants() {
     assert_eq!(
         Object::Stream {
             dict: HashMap::new(),
-            data: bytes::Bytes::new()
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            body: bytes::Bytes::new().into()
+            // ── end pdf_manipulator patch ──
         }
         .type_name(),
         "Stream"
@@ -700,7 +714,9 @@ fn test_decode_stream_with_decryption_no_decrypt() {
     dict.insert("Length".to_string(), Object::Integer(5));
     let obj = Object::Stream {
         dict,
-        data: bytes::Bytes::from_static(b"Hello"),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from_static(b"Hello").into(),
+        // ── end pdf_manipulator patch ──
     };
     let decoded = obj.decode_stream_data_with_decryption(None, 0, 0).unwrap();
     assert_eq!(decoded, b"Hello");
@@ -712,7 +728,9 @@ fn test_decode_stream_with_decryption_fn() {
     dict.insert("Length".to_string(), Object::Integer(5));
     let obj = Object::Stream {
         dict,
-        data: bytes::Bytes::from_static(b"Hello"),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from_static(b"Hello").into(),
+        // ── end pdf_manipulator patch ──
     };
     // Simple identity "decryption" function
     let decrypt_fn = |data: &[u8]| -> Result<Vec<u8>> { Ok(data.to_vec()) };
@@ -728,7 +746,9 @@ fn test_decode_stream_with_decryption_fn_that_transforms() {
     dict.insert("Length".to_string(), Object::Integer(5));
     let obj = Object::Stream {
         dict,
-        data: bytes::Bytes::from_static(b"\x01\x02\x03"),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from_static(b"\x01\x02\x03").into(),
+        // ── end pdf_manipulator patch ──
     };
     // "Decryption" that XOR-s with 0xFF
     let decrypt_fn =
@@ -745,7 +765,9 @@ fn test_decode_stream_with_decryption_fn_error() {
     dict.insert("Length".to_string(), Object::Integer(5));
     let obj = Object::Stream {
         dict,
-        data: bytes::Bytes::from_static(b"Hello"),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from_static(b"Hello").into(),
+        // ── end pdf_manipulator patch ──
     };
     let decrypt_fn =
         |_data: &[u8]| -> Result<Vec<u8>> { Err(Error::InvalidPdf("decrypt fail".into())) };
@@ -777,7 +799,9 @@ fn test_decode_stream_preserves_leading_cr_lf() {
     dict.insert("Length".to_string(), Object::Integer(7));
     let obj = Object::Stream {
         dict,
-        data: bytes::Bytes::from_static(b"\r\nHello"),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from_static(b"\r\nHello").into(),
+        // ── end pdf_manipulator patch ──
     };
     let decoded = obj.decode_stream_data().unwrap();
     assert_eq!(decoded, b"\r\nHello");
@@ -801,7 +825,9 @@ fn test_decode_stream_with_decode_params() {
     dict.insert("DecodeParms".to_string(), Object::Dictionary(decode_params));
     let obj = Object::Stream {
         dict,
-        data: bytes::Bytes::from_static(b"48656C6C6F"),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from_static(b"48656C6C6F").into(),
+        // ── end pdf_manipulator patch ──
     };
     let decoded = obj.decode_stream_data().unwrap();
     assert_eq!(decoded, b"Hello");
@@ -837,7 +863,9 @@ fn test_as_dict_on_stream_returns_stream_dict() {
     dict.insert("Subtype".to_string(), Object::Name("Image".to_string()));
     let obj = Object::Stream {
         dict: dict.clone(),
-        data: bytes::Bytes::from_static(b"image data"),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from_static(b"image data").into(),
+        // ── end pdf_manipulator patch ──
     };
     let result_dict = obj.as_dict().unwrap();
     assert_eq!(result_dict.len(), 2);

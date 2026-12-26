@@ -301,7 +301,9 @@ fn parse_object_at_depth(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
                     final_input,
                     Object::Stream {
                         dict,
-                        data: bytes::Bytes::from(stream_data),
+                        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                        body: bytes::Bytes::from(stream_data).into(),
+                        // ── end pdf_manipulator patch ──
                     },
                 ));
             }

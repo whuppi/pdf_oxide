@@ -334,7 +334,9 @@ fn sampled_rgb_function() -> Object {
     let samples: [u8; 12] = [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0];
     Object::Stream {
         dict,
-        data: bytes::Bytes::copy_from_slice(&samples),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::copy_from_slice(&samples).into(),
+        // ── end pdf_manipulator patch ──
     }
 }
 
@@ -359,7 +361,9 @@ fn calculator_rgb_function() -> Object {
     let program = b"{ dup 1 exch sub 0.5 }";
     Object::Stream {
         dict,
-        data: bytes::Bytes::copy_from_slice(program),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::copy_from_slice(program).into(),
+        // ── end pdf_manipulator patch ──
     }
 }
 
@@ -379,11 +383,18 @@ fn compressed_calculator_rgb_function() -> Object {
     use flate2::Compression;
     use std::io::Write;
 
-    let Object::Stream { dict, data } = calculator_rgb_function() else {
+    // ── pdf_manipulator patch: stream bodies are StreamBody ──
+    let Object::Stream { dict, body } = calculator_rgb_function() else {
+    // ── end pdf_manipulator patch ──
         panic!("the helper returns a stream");
     };
+    // ── pdf_manipulator patch: stream bodies are StreamBody ──
+    let data = body.inline().expect("an inline body");
+    // ── end pdf_manipulator patch ──
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(&data).expect("compress");
+    // ── pdf_manipulator patch: stream bodies are StreamBody ──
+    encoder.write_all(data).expect("compress");
+    // ── end pdf_manipulator patch ──
     let compressed = encoder.finish().expect("finish");
     assert_ne!(
         compressed.as_slice(),
@@ -397,7 +408,9 @@ fn compressed_calculator_rgb_function() -> Object {
     dict.insert("Length".to_string(), Object::Integer(compressed.len() as i64));
     Object::Stream {
         dict,
-        data: bytes::Bytes::from(compressed),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from(compressed).into(),
+        // ── end pdf_manipulator patch ──
     }
 }
 
@@ -574,7 +587,9 @@ fn test_uncompilable_type4_function_still_falls_back() {
     dict.insert("Range".to_string(), Object::Array(vec![Object::Real(0.0), Object::Real(1.0)]));
     let func = Object::Stream {
         dict,
-        data: bytes::Bytes::copy_from_slice(b"{ this is not postscript"),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::copy_from_slice(b"{ this is not postscript").into(),
+        // ── end pdf_manipulator patch ──
     };
 
     let prepared = prepare_function(&func, &doc);
@@ -620,7 +635,9 @@ fn test_stitched_calculator_is_compiled_once() {
     sub.insert("Range".to_string(), Object::Array(vec![Object::Real(0.0), Object::Real(1.0)]));
     let sub = Object::Stream {
         dict: sub,
-        data: bytes::Bytes::copy_from_slice(b"{ 1 exch sub }"),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::copy_from_slice(b"{ 1 exch sub }").into(),
+        // ── end pdf_manipulator patch ──
     };
     let mut dict = HashMap::new();
     dict.insert("FunctionType".to_string(), Object::Integer(3));
@@ -654,7 +671,9 @@ fn test_stitched_pieces_are_prepared_when_first_reached() {
     sub.insert("BitsPerSample".to_string(), Object::Integer(8));
     let sub = Object::Stream {
         dict: sub,
-        data: bytes::Bytes::copy_from_slice(&[0, 255]),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::copy_from_slice(&[0, 255]).into(),
+        // ── end pdf_manipulator patch ──
     };
     let pieces = 500;
     let mut dict = HashMap::new();

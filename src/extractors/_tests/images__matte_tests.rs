@@ -52,7 +52,9 @@ fn separation_image(tint: u8) -> Object {
     d.insert("ColorSpace".to_string(), space);
     Object::Stream {
         dict: d,
-        data: bytes::Bytes::copy_from_slice(&[tint]),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::copy_from_slice(&[tint]).into(),
+        // ── end pdf_manipulator patch ──
     }
 }
 

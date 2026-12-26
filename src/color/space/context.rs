@@ -298,7 +298,12 @@ impl IccTransformCache {
         parse: impl FnOnce() -> Option<Arc<IccProfile>>,
     ) -> Option<Arc<IccProfile>> {
         use std::hash::{Hash, Hasher};
-        let crate::object::Object::Stream { dict, data } = stream else {
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        let crate::object::Object::Stream { dict, body } = stream else {
+            return parse();
+        };
+        let Ok(data) = body.read_whole_shared() else {
+        // ── end pdf_manipulator patch ──
             return parse();
         };
         let mut hasher = std::collections::hash_map::DefaultHasher::new();

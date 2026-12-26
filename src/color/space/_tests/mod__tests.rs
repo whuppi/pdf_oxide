@@ -66,7 +66,9 @@ fn test_a_directly_held_profile_is_parsed_once_per_cache() {
         Object::Name("ICCBased".to_string()),
         Object::Stream {
             dict,
-            data: constant_cmyk_profile().into(),
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            body: constant_cmyk_profile().into(),
+            // ── end pdf_manipulator patch ──
         },
     ]);
     let spaces = std::collections::HashMap::new();

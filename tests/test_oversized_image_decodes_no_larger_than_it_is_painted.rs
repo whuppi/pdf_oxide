@@ -58,7 +58,9 @@ fn jpeg_xobject(jpeg: Vec<u8>, w: u32, h: u32) -> Object {
     dict.insert("Length".into(), Object::Integer(jpeg.len() as i64));
     Object::Stream {
         dict,
-        data: jpeg.into(),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: jpeg.into(),
+        // ── end pdf_manipulator patch ──
     }
 }
 

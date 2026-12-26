@@ -36,7 +36,9 @@ fn test_a_rendition_action_with_a_script_reaches_javascript() {
 fn test_an_action_that_is_a_stream_is_seen() {
     let stream = |dict: Dict| Object::Stream {
         dict,
-        data: Vec::new().into(),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: Vec::new().into(),
+        // ── end pdf_manipulator patch ──
     };
     let mut d = Dict::new();
     d.insert("S".into(), Object::Name("Rendition".into()));

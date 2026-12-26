@@ -552,7 +552,9 @@ impl PdfAConverter {
         // No /Filter: PDF/A requires the XMP stream in plain text.
         let stream = Object::Stream {
             dict: stream_dict,
-            data: bytes::Bytes::from(xmp_bytes),
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            body: bytes::Bytes::from(xmp_bytes).into(),
+            // ── end pdf_manipulator patch ──
         };
         let action_type = match existing_ref {
             Some(r) => {
@@ -735,7 +737,9 @@ impl PdfAConverter {
                 icc_dict.insert("Length".to_string(), Object::Integer(icc_bytes.len() as i64));
                 let icc_stream = Object::Stream {
                     dict: icc_dict,
-                    data: bytes::Bytes::from(icc_bytes),
+                    // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                    body: bytes::Bytes::from(icc_bytes).into(),
+                    // ── end pdf_manipulator patch ──
                 };
                 let icc_id = editor.alloc_id();
                 editor.insert_modified(icc_id, icc_stream);
@@ -1141,7 +1145,9 @@ impl PdfAConverter {
                     img_id,
                     Object::Stream {
                         dict: img_dict,
-                        data: bytes::Bytes::from(raw_rgb),
+                        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                        body: bytes::Bytes::from(raw_rgb).into(),
+                        // ── end pdf_manipulator patch ──
                     },
                 );
 
@@ -1170,7 +1176,9 @@ impl PdfAConverter {
                     form_id,
                     Object::Stream {
                         dict: form_dict,
-                        data: bytes::Bytes::from(content.into_bytes()),
+                        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                        body: bytes::Bytes::from(content.into_bytes()).into(),
+                        // ── end pdf_manipulator patch ──
                     },
                 );
 
@@ -1623,7 +1631,9 @@ fn embed_font_program(
         ff_id,
         Object::Stream {
             dict: ff_dict,
-            data: bytes::Bytes::from(data),
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            body: bytes::Bytes::from(data).into(),
+            // ── end pdf_manipulator patch ──
         },
     );
 

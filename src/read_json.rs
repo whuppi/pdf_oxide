@@ -133,8 +133,10 @@ pub fn object_value(o: &Object) -> Value {
         Object::Name(n) => json!({ "name": n }),
         Object::Array(items) => Value::Array(items.iter().map(object_value).collect()),
         Object::Dictionary(d) => json!({ "dict": dict_value(d.iter()) }),
-        Object::Stream { dict, data } => {
-            json!({ "stream": { "dict": dict_value(dict.iter()), "length": data.len() } })
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        Object::Stream { dict, body } => {
+            json!({ "stream": { "dict": dict_value(dict.iter()), "length": body.len() } })
+        // ── end pdf_manipulator patch ──
         },
         Object::Reference(r) => json!({ "ref": { "id": r.id, "gen": r.gen } }),
     }

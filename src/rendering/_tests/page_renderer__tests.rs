@@ -449,7 +449,9 @@ fn test_an_iccbased_cmyk_paint_keeps_standard_overprint() {
     gs.fill_color_cmyk = Some((0.0, 0.0, 0.0, 0.3));
     let profile = Object::Stream {
         dict: HashMap::from([("N".to_string(), Object::Integer(4))]),
-        data: bytes::Bytes::new(),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::new().into(),
+        // ── end pdf_manipulator patch ──
     };
     let spaces = HashMap::from([(
         "CS1".to_string(),
@@ -780,7 +782,9 @@ fn test_an_image_takes_its_own_intent_or_the_graphics_states() {
         }
         Object::Stream {
             dict,
-            data: Vec::new().into(),
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            body: Vec::new().into(),
+            // ── end pdf_manipulator patch ──
         }
     };
     assert_eq!(
@@ -1055,7 +1059,9 @@ fn type4_magenta_separation_space() -> Object {
     );
     let func_obj = Object::Stream {
         dict: func_dict,
-        data: program.to_vec().into(),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: program.to_vec().into(),
+        // ── end pdf_manipulator patch ──
     };
     Object::Array(vec![
         Object::Name("Separation".into()),
@@ -2645,7 +2651,9 @@ fn transfer_function(size: usize) -> Object {
     dict.insert("BitsPerSample".to_string(), Object::Integer(8));
     Object::Stream {
         dict: dict.clone(),
-        data: bytes::Bytes::from(vec![128u8; size]),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from(vec![128u8; size]).into(),
+        // ── end pdf_manipulator patch ──
     }
 }
 
@@ -2677,11 +2685,15 @@ fn test_legal_large_transfer_function_is_accepted() {
 #[test]
 fn test_transfer_function_larger_than_its_stream_is_the_identity() {
     let doc = pdf_doc_with_extra_object(None);
-    let Object::Stream { mut dict, data } = transfer_function(16) else {
+    // ── pdf_manipulator patch: stream bodies are StreamBody ──
+    let Object::Stream { mut dict, body } = transfer_function(16) else {
+    // ── end pdf_manipulator patch ──
         unreachable!()
     };
     dict.insert("Size".to_string(), Object::Array(vec![Object::Integer(1_000_000)]));
-    let obj = Object::Stream { dict, data };
+    // ── pdf_manipulator patch: stream bodies are StreamBody ──
+    let obj = Object::Stream { dict, body };
+    // ── end pdf_manipulator patch ──
     assert!(matches!(parse_transfer_function(&doc, &obj), Some(SMaskTransfer::Identity)));
 }
 
@@ -2714,7 +2726,9 @@ fn test_transfer_function_honours_encode_and_16_bit_samples() {
     );
     let obj = Object::Stream {
         dict,
-        data: bytes::Bytes::from(vec![0u8, 0, 0xFF, 0xFF]),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from(vec![0u8, 0, 0xFF, 0xFF]).into(),
+        // ── end pdf_manipulator patch ──
     };
     let tr = parse_transfer_function(&doc, &obj).unwrap();
     assert!((tr.eval(0.0) - 1.0).abs() < 1e-3, "{tr:?}");
@@ -2851,7 +2865,9 @@ fn two_input_sampled(bits: i64, data: &[u8]) -> Object {
             ("Size".to_string(), Object::Array(vec![Object::Integer(2), Object::Integer(2)])),
             ("BitsPerSample".to_string(), Object::Integer(bits)),
         ]),
-        data: data.to_vec().into(),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: data.to_vec().into(),
+        // ── end pdf_manipulator patch ──
     }
 }
 

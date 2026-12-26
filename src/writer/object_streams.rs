@@ -147,7 +147,9 @@ pub(crate) fn write_objects_packed(
         );
         let stream = Object::Stream {
             dict,
-            data: bytes::Bytes::from(data),
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            body: bytes::Bytes::from(data).into(),
+            // ── end pdf_manipulator patch ──
         };
         out.extend_from_slice(&write_indirect(stream_id, 0, &stream)?);
     }
@@ -272,7 +274,9 @@ pub(crate) fn write_cross_reference_stream(
     }
     let stream = Object::Stream {
         dict,
-        data: bytes::Bytes::from(table),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from(table).into(),
+        // ── end pdf_manipulator patch ──
     };
     out.extend_from_slice(
         &ObjectSerializer::compact().try_serialize_indirect(xref_id, 0, &stream)?,

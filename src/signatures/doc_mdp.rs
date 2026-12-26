@@ -1707,9 +1707,13 @@ impl<'a> Canonical<'a> {
                 }
                 out.push(']');
             },
-            Object::Stream { dict, data } => {
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            Object::Stream { dict, body } => {
+            // ── end pdf_manipulator patch ──
                 self.write_dict(dict, out)?;
-                let _ = write!(out, " stream {}", Self::digest(data));
+                // ── pdf_manipulator patch: stream bodies are StreamBody ──
+                let _ = write!(out, " stream {}", Self::digest(&body.read_whole_shared().ok()?));
+                // ── end pdf_manipulator patch ──
             },
             other => {
                 let _ = write!(out, "{other:?}");

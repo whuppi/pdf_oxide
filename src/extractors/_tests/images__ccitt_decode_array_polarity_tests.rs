@@ -68,7 +68,9 @@ fn ccitt_xobject(decode: Option<[i64; 2]>) -> Object {
 
     Object::Stream {
         dict,
-        data: bytes::Bytes::from(black_majority_g4_stream()),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from(black_majority_g4_stream()).into(),
+        // ── end pdf_manipulator patch ──
     }
 }
 

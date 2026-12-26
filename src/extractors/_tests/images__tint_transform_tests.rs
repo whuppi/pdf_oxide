@@ -59,7 +59,9 @@ fn type0(domain: &[f64], size: &[i64], outputs: usize, table: &[u8]) -> Object {
             ("Size", Object::Array(size.iter().map(|&s| Object::Integer(s)).collect())),
             ("BitsPerSample", Object::Integer(8)),
         ]),
-        data: bytes::Bytes::copy_from_slice(table),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::copy_from_slice(table).into(),
+        // ── end pdf_manipulator patch ──
     }
 }
 
@@ -109,7 +111,9 @@ fn test_a_tint_transform_into_a_referenced_icc_profile_takes_the_profiles_compon
             ("Domain", nums(&[0.0, 1.0])),
             ("Range", nums(&[0.0, 1.0].repeat(4))),
         ]),
-        data: bytes::Bytes::from_static(b"{ 0 0 0 4 -1 roll }"),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from_static(b"{ 0 0 0 4 -1 roll }").into(),
+        // ── end pdf_manipulator patch ──
     };
     let cs = Object::Array(vec![
         Object::Name("DeviceN".into()),
@@ -177,7 +181,9 @@ fn test_calculator_tint_transform() {
             ("Domain", nums(&[0.0, 1.0])),
             ("Range", nums(&[0.0, 1.0, 0.0, 1.0, 0.0, 1.0])),
         ]),
-        data: bytes::Bytes::from_static(b"{ 1 exch sub dup dup }"),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        body: bytes::Bytes::from_static(b"{ 1 exch sub dup dup }").into(),
+        // ── end pdf_manipulator patch ──
     };
     assert_eq!(eval(space(1, "DeviceRGB", f), &[255]), Some(vec![0, 0, 0]));
 }

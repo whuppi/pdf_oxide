@@ -170,7 +170,9 @@ pub fn build_embedded_font_objects(
         font_file_id,
         Object::Stream {
             dict: ff_dict,
-            data: bytes::Bytes::from(font_bytes),
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            body: bytes::Bytes::from(font_bytes).into(),
+            // ── end pdf_manipulator patch ──
         },
     ));
 
@@ -248,7 +250,9 @@ pub fn build_embedded_font_objects(
         tounicode_id,
         Object::Stream {
             dict: cmap_dict,
-            data: bytes::Bytes::from(cmap_bytes),
+            // ── pdf_manipulator patch: stream bodies are StreamBody ──
+            body: bytes::Bytes::from(cmap_bytes).into(),
+            // ── end pdf_manipulator patch ──
         },
     ));
 

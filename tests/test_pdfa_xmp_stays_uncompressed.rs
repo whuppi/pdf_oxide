@@ -54,12 +54,16 @@ fn test_the_patched_xmp_stream_has_no_filter() {
         .and_then(|c| c.get("Metadata"))
         .and_then(|m| m.as_reference())
         .expect("a /Metadata reference");
-    let Object::Stream { dict, data } = doc.load_object(metadata).expect("metadata") else {
+    // ── pdf_manipulator patch: stream bodies are StreamBody ──
+    let Object::Stream { dict, body } = doc.load_object(metadata).expect("metadata") else {
+    // ── end pdf_manipulator patch ──
         panic!("/Metadata is not a stream");
     };
     assert!(!dict.contains_key("Filter"), "the XMP was saved filtered: {dict:?}");
     assert!(
-        String::from_utf8_lossy(&data).contains("pdfaid:part"),
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        String::from_utf8_lossy(&body.read_whole_raw().expect("the raw data")).contains("pdfaid:part"),
+        // ── end pdf_manipulator patch ──
         "the PDF/A identification is not in the plain XMP"
     );
 }
