@@ -35,6 +35,14 @@ fn annotated_page() -> Vec<u8> {
 }
 
 fn converted() -> DocumentEditor {
+    // Without rendering there are no bundled faces: the app gives Helvetica.
+    #[cfg(not(feature = "rendering"))]
+    {
+        use crate::host::font_env::{self, FontEnv, FontSet, StandardFaces};
+        let face = crate::host::font_embed::standard_text_face("Helvetica").expect("a face");
+        let set = FontSet { regular: Some(face.into()), ..FontSet::default() };
+        font_env::install(FontEnv::new(StandardFaces::None, vec![("Helvetica".to_string(), set)], Vec::new()));
+    }
     let mut editor = open_editor_from_bytes(&annotated_page(), "pdfa_appearances");
     edit_convert_to_pdf_a(&mut editor, 2, &CancelCheck::none()).unwrap();
     editor

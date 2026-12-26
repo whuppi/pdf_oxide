@@ -450,6 +450,7 @@ fn listing_a_moved_page_holds_no_copy_of_its_content() {
     assert!(grown < 4 * 1024 * 1024, "{grown} bytes for a page of {}", content.len());
 }
 
+#[cfg(feature = "rendering")]
 /// A redaction that rewrites a form leaves nothing to copy a moved image from,
 /// so the call that would make the pair is refused, in either order, and the
 /// editor still saves with the first edit alone.

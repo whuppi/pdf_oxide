@@ -70,7 +70,7 @@ fn handle_render_streamed(
         let _ = (&mut writer, &pages, doc, cancel);
         ResponseWriter::error_kind(
             ErrorKind::Unsupported,
-            "rendering support not enabled in this build",
+            &crate::host::left_out::left_out("rendering", "render"),
         )
     }
 }
@@ -154,7 +154,7 @@ fn handle_extract_images_streamed(
         let _ = (&mut writer, &pages, doc, cancel);
         ResponseWriter::error_kind(
             ErrorKind::Unsupported,
-            "image extraction support not enabled in this build",
+            &crate::host::left_out::left_out("image extraction", "render"),
         )
     }
 }
@@ -229,7 +229,7 @@ mod trim_probe_tests {
                 .ok()
                 .and_then(|r| r.get_str("message").map(str::to_owned))
                 .unwrap_or_default();
-            assert!(message.contains("not enabled in this build"), "message: {message}");
+            assert!(message.contains("under `keep:`"), "message: {message}");
         }
     }
 }

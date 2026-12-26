@@ -35,6 +35,16 @@ pub(crate) fn within_limit(width: u64, height: u64, bytes: u64) -> crate::error:
     }
 }
 
+/// What `read` gave, or nothing for an image that cannot be read, which its
+/// caller leaves out. A size limit is the caller's error instead.
+pub(crate) fn readable<T>(read: crate::error::Result<T>) -> crate::error::Result<Option<T>> {
+    match read {
+        Ok(value) => Ok(Some(value)),
+        Err(e @ crate::error::Error::ResourceLimit(_)) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
 #[cfg(test)]
 mod size_tests {
     use super::within_limit;
@@ -55,6 +65,14 @@ mod size_tests {
 /// reaches. A file that asks for more is refused with [`limit`], never decoded
 /// into memory. The Indexed image decode and the JBIG2 page bitmap both take it.
 pub(crate) const DECODED_IMAGE_LIMIT: usize = 256 * 1024 * 1024;
+
+/// The most scans a progressive frame may hold. A decoder is opened for each
+/// and reads the stream up to it, so a file of many scans costs their number
+/// times its size; an encoder writes about ten. libjpeg-turbo sets no limit of
+/// its own (`TJPARAM_SCANLIMIT` defaults to none), and its decompression fuzzer
+/// sets 50 and 100. Every build takes it: a CMYK JPEG is decoded without
+/// rendering too, when an office export reads the images of a page.
+pub(crate) const MAX_PROGRESSIVE_SCANS: usize = 256;
 
 /// Bytes of rasters a page holds open beside the one it is drawing, and the
 /// most a reduced decode's raster takes to cover its target on both sides.

@@ -75,7 +75,9 @@ impl CryptoProvider for RustCryptoProvider {
                 }
                 #[cfg(not(feature = "signatures"))]
                 {
-                    return Err(Error::Backend("SHA-1 requires the 'signatures' cargo feature"));
+                    return Err(Error::Backend(
+                    "SHA-1 is left out of this build of the engine; add `signatures` under `keep:` in the app's pubspec.yaml",
+                ));
                 }
             },
             HashAlgorithm::Sha256 => Box::new(Sha256Hasher::new()),
@@ -103,7 +105,9 @@ impl CryptoProvider for RustCryptoProvider {
         }
         #[cfg(not(feature = "signatures"))]
         {
-            Err(Error::Backend("signing requires the 'signatures' cargo feature"))
+            Err(Error::Backend(
+                    "signing is left out of this build of the engine; add `signatures` under `keep:` in the app's pubspec.yaml",
+                ))
         }
     }
 }
@@ -522,7 +526,9 @@ impl SignatureVerifier for RustVerifier {
         _message: &[u8],
         _signature: &[u8],
     ) -> Result<()> {
-        Err(Error::Backend("RSA verification requires the 'signatures' cargo feature"))
+        Err(Error::Backend(
+                    "RSA verification is left out of this build of the engine; add `signatures` under `keep:` in the app's pubspec.yaml",
+                ))
     }
     fn verify_rsa_pss(
         &self,
@@ -531,7 +537,9 @@ impl SignatureVerifier for RustVerifier {
         _message: &[u8],
         _signature: &[u8],
     ) -> Result<()> {
-        Err(Error::Backend("RSA-PSS verification requires the 'signatures' cargo feature"))
+        Err(Error::Backend(
+                    "RSA-PSS verification is left out of this build of the engine; add `signatures` under `keep:` in the app's pubspec.yaml",
+                ))
     }
     fn verify_ecdsa(
         &self,
@@ -540,7 +548,9 @@ impl SignatureVerifier for RustVerifier {
         _digest: &[u8],
         _signature_der: &[u8],
     ) -> Result<()> {
-        Err(Error::Backend("ECDSA verification requires the 'signatures' cargo feature"))
+        Err(Error::Backend(
+                    "ECDSA verification is left out of this build of the engine; add `signatures` under `keep:` in the app's pubspec.yaml",
+                ))
     }
 }
 

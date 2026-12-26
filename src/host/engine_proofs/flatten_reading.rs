@@ -241,6 +241,12 @@ fn every_edit_after_a_flatten_drops_what_it_read() {
 
     let mut wrong = Vec::new();
     for (name, before, edit) in OPS {
+        // Each is refused without its feature, so it edits nothing there.
+        if cfg!(not(feature = "rendering")) && name == "reduceImages"
+            || cfg!(not(all(feature = "pdfa", feature = "rendering"))) && name == "convertToPdfA"
+        {
+            continue;
+        }
         let mut editor = open_editor_from_bytes(&rich(), "flatten_reading");
         if let Some(before) = before {
             before(&mut editor);
@@ -374,6 +380,7 @@ fn unbuilt(value: &str) -> Vec<u8> {
     ])
 }
 
+#[cfg(feature = "rendering")]
 /// What a flatten builds to check it can be drawn is thrown away, and so are
 /// the object ids it took.
 #[test]

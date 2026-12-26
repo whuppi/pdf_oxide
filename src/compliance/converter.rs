@@ -49,11 +49,9 @@ type DrawnCodes = Option<Option<std::collections::HashMap<u32, crate::host::font
 // ── pdf_manipulator patch: one walk over the document serves the conversion ──
 /// The font objects of a document by their `/BaseFont`, each name's in the
 /// order the pages list them.
-#[cfg(feature = "rendering")]
 type FontObjects = std::collections::HashMap<String, Vec<(FontAt, std::collections::HashMap<String, Object>)>>;
 
 /// Where a font dictionary the conversion gives a program is.
-#[cfg(feature = "rendering")]
 #[derive(Clone)]
 enum FontAt {
     /// An object of its own.
@@ -65,7 +63,6 @@ enum FontAt {
 
 /// Puts `font` where `at` says: in place of its object, or as an object of its
 /// own that the resources it was written in now name.
-#[cfg(feature = "rendering")]
 fn place_font(editor: &mut DocumentEditor, at: &FontAt, font: Object) -> Result<()> {
     use crate::host::pdfa_graphics::{apply, Edit, Key, Loc, Patch};
     let at = match at {
@@ -96,7 +93,6 @@ fn place_font(editor: &mut DocumentEditor, at: &FontAt, font: Object) -> Result<
 #[derive(Default)]
 struct Read {
     walk: Option<crate::host::pdfa_graphics::Found>,
-    #[cfg(feature = "rendering")]
     fonts: Option<FontObjects>,
 }
 // ── end pdf_manipulator patch ──
@@ -570,7 +566,6 @@ impl PdfAConverter {
 
     /// The font objects whose `/BaseFont` is `name`: every name's are read
     /// together, the first time one is asked for.
-    #[cfg(feature = "rendering")]
     fn font_objects(
         &self,
         editor: &mut DocumentEditor,
@@ -1057,7 +1052,6 @@ impl PdfAConverter {
     /// Walks every page's /Resources/Font dict to find the font object whose /BaseFont
     /// matches `error.location`, then loads the matching face from fontdb and writes a
     /// FontFile2 stream + updated FontDescriptor back to the editor.
-    #[cfg(feature = "rendering")]
     fn embed_font(
         &self,
         editor: &mut DocumentEditor,
@@ -1160,34 +1154,12 @@ impl PdfAConverter {
         Ok(())
     }
 
-    /// Font embedding requires the `rendering` feature (provides fontdb).
-    #[cfg(not(feature = "rendering"))]
-    fn embed_font(
-        &self,
-        _editor: &mut DocumentEditor,
-        error: &ComplianceError,
-        result: &mut ConversionResult,
-        _read: &mut Read,
-    ) -> Result<()> {
-        let font_name = error.location.as_deref().unwrap_or("Unknown");
-        result.add_error(ConversionError::new(
-            ErrorCode::FontNotEmbedded,
-            format!(
-                "Font '{}' cannot be embedded without the `rendering` feature \
-                 (rebuild with --features rendering)",
-                font_name
-            ),
-        ));
-        Ok(())
-    }
-
     // ── pdf_manipulator patch: the standard text fonts get a program of their own ──
     /// Embed a font the document names without a program. Helvetica, Times and
     /// Courier get a subset of a Liberation face with the widths and codes of
     /// the font they replace (`host::font_embed`); any other name is looked up
     /// in the system fonts. A font that cannot be embedded is recorded as an
     /// error and nothing of it is staged.
-    #[cfg(feature = "rendering")]
     fn embed_missing_font(
         &self,
         editor: &mut DocumentEditor,
@@ -1384,18 +1356,6 @@ impl PdfAConverter {
         Ok(())
     }
 
-    /// Without the `rendering` feature there is no substitute face to embed.
-    #[cfg(not(feature = "rendering"))]
-    fn embed_missing_font(
-        &self,
-        editor: &mut DocumentEditor,
-        error: &ComplianceError,
-        result: &mut ConversionResult,
-        _drawn: &mut DrawnCodes,
-        read: &mut Read,
-    ) -> Result<()> {
-        self.embed_font(editor, error, result, read)
-    }
     // ── end pdf_manipulator patch ──
 
     /// Write a real /OutputIntents array with an embedded sRGB ICC profile stream.
@@ -1595,8 +1555,10 @@ impl PdfAConverter {
     ) -> Result<()> {
         result.add_error(ConversionError::new(
             ErrorCode::TransparencyNotAllowed,
-            "Transparency flattening requires the `rendering` feature; use PDF/A-2b or -3b \
-             (which allow transparency) or rebuild with --features rendering",
+            format!(
+                "{}; PDF/A-2b and -3b allow transparency",
+                crate::host::left_out::left_out("transparency flattening", "render")
+            ),
         ));
         Ok(())
     }
@@ -1891,9 +1853,8 @@ impl PdfAConverter {
         result.add_error(ConversionError::new(
             ErrorCode::MissingAppearanceStream,
             format!(
-                "Cannot generate appearance stream for {} — rebuild with \
-                 --features rendering to enable annotation appearance synthesis",
-                location
+                "Cannot generate an appearance stream for {location}: {}",
+                crate::host::left_out::left_out("annotation appearances", "render")
             ),
         ));
         Ok(())
@@ -2035,7 +1996,6 @@ impl PdfAConverter {
     /// Give every annotation that lacks a normal appearance one
     /// (`host::appearance_fill`); one that cannot be given it is an error, so
     /// the file is not marked.
-    #[cfg(feature = "rendering")]
     fn fill_annotation_appearances(
         &self,
         editor: &mut DocumentEditor,
@@ -2052,24 +2012,13 @@ impl PdfAConverter {
                 .with_fixed_error(ErrorCode::InvalidAnnotation),
             );
         }
-        for reason in filled.refused {
-            result.add_error(ConversionError::new(ErrorCode::InvalidAnnotation, reason));
+        for refusal in filled.refused {
+            let error = ConversionError::new(ErrorCode::InvalidAnnotation, refusal.reason);
+            result.add_error(match refusal.font {
+                Some((name, fault)) => error.with_font(&name, fault),
+                None => error,
+            });
         }
-        Ok(())
-    }
-
-    /// An appearance is drawn with the rendering feature's generator and fonts.
-    #[cfg(not(feature = "rendering"))]
-    fn fill_annotation_appearances(
-        &self,
-        _editor: &mut DocumentEditor,
-        error: &ComplianceError,
-        result: &mut ConversionResult,
-    ) -> Result<()> {
-        result.add_error(ConversionError::new(
-            ErrorCode::InvalidAnnotation,
-            format!("Cannot automatically fix: {}", error.message),
-        ));
         Ok(())
     }
     // ── end pdf_manipulator patch ──
@@ -2267,7 +2216,6 @@ fn strip_js_from_aa(
 ///
 /// Used by the embedding fixes to locate exactly the objects that need a
 /// FontFile2 stream.
-#[cfg(feature = "rendering")]
 fn collect_font_objects(
     doc: &mut PdfDocument,
     shown: &[crate::host::pdfa_graphics::ShownFont],
@@ -2388,7 +2336,6 @@ fn collect_font_objects(
 
 /// The entry `key` of the dictionary `of`, which is written at `at`, with where
 /// the entry is written.
-#[cfg(feature = "rendering")]
 fn entry_of(
     doc: &mut PdfDocument,
     of: &Object,
@@ -2438,8 +2385,7 @@ fn icc_channel_count(icc: &[u8]) -> i32 {
 /// standard face of a name with the metrics of a standard font. `None` when
 /// the env has none, which leaves the font unembedded and the conversion
 /// refused.
-#[cfg(feature = "rendering")]
-fn load_env_font_bytes(font_name: &str) -> Option<(Vec<u8>, String)> {
+pub(crate) fn load_env_font_bytes(font_name: &str) -> Option<(Vec<u8>, String)> {
     let db = crate::host::font_env::current().db();
     let id = db.resolve_exact(font_name)?;
     let mut result: Option<Vec<u8>> = None;
@@ -2558,7 +2504,6 @@ fn load_nearest_font_bytes(
 ///
 /// Reads as many metrics as possible from `font_dict` (/Ascent, /Descent, etc.)
 /// and fills sensible defaults for anything missing.
-#[cfg(feature = "rendering")]
 fn build_font_descriptor(
     editor: &mut DocumentEditor,
     font_dict: &std::collections::HashMap<String, Object>,

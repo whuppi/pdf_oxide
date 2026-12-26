@@ -294,7 +294,7 @@ pub fn rasterize_form_and_inline_regions(
     page_idx: usize,
     page_h_pt: f32,
     existing_rects_pdf: &[(f32, f32, f32, f32)],
-) -> Vec<((f32, f32, f32, f32), Vec<u8>)> {
+) -> crate::error::Result<Vec<((f32, f32, f32, f32), Vec<u8>)>> {
     use crate::rendering::{render_page, ImageFormat as RFmt, RenderOptions};
 
     let mut invs = find_form_xobject_invocations(doc, page_idx);
@@ -324,7 +324,7 @@ pub fn rasterize_form_and_inline_regions(
     };
     invs.retain(|inv| !overlaps(&inv.bbox_pt));
     if invs.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     // Render the full page ONCE, then crop in image space for each
@@ -337,7 +337,7 @@ pub fn rasterize_form_and_inline_regions(
     let doc_mut = match doc.reopen() {
         // ── end pdf_manipulator patch ──
         Ok(d) => d,
-        Err(_) => return Vec::new(),
+        Err(_) => return Ok(Vec::new()),
     };
     let dpi: u32 = 150;
     let opts = RenderOptions {
@@ -345,15 +345,16 @@ pub fn rasterize_form_and_inline_regions(
         format: RFmt::Png,
         ..Default::default()
     };
-    let full = match render_page(&doc_mut, page_idx, &opts) {
-        Ok(i) => i,
-        Err(_) => return Vec::new(),
+    // ── pdf_manipulator patch: a size limit fails the call, it is no broken image ──
+    let Some(full) = crate::host::images::readable(render_page(&doc_mut, page_idx, &opts))? else {
+        return Ok(Vec::new());
     };
+    // ── end pdf_manipulator patch ──
     // ── pdf_manipulator patch: the render is a PNG, so no codec is chosen by sniffing ──
     let full_img = match image::load_from_memory_with_format(&full.data, image::ImageFormat::Png) {
         // ── end pdf_manipulator patch ──
         Ok(i) => i,
-        Err(_) => return Vec::new(),
+        Err(_) => return Ok(Vec::new()),
     };
     let scale = dpi as f32 / 72.0;
     let img_w = full_img.width();
@@ -390,7 +391,7 @@ pub fn rasterize_form_and_inline_regions(
         }
         out.push(((x_pdf, y_pdf, w, h), buf));
     }
-    out
+    Ok(out)
 }
 
 /// Transform a form-space BBox (llx, lly, urx, ury) through the

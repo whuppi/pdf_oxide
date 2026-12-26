@@ -352,7 +352,9 @@ const SCENARIOS: &[Scenario] = &[
     editor("remove field", "editorMutate", &[("editOp", Field::Str("removeFormField")), ("name", Field::Str("name"))]),
     editor("page info", "editorPageInfo", &[("pagesAll", ALL)]),
     editor("save", "editorSave", &[]),
+    #[cfg(feature = "extract")]
     doc("extract", "extract", &[("page", Field::I32(1))]),
+    #[cfg(feature = "extract")]
     doc("search", "search", &[("query", Field::Str("hello"))]),
     doc("page info of a document", "pageInfo", &[("pagesAll", ALL)]),
     doc("annotations", "annotations", &[("page", Field::I32(0))]),

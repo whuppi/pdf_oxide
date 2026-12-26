@@ -521,13 +521,17 @@ office = ["dep:office_oxide", "extract"]
 
 # Text extraction and everything built on it: the extract/search/classify
 # dispatch entry points and the Adobe CID→Unicode tables (~0.9 MB of const
-# data). With the feature off, those entry points answer a typed
-# not-enabled error, LTO drops the unreachable extraction code, and CID
+# data, which `rendering` brings too: a CID font the file does not embed is
+# drawn through them). With the feature off, those entry points answer a typed
+# not-enabled error, LTO drops the unreachable extraction code, and, without
+# `rendering` too, CID
 # lookups return None so the existing font-fallback chains degrade
 # gracefully (CJK predefined-CMap text extracts as unknowns).
 extract = []
-# PDF/A validation + conversion (the compliance module and its sRGB profile). Its retrofit of a font that is not embedded cuts glyphs out of the Liberation faces, which `rendering` carries.
-pdfa = []
+# PDF/A validation + conversion (the compliance module and its sRGB profile). Its retrofit of a font that is not embedded cuts glyphs out of a face the app gave, or of the Liberation faces, which `rendering` carries.
+# The conversion embeds a face the app gave for a font the file does not embed,
+# and finds it by name in the font database.
+pdfa = ["system-fonts"]
 # ── end pdf_manipulator patch ──
 
 # Test-support hooks for integration tests. Currently exposes

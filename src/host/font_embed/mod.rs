@@ -12,6 +12,9 @@
 //! Roman cmap (`sfnt`). A font whose contents draw a code its encoding names
 //! no character for is refused: `usage` reads the codes the contents draw.
 
+// Without rendering the faces themselves are used by nothing, so their bytes
+// are not linked; only the rules that read a font's name are.
+#[cfg_attr(not(feature = "rendering"), allow(dead_code, unused_imports))]
 mod faces;
 #[cfg(feature = "pdfa")]
 mod retrofit;
@@ -27,7 +30,9 @@ mod usage;
 
 #[cfg(any(feature = "pdfa", test))]
 pub(crate) use faces::standard_text_face;
-pub(crate) use faces::{class_of, index_of, shared, style_of, FaceClass, CATALOGUE};
+pub(crate) use faces::{class_of, style_of, FaceClass};
+#[cfg(feature = "rendering")]
+pub(crate) use faces::{index_of, shared, CATALOGUE};
 #[cfg(test)]
 pub(crate) use faces::{decodes_by_this_thread, BUNDLED};
 #[cfg(feature = "pdfa")]

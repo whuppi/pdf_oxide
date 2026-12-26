@@ -15,6 +15,10 @@
 //! Assertions verify only that bytes are produced — fidelity testing
 //! lives in the bulk_round_trip corpus harness.
 
+// ── pdf_manipulator patch: the office converters are behind office ──
+#![cfg(feature = "office")]
+// ── end pdf_manipulator patch ──
+
 use pdf_oxide::api::Pdf;
 use pdf_oxide::converters::{Margins, OfficeConfig, OfficeConverter};
 use pdf_oxide::document::PdfDocument;
@@ -205,6 +209,9 @@ fn pdf_to_docx_layout_explicit() {
 // Unicode fallback path — Latin Extended + Greek + Cyrillic.
 // ---------------------------------------------------------------------------
 
+// ── pdf_manipulator patch: the bundled faces come with rendering ──
+#[cfg(feature = "rendering")]
+// ── end pdf_manipulator patch ──
 #[test]
 fn unicode_fallback_latin_extended() {
     let pdf = build_pdf_from_markdown(
@@ -484,6 +491,9 @@ fn exhaustive_rtl() {
     assert!(err.to_string().contains("needs shaping"), "{err}");
 }
 
+// ── pdf_manipulator patch: the bundled faces come with rendering ──
+#[cfg(feature = "rendering")]
+// ── end pdf_manipulator patch ──
 #[test]
 fn exhaustive_unicode_extended() {
     exhaustive_roundtrip(

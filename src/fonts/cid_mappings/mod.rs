@@ -27,15 +27,16 @@
 
 mod adobe_arabic;
 // ── pdf_manipulator patch ── the four CJK tables are ~0.9 MB of const
-// data only text extraction consumes; the extract feature gates them.
+// data that text extraction reads and a renderer needs for a CID font the
+// file does not embed, so either feature brings them.
 // adobe_arabic stays (a 4 KB identity-range stub, not a table).
-#[cfg(feature = "extract")]
+#[cfg(any(feature = "extract", feature = "rendering"))]
 mod adobe_cns1;
-#[cfg(feature = "extract")]
+#[cfg(any(feature = "extract", feature = "rendering"))]
 mod adobe_gb1;
-#[cfg(feature = "extract")]
+#[cfg(any(feature = "extract", feature = "rendering"))]
 mod adobe_japan1;
-#[cfg(feature = "extract")]
+#[cfg(any(feature = "extract", feature = "rendering"))]
 mod adobe_korea1;
 // ── end pdf_manipulator patch ──
 
@@ -52,11 +53,11 @@ mod adobe_korea1;
 /// The corresponding Unicode code point, or None if not mapped.
 #[inline]
 pub fn lookup_adobe_gb1(cid: u16) -> Option<u32> {
-    // ── pdf_manipulator patch ── table gated by the extract feature;
+    // ── pdf_manipulator patch ── table gated by extract or rendering;
     // None routes callers to their existing fallback chains.
-    #[cfg(feature = "extract")]
+    #[cfg(any(feature = "extract", feature = "rendering"))]
     return adobe_gb1::lookup(cid);
-    #[cfg(not(feature = "extract"))]
+    #[cfg(not(any(feature = "extract", feature = "rendering")))]
     {
         let _ = cid;
         None
@@ -77,11 +78,11 @@ pub fn lookup_adobe_gb1(cid: u16) -> Option<u32> {
 /// The corresponding Unicode code point, or None if not mapped.
 #[inline]
 pub fn lookup_adobe_japan1(cid: u16) -> Option<u32> {
-    // ── pdf_manipulator patch ── table gated by the extract feature;
+    // ── pdf_manipulator patch ── table gated by extract or rendering;
     // None routes callers to their existing fallback chains.
-    #[cfg(feature = "extract")]
+    #[cfg(any(feature = "extract", feature = "rendering"))]
     return adobe_japan1::lookup(cid);
-    #[cfg(not(feature = "extract"))]
+    #[cfg(not(any(feature = "extract", feature = "rendering")))]
     {
         let _ = cid;
         None
@@ -102,11 +103,11 @@ pub fn lookup_adobe_japan1(cid: u16) -> Option<u32> {
 /// The corresponding Unicode code point, or None if not mapped.
 #[inline]
 pub fn lookup_adobe_cns1(cid: u16) -> Option<u32> {
-    // ── pdf_manipulator patch ── table gated by the extract feature;
+    // ── pdf_manipulator patch ── table gated by extract or rendering;
     // None routes callers to their existing fallback chains.
-    #[cfg(feature = "extract")]
+    #[cfg(any(feature = "extract", feature = "rendering"))]
     return adobe_cns1::lookup(cid);
-    #[cfg(not(feature = "extract"))]
+    #[cfg(not(any(feature = "extract", feature = "rendering")))]
     {
         let _ = cid;
         None
@@ -127,11 +128,11 @@ pub fn lookup_adobe_cns1(cid: u16) -> Option<u32> {
 /// The corresponding Unicode code point, or None if not mapped.
 #[inline]
 pub fn lookup_adobe_korea1(cid: u16) -> Option<u32> {
-    // ── pdf_manipulator patch ── table gated by the extract feature;
+    // ── pdf_manipulator patch ── table gated by extract or rendering;
     // None routes callers to their existing fallback chains.
-    #[cfg(feature = "extract")]
+    #[cfg(any(feature = "extract", feature = "rendering"))]
     return adobe_korea1::lookup(cid);
-    #[cfg(not(feature = "extract"))]
+    #[cfg(not(any(feature = "extract", feature = "rendering")))]
     {
         let _ = cid;
         None
@@ -160,7 +161,7 @@ pub fn lookup_adobe_arabic(cid: u16) -> Option<u32> {
 }
 
 // ── pdf_manipulator patch ── the CJK lookups need their tables.
-#[cfg(all(test, feature = "extract"))]
+#[cfg(all(test, any(feature = "extract", feature = "rendering")))]
 // ── end pdf_manipulator patch ──
 mod tests {
     use super::*;

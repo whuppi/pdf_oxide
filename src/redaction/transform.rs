@@ -1636,8 +1636,8 @@ fn unsupported_font() -> Error {
 #[cfg(not(feature = "rendering"))]
 pub(crate) fn rendering_left_out(what: &str) -> Error {
     Error::Unsupported(format!(
-        "this build leaves out rendering, which image and mesh redaction needs; refusing to \
-         redact a page where {what} meets a redaction box"
+        "{}; refusing to redact a page where {what} meets a redaction box",
+        crate::host::left_out::left_out("image and mesh redaction", "render")
     ))
 }
 

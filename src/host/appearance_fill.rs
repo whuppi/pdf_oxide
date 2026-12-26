@@ -13,10 +13,11 @@ use std::collections::HashMap;
 use crate::form_regen::AcroForm;
 use crate::annotation_types::WidgetFieldType;
 use crate::cancel::CancelCheck;
+use crate::compliance::FontFault;
 use crate::editor::DocumentEditor;
 use crate::error::Result;
 use crate::fonts::Encoding;
-use crate::host::font_embed::{codes_from, retrofit, standard_text_face};
+use crate::host::font_embed::{codes_from, retrofit};
 use crate::object::{Object, ObjectRef};
 
 /// What a pass staged and what it could not.
@@ -25,7 +26,22 @@ pub(crate) struct Filled {
     /// Annotations that got an appearance.
     pub added: usize,
     /// One reason for each annotation that did not.
-    pub refused: Vec<String>,
+    pub refused: Vec<Refusal>,
+}
+
+/// Why an annotation got no appearance.
+pub(crate) struct Refusal {
+    /// The reason, as a sentence.
+    pub reason: String,
+    /// The font that stood in the way, when a font did: the caller cures it
+    /// with a face, and the host names it.
+    pub font: Option<(String, FontFault)>,
+}
+
+impl From<String> for Refusal {
+    fn from(reason: String) -> Self {
+        Self { reason, font: None }
+    }
 }
 
 /// The names of the base fonts staged so far, each with its font object.
@@ -147,7 +163,7 @@ fn appearance_of(
     (width, height): (f64, f64),
     acro_form: &AcroForm,
     fonts: &mut Fonts,
-) -> std::result::Result<Object, String> {
+) -> std::result::Result<Object, Refusal> {
     let is_widget = annotation.get("Subtype").and_then(Object::as_name) == Some("Widget");
     let mut content = Vec::new();
     let mut bbox = [0.0, 0.0, width, height];
@@ -215,7 +231,7 @@ fn embed_fonts(
     editor: &mut DocumentEditor,
     resources: Object,
     made: &mut Fonts,
-) -> std::result::Result<Object, String> {
+) -> std::result::Result<Object, Refusal> {
     let Object::Dictionary(mut resources) = resources else {
         return Ok(resources);
     };
@@ -233,8 +249,17 @@ fn embed_fonts(
         let id = match made.get(&base) {
             Some(id) => *id,
             None => {
-                let face = standard_text_face(&base)
-                    .ok_or_else(|| format!("Font '{base}' of a form field has no embeddable substitute"))?;
+                // The face a font the page does not embed gets: the env's.
+                let (face, _) = crate::compliance::load_env_font_bytes(&base).ok_or_else(|| Refusal {
+                    reason: format!("Font '{base}' of a form field has no face in the instance's fonts; add its family to PdfConfig.fonts"),
+                    font: Some((base.clone(), FontFault::Missing)),
+                })?;
+                if let Some(reason) = crate::host::font_env::embedding_refusal(&face, true) {
+                    return Err(Refusal {
+                        reason: format!("Font '{base}' cannot be embedded: {reason}"),
+                        font: Some((base.clone(), FontFault::NotEmbeddable(reason))),
+                    });
+                }
                 let codes = codes_from(
                     &Encoding::Standard("WinAnsiEncoding".to_string()),
                     &HashMap::new(),

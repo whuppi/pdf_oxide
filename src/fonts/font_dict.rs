@@ -6363,6 +6363,9 @@ mod tests {
         assert_eq!(font_type1.char_to_unicode(0x263A), Some("☺".to_string()));
     }
 
+    // ── pdf_manipulator patch: the CJK CID tables come with extract or rendering ──
+    #[cfg(any(feature = "extract", feature = "rendering"))]
+    // ── end pdf_manipulator patch ──
     #[test]
     fn test_lookup_predefined_cmap_adobe_gb1() {
         // Test Adobe-GB1 (Simplified Chinese) CMap lookup
@@ -6385,6 +6388,9 @@ mod tests {
         assert_eq!(lookup_predefined_cmap("UniGB-UCS2-H", &None, 34), None);
     }
 
+    // ── pdf_manipulator patch: the CJK CID tables come with extract or rendering ──
+    #[cfg(any(feature = "extract", feature = "rendering"))]
+    // ── end pdf_manipulator patch ──
     #[test]
     fn test_lookup_predefined_cmap_adobe_japan1() {
         // Test Adobe-Japan1 (Japanese) CMap lookup
@@ -6404,6 +6410,9 @@ mod tests {
         assert_eq!(lookup_predefined_cmap("UniJIS-UCS2-H", &cid_system_info, 50000), None);
     }
 
+    // ── pdf_manipulator patch: the CJK CID tables come with extract or rendering ──
+    #[cfg(any(feature = "extract", feature = "rendering"))]
+    // ── end pdf_manipulator patch ──
     #[test]
     fn test_lookup_predefined_cmap_adobe_cns1() {
         // Test Adobe-CNS1 (Traditional Chinese) CMap lookup
@@ -6420,6 +6429,9 @@ mod tests {
         assert_eq!(lookup_predefined_cmap("UniCNS-UCS2-H", &cid_system_info, 595), Some(0x4E00));
     }
 
+    // ── pdf_manipulator patch: the CJK CID tables come with extract or rendering ──
+    #[cfg(any(feature = "extract", feature = "rendering"))]
+    // ── end pdf_manipulator patch ──
     #[test]
     fn test_lookup_predefined_cmap_adobe_korea1() {
         // Test Adobe-Korea1 (Korean) CMap lookup
@@ -9675,6 +9687,9 @@ mod tests {
     // lookup_predefined_cmap — fallback by ordering alone
     // =========================================================================
 
+    // ── pdf_manipulator patch: the CJK CID tables come with extract or rendering ──
+    #[cfg(any(feature = "extract", feature = "rendering"))]
+    // ── end pdf_manipulator patch ──
     #[test]
     fn test_lookup_predefined_cmap_ordering_fallback_gb1() {
         // Even with non-standard CMap name, ordering "GB1" should work
@@ -9686,6 +9701,9 @@ mod tests {
         assert_eq!(lookup_predefined_cmap("SomeCustomCMap", &sysinfo, 34), Some(0x41));
     }
 
+    // ── pdf_manipulator patch: the CJK CID tables come with extract or rendering ──
+    #[cfg(any(feature = "extract", feature = "rendering"))]
+    // ── end pdf_manipulator patch ──
     #[test]
     fn test_lookup_predefined_cmap_ordering_fallback_japan1() {
         let sysinfo = Some(CIDSystemInfo {
@@ -9696,6 +9714,9 @@ mod tests {
         assert_eq!(lookup_predefined_cmap("CustomJapanCMap", &sysinfo, 34), Some(0x41));
     }
 
+    // ── pdf_manipulator patch: the CJK CID tables come with extract or rendering ──
+    #[cfg(any(feature = "extract", feature = "rendering"))]
+    // ── end pdf_manipulator patch ──
     #[test]
     fn test_lookup_predefined_cmap_ordering_fallback_cns1() {
         let sysinfo = Some(CIDSystemInfo {
@@ -9706,6 +9727,9 @@ mod tests {
         assert_eq!(lookup_predefined_cmap("CustomCNSCMap", &sysinfo, 34), Some(0x41));
     }
 
+    // ── pdf_manipulator patch: the CJK CID tables come with extract or rendering ──
+    #[cfg(any(feature = "extract", feature = "rendering"))]
+    // ── end pdf_manipulator patch ──
     #[test]
     fn test_lookup_predefined_cmap_ordering_fallback_korea1() {
         let sysinfo = Some(CIDSystemInfo {
@@ -9973,6 +9997,9 @@ mod tests {
     // char_to_unicode — Type0 predefined CMap fallback (Priority 2b)
     // =========================================================================
 
+    // ── pdf_manipulator patch: the CJK CID tables come with extract or rendering ──
+    #[cfg(any(feature = "extract", feature = "rendering"))]
+    // ── end pdf_manipulator patch ──
     #[test]
     fn test_char_to_unicode_type0_predefined_cmap_japan1() {
         let font = make_font(|f| {
@@ -10034,6 +10061,9 @@ mod tests {
     // char_to_unicode — Type0 Identity-H with non-Identity ordering (CJK)
     // =========================================================================
 
+    // ── pdf_manipulator patch: the CJK CID tables come with extract or rendering ──
+    #[cfg(any(feature = "extract", feature = "rendering"))]
+    // ── end pdf_manipulator patch ──
     #[test]
     fn test_char_to_unicode_type0_identity_h_cjk_ordering() {
         let font = make_font(|f| {
@@ -10609,6 +10639,9 @@ mod tests {
     /// ToUnicode CMap, the lookup routes through the predefined-CMap path
     /// (`lookup_predefined_cmap`) rather than treating the CID as a raw
     /// Unicode code point.
+    // ── pdf_manipulator patch: the CJK CID tables come with extract or rendering ──
+    #[cfg(any(feature = "extract", feature = "rendering"))]
+    // ── end pdf_manipulator patch ──
     #[test]
     fn test_fix_a_no_tounicode_priority3_triggered() {
         let cid_system_info = Some(CIDSystemInfo {

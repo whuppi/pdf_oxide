@@ -80,6 +80,8 @@ pub enum FallbackBytes {
     Bundled(&'static [u8]),
     /// A fallback of the lane's font env.
     Configured(std::sync::Arc<[u8]>),
+    /// The env's standard sans.
+    Standard(crate::host::font_env::FaceBytes),
 }
 
 impl std::ops::Deref for FallbackBytes {
@@ -89,18 +91,25 @@ impl std::ops::Deref for FallbackBytes {
         match self {
             Self::Bundled(bytes) => bytes,
             Self::Configured(bytes) => bytes,
+            Self::Standard(face) => face,
         }
     }
 }
 
 /// Fallback bytes for the form-flatten path: the first fallback of the lane's
 /// font env (see `crate::host::font_env`) whose cmap covers every glyph of
-/// `text`, the text of the runs of `kind`; else the compiled-in asset when the
-/// build has one. `None` = no fallback covers it; the caller keeps its
+/// `text`, the text of the runs of `kind`; else the env's standard sans when it
+/// does; else the compiled-in asset when the build has one. `None` = no fallback covers it; the caller keeps its
 /// no-font behavior.
 pub fn resolve_font_bytes(kind: Fallback, text: &str) -> Option<FallbackBytes> {
-    if let Some(bytes) = crate::host::font_env::current().covering(text) {
+    let env = crate::host::font_env::current();
+    if let Some(bytes) = env.covering(text) {
         return Some(FallbackBytes::Configured(bytes));
+    }
+    // The last face, as in the text a builder writes: Greek, Cyrillic and
+    // Latin Extended need no fallback of their own.
+    if let Some(face) = env.standard_sans().filter(|face| crate::host::font_env::covers(face, text)) {
+        return Some(FallbackBytes::Standard(face));
     }
     #[cfg(any(feature = "cjk-form-fonts", feature = "cjk-render-fallback"))]
     return Some(FallbackBytes::Bundled(font_bytes(kind)));

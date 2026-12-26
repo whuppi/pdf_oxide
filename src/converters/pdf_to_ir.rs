@@ -162,7 +162,7 @@ pub fn pdf_to_ir(
         // writers re-emit it as `<w:drawing>` / `<p:pic>`. Failures
         // (corrupted XObject, missing decoder) are silently dropped — a
         // missing image is better than a failed conversion.
-        let images = extract_page_images(doc, page_idx, page_h);
+        let images = extract_page_images(doc, page_idx, page_h)?;
         let face_lookup = face_lookups.get(page_idx).cloned().unwrap_or_default();
         // Extract horizontal rule paths (thin wide strokes / filled
         // rects). Used by `page_to_section` to emit `ThematicBreak`
@@ -421,14 +421,15 @@ fn extract_page_images(
     doc: &crate::document::PdfDocument,
     page_idx: usize,
     page_h_pt: f32,
-) -> Vec<PositionedImage> {
+) -> Result<Vec<PositionedImage>> {
     // 1 pt = 12 700 EMU.
     const EMU_PER_PT: f64 = 12_700.0;
 
-    let raw = match doc.extract_images(page_idx) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
+    // ── pdf_manipulator patch: a size limit fails the call, it is no broken image ──
+    let Some(raw) = crate::host::images::readable(doc.extract_images(page_idx))? else {
+        return Ok(Vec::new());
     };
+    // ── end pdf_manipulator patch ──
 
     let mut out = Vec::with_capacity(raw.len());
     for img in raw {
@@ -436,10 +437,12 @@ fn extract_page_images(
             Some(b) => *b,
             None => continue,
         };
-        let png = match img.to_png_bytes() {
-            Ok(b) if !b.is_empty() => b,
+        // ── pdf_manipulator patch: a size limit fails the call, it is no broken image ──
+        let png = match crate::host::images::readable(img.to_png_bytes())? {
+            Some(b) if !b.is_empty() => b,
             _ => continue,
         };
+        // ── end pdf_manipulator patch ──
         let w_emu = ((bbox.width as f64).max(1.0) * EMU_PER_PT) as u64;
         let h_emu = ((bbox.height as f64).max(1.0) * EMU_PER_PT) as u64;
         // PDF coords: y up from bottom-left. Office EMU: y down from
@@ -496,7 +499,7 @@ fn extract_page_images(
             page_idx,
             page_h_pt,
             &existing_rects,
-        );
+        )?;
         for ((x_pdf, y_pdf, w, h), png) in regions {
             let w_emu = ((w as f64).max(1.0) * EMU_PER_PT) as u64;
             let h_emu = ((h as f64).max(1.0) * EMU_PER_PT) as u64;
@@ -521,7 +524,7 @@ fn extract_page_images(
         }
     }
 
-    out
+    Ok(out)
 }
 
 fn page_to_section(

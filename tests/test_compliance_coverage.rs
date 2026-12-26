@@ -5,6 +5,10 @@
 //! compliant -- the goal is to verify that the validators execute without
 //! panicking and produce meaningful, correctly-categorized errors.
 
+// ── pdf_manipulator patch: the compliance module is behind pdfa ──
+#![cfg(feature = "pdfa")]
+// ── end pdf_manipulator patch ──
+
 use pdf_oxide::compliance::{validate_pdf_ua, PdfUaLevel, UaErrorCode};
 use pdf_oxide::compliance::{
     validate_pdf_x, PdfALevel, PdfAValidator, PdfXLevel, PdfXValidator, XComplianceError,

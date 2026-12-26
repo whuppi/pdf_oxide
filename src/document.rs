@@ -25906,7 +25906,8 @@ impl PdfDocument {
                             .last()
                             .copied()
                             .unwrap_or_else(crate::content::Matrix::identity);
-                        if let Ok(mut xobj_images) = self.extract_images_from_xobject_do(
+                        // ── pdf_manipulator patch: a size limit fails the call, it is no broken image ──
+                        if let Some(mut xobj_images) = crate::host::images::readable(self.extract_images_from_xobject_do(
                             &name,
                             xobj_dict,
                             resources.as_ref(),
@@ -25914,7 +25915,8 @@ impl PdfDocument {
                             &mut xobject_stack,
                             &mut held,
                             filter,
-                        ) {
+                        ))? {
+                        // ── end pdf_manipulator patch ──
                             images.append(&mut xobj_images);
                         }
                     }
@@ -25926,7 +25928,9 @@ impl PdfDocument {
                         .last()
                         .copied()
                         .unwrap_or_else(crate::content::Matrix::identity);
-                    if let Ok(image) = self.extract_image_from_inline(&dict, &data, current_ctm) {
+                    // ── pdf_manipulator patch: a size limit fails the call, it is no broken image ──
+                    if let Some(image) = crate::host::images::readable(self.extract_image_from_inline(&dict, &data, current_ctm))? {
+                    // ── end pdf_manipulator patch ──
                         images.push(image);
                     }
                 },
@@ -26055,12 +26059,14 @@ impl PdfDocument {
                 };
 
                 // Extract as Image XObject
-                if let Ok(mut image) = extract_image_from_xobject(
+                // ── pdf_manipulator patch: a size limit fails the call, it is no broken image ──
+                if let Some(mut image) = crate::host::images::readable(extract_image_from_xobject(
                     Some(self),
                     xobject_for_extract,
                     xobject_ref_opt,
                     None,
-                ) {
+                ))? {
+                // ── end pdf_manipulator patch ──
                     // In PDF, images are mapped from unit square (0,0 to 1,1) to the CTM.
                     let unit_rect = crate::geometry::Rect::new(0.0, 0.0, 1.0, 1.0);
                     let bbox = self.transform_bbox_with_ctm(&unit_rect, ctm);
@@ -26077,7 +26083,8 @@ impl PdfDocument {
                 // Recursively extract from Form XObject
                 // Only process if we have a valid reference and parent resources
                 if let (Some(ref_obj), Some(parent_res)) = (xobject_ref_opt, resources) {
-                    if let Ok(mut form_images) = self.extract_images_from_form_xobject(
+                    // ── pdf_manipulator patch: a size limit fails the call, it is no broken image ──
+                    if let Some(mut form_images) = crate::host::images::readable(self.extract_images_from_form_xobject(
                         ref_obj,
                         &xobject,
                         parent_res,
@@ -26085,7 +26092,8 @@ impl PdfDocument {
                         xobject_stack,
                         held,
                         filter,
-                    ) {
+                    ))? {
+                    // ── end pdf_manipulator patch ──
                         images.append(&mut form_images);
                     }
                 }
@@ -26235,7 +26243,8 @@ impl PdfDocument {
                             .unwrap_or_else(crate::content::Matrix::identity);
                         // For nested Do operators, pass identity as parent_ctm since
                         // we're building raw (un-transformed) images for caching
-                        if let Ok(mut xobj_images) = self.extract_images_from_xobject_do(
+                        // ── pdf_manipulator patch: a size limit fails the call, it is no broken image ──
+                        if let Some(mut xobj_images) = crate::host::images::readable(self.extract_images_from_xobject_do(
                             &name,
                             xobj_d,
                             Some(&form_resources),
@@ -26243,7 +26252,8 @@ impl PdfDocument {
                             xobject_stack,
                             held,
                             filter,
-                        ) {
+                        ))? {
+                        // ── end pdf_manipulator patch ──
                             raw_images.append(&mut xobj_images);
                         }
                     }
@@ -26254,7 +26264,9 @@ impl PdfDocument {
                         .last()
                         .copied()
                         .unwrap_or_else(crate::content::Matrix::identity);
-                    if let Ok(image) = self.extract_image_from_inline(&dict, &data, current_ctm) {
+                    // ── pdf_manipulator patch: a size limit fails the call, it is no broken image ──
+                    if let Some(image) = crate::host::images::readable(self.extract_image_from_inline(&dict, &data, current_ctm))? {
+                    // ── end pdf_manipulator patch ──
                         raw_images.push(image);
                     }
                 },

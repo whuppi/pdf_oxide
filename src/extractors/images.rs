@@ -2748,7 +2748,7 @@ pub(crate) fn decode_jbig2_packed(
     _apply_decode: bool,
 ) -> Result<Vec<u8>> {
     Err(Error::UnsupportedFilter(
-        "JBIG2Decode — rebuild with the `rendering` feature to decode".to_string(),
+        crate::host::left_out::left_out("JBIG2 decoding", "render"),
     ))
 }
 
@@ -2788,7 +2788,7 @@ fn fax_gray(
     _height: u32,
 ) -> Result<Vec<u8>> {
     Err(Error::UnsupportedFilter(
-        "CCITTFaxDecode — rebuild with the `rendering` feature to decode".to_string(),
+        crate::host::left_out::left_out("fax decoding", "render"),
     ))
 }
 // ── end pdf_manipulator patch ──
@@ -2935,10 +2935,9 @@ fn decode_dct_rows(
 /// decoder walks the whole frame for each and counts none, so they are counted
 /// here before it starts.
 ///
-/// [`MAX_PROGRESSIVE_SCANS`]: crate::host::images::dct::MAX_PROGRESSIVE_SCANS
-#[cfg(feature = "rendering")]
+/// [`MAX_PROGRESSIVE_SCANS`]: crate::host::images::MAX_PROGRESSIVE_SCANS
 fn refuse_many_scans(reader: impl std::io::Read) -> Result<()> {
-    use crate::host::images::dct::MAX_PROGRESSIVE_SCANS as MOST;
+    use crate::host::images::MAX_PROGRESSIVE_SCANS as MOST;
     use std::io::BufRead;
     let mut reader = std::io::BufReader::new(reader);
     let mut scans = 0;
@@ -2962,11 +2961,6 @@ fn refuse_many_scans(reader: impl std::io::Read) -> Result<()> {
         let used = piece.len();
         reader.consume(used);
     }
-}
-
-#[cfg(not(feature = "rendering"))]
-fn refuse_many_scans(_reader: impl std::io::Read) -> Result<()> {
-    Ok(())
 }
 
 /// What a JPEG's headers up to its first scan say about its colour: the frame's
@@ -3182,7 +3176,7 @@ fn decode_jpx_image(
     _target: Option<(u32, u32)>,
 ) -> Result<(ImageData, u32, u32)> {
     Err(Error::UnsupportedFilter(
-        "JPXDecode (JPEG 2000) — rebuild with the `jpeg2000` feature to decode".to_string(),
+        crate::host::left_out::left_out("JPEG 2000 decoding", "render"),
     ))
 }
 
@@ -4746,7 +4740,9 @@ mod png_bytes_panic_safety_tests {
     }
 }
 
-#[cfg(test)]
+// ── pdf_manipulator patch: the fax decoder comes with rendering ──
+#[cfg(all(test, feature = "rendering"))]
+// ── end pdf_manipulator patch ──
 mod ccitt_decode_array_polarity_tests {
     use super::*;
     use crate::object::Object;

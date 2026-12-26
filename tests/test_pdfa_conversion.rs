@@ -3,6 +3,10 @@
 //! Verifies that convert_to_pdf_a actually writes an XMP metadata stream to
 //! the document and that a subsequent validate_pdf_a sees the changes.
 
+// ── pdf_manipulator patch: the compliance module is behind pdfa ──
+#![cfg(feature = "pdfa")]
+// ── end pdf_manipulator patch ──
+
 use pdf_oxide::compliance::{convert_to_pdf_a, validate_pdf_a, ActionType, PdfALevel};
 use pdf_oxide::document::PdfDocument;
 use pdf_oxide::extractors::xmp::XmpExtractor;
@@ -18,6 +22,9 @@ fn build_plain_pdf() -> Vec<u8> {
     builder.build().expect("builder failed")
 }
 
+// ── pdf_manipulator patch: the bundled faces come with rendering ──
+#[cfg(feature = "rendering")]
+// ── end pdf_manipulator patch ──
 #[test]
 fn test_convert_adds_xmp_stream_to_catalog() {
     let bytes = build_plain_pdf();
@@ -37,6 +44,9 @@ fn test_convert_adds_xmp_stream_to_catalog() {
     );
 }
 
+// ── pdf_manipulator patch: the bundled faces come with rendering ──
+#[cfg(feature = "rendering")]
+// ── end pdf_manipulator patch ──
 #[test]
 fn test_convert_xmp_contains_pdfaid_identification() {
     let bytes = build_plain_pdf();
@@ -60,6 +70,9 @@ fn test_convert_xmp_contains_pdfaid_identification() {
     );
 }
 
+// ── pdf_manipulator patch: the bundled faces come with rendering ──
+#[cfg(feature = "rendering")]
+// ── end pdf_manipulator patch ──
 #[test]
 fn test_no_duplicate_xmp_actions() {
     let bytes = build_plain_pdf();
@@ -81,6 +94,9 @@ fn test_no_duplicate_xmp_actions() {
     assert_eq!(xmp_actions, 1, "expected exactly one XMP-related action, got {xmp_actions}");
 }
 
+// ── pdf_manipulator patch: the bundled faces come with rendering ──
+#[cfg(feature = "rendering")]
+// ── end pdf_manipulator patch ──
 #[test]
 fn test_validate_after_convert_clears_xmp_errors() {
     use pdf_oxide::compliance::ErrorCode;
@@ -203,6 +219,9 @@ fn test_add_language_sets_lang_key() {
     }
 }
 
+// ── pdf_manipulator patch: the bundled faces come with rendering ──
+#[cfg(feature = "rendering")]
+// ── end pdf_manipulator patch ──
 #[test]
 fn test_convert_all_levels() {
     // Test both B-level and U-level (but not A-level which requires structure).

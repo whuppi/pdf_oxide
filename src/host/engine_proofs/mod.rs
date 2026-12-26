@@ -67,6 +67,8 @@ mod unembedded_faces;
 #[cfg(feature = "rendering")]
 mod caller_faces;
 mod core_faces;
+#[cfg(feature = "rendering")]
+mod cjk_cid_render;
 mod merged_flatten;
 mod removed_fields;
 #[cfg(feature = "pdfa")]
@@ -142,6 +144,8 @@ mod page_operators;
 mod pattern_paint;
 #[cfg(feature = "pdfa")]
 mod pdfa_appearances;
+#[cfg(feature = "pdfa")]
+mod pdfa_caller_face;
 #[cfg(all(feature = "pdfa", feature = "rendering"))]
 mod pdfa_one_walk;
 #[cfg(all(feature = "pdfa", feature = "rendering"))]

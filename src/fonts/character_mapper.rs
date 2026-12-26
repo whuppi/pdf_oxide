@@ -703,6 +703,9 @@ mod internal_tests {
         assert!(result.is_some());
     }
 
+    // ── pdf_manipulator patch: the CJK CID tables come with extract or rendering ──
+    #[cfg(any(feature = "extract", feature = "rendering"))]
+    // ── end pdf_manipulator patch ──
     #[test]
     fn test_predefined_cmap_japan1_hiragana() {
         let mut mapper = CharacterMapper::new();
@@ -716,6 +719,9 @@ mod internal_tests {
         assert_eq!(result, Some("\u{3042}".to_string())); // あ
     }
 
+    // ── pdf_manipulator patch: the CJK CID tables come with extract or rendering ──
+    #[cfg(any(feature = "extract", feature = "rendering"))]
+    // ── end pdf_manipulator patch ──
     #[test]
     fn test_predefined_cmap_gb1_chinese() {
         let mut mapper = CharacterMapper::new();
@@ -727,6 +733,9 @@ mod internal_tests {
         assert_eq!(result, Some("\u{4E2D}".to_string())); // 中
     }
 
+    // ── pdf_manipulator patch: the CJK CID tables come with extract or rendering ──
+    #[cfg(any(feature = "extract", feature = "rendering"))]
+    // ── end pdf_manipulator patch ──
     #[test]
     fn test_predefined_cmap_korea1_hangul() {
         let mut mapper = CharacterMapper::new();

@@ -88,6 +88,7 @@ pub(crate) mod pdf_x;
 pub(crate) mod types;
 mod validators;
 
+pub(crate) use converter::load_env_font_bytes;
 pub use converter::{
     convert_to_pdf_a, ActionType, ConversionAction, ConversionConfig, ConversionError, FontFault,
     ConversionResult, PdfAConverter, StandIn,

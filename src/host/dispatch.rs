@@ -278,7 +278,7 @@ pub fn extract_text(
     #[cfg(not(feature = "extract"))]
     {
         let _ = (doc, page, format, cancel);
-        return Err(Error::Unsupported("extract support not enabled in this build".into()));
+        return Err(Error::Unsupported(crate::host::left_out::left_out("text extraction", "extract")));
     }
     #[cfg(feature = "extract")]
     {
@@ -344,7 +344,7 @@ pub fn extract_text_framed<W: std::io::Write>(
     #[cfg(not(feature = "extract"))]
     {
         let _ = (doc, format, writer, cancel);
-        return Err(Error::Unsupported("extract support not enabled in this build".into()));
+        return Err(Error::Unsupported(crate::host::left_out::left_out("text extraction", "extract")));
     }
     #[cfg(feature = "extract")]
     {
@@ -420,7 +420,7 @@ pub fn search_text(
     #[cfg(not(feature = "extract"))]
     {
         let _ = (doc, query, mode, pages, cancel);
-        return Err(Error::Unsupported("extract support not enabled in this build".into()));
+        return Err(Error::Unsupported(crate::host::left_out::left_out("text extraction", "extract")));
     }
     #[cfg(feature = "extract")]
     {
@@ -516,7 +516,7 @@ pub fn get_signatures(_doc: &mut PdfDocument) -> Result<SignaturesResult> {
     #[cfg(not(feature = "signatures"))]
     {
         let _ = _doc;
-        Err(Error::Unsupported("signatures support not enabled in this build".into()))
+        Err(Error::Unsupported(crate::host::left_out::left_out("signatures", "signatures")))
     }
 }
 
@@ -532,7 +532,7 @@ pub fn verify_signatures(doc: &mut PdfDocument) -> Result<Option<&'static str>> 
     #[cfg(not(feature = "signatures"))]
     {
         let _ = doc;
-        Err(Error::Unsupported("signatures support not enabled in this build".into()))
+        Err(Error::Unsupported(crate::host::left_out::left_out("signatures", "signatures")))
     }
 }
 
@@ -545,7 +545,7 @@ pub fn validate_pdf_a(
     #[cfg(not(feature = "pdfa"))]
     {
         let _ = (doc, level, cancel);
-        return Err(Error::Unsupported("PDF/A support not enabled in this build".into()));
+        return Err(Error::Unsupported(crate::host::left_out::left_out("PDF/A", "pdfa")));
     }
     #[cfg(feature = "pdfa")]
     {
@@ -573,7 +573,7 @@ pub fn validate_pdf_ua(
     #[cfg(not(feature = "pdfa"))]
     {
         let _ = (doc, level, cancel);
-        return Err(Error::Unsupported("PDF/A support not enabled in this build".into()));
+        return Err(Error::Unsupported(crate::host::left_out::left_out("PDF/A", "pdfa")));
     }
     #[cfg(feature = "pdfa")]
     {
@@ -596,7 +596,7 @@ pub fn classify_page(doc: &mut PdfDocument, page: usize) -> Result<Classificatio
     #[cfg(not(feature = "extract"))]
     {
         let _ = (doc, page);
-        return Err(Error::Unsupported("extract support not enabled in this build".into()));
+        return Err(Error::Unsupported(crate::host::left_out::left_out("text extraction", "extract")));
     }
     #[cfg(feature = "extract")]
     {
@@ -613,7 +613,7 @@ pub fn classify_document(
     #[cfg(not(feature = "extract"))]
     {
         let _ = (doc, cancel);
-        return Err(Error::Unsupported("extract support not enabled in this build".into()));
+        return Err(Error::Unsupported(crate::host::left_out::left_out("text extraction", "extract")));
     }
     #[cfg(feature = "extract")]
     {
@@ -1242,7 +1242,7 @@ pub fn edit_reduce_images(
     #[cfg(not(feature = "rendering"))]
     {
         let _ = (editor, args, cancel);
-        Err(Error::Unsupported("rendering support not enabled in this build".into()))
+        Err(Error::Unsupported(crate::host::left_out::left_out("image reduction", "render")))
     }
 }
 
@@ -1704,7 +1704,7 @@ pub fn edit_convert_to_pdf_a(
     #[cfg(not(feature = "pdfa"))]
     {
         let _ = (editor, level, cancel);
-        return Err(Error::Unsupported("PDF/A support not enabled in this build".into()));
+        return Err(Error::Unsupported(crate::host::left_out::left_out("PDF/A", "pdfa")));
     }
     #[cfg(feature = "pdfa")]
     {
@@ -2015,7 +2015,7 @@ pub fn convert_to_format_writer<W: std::io::Write>(doc: &PdfDocument, format: &s
     #[cfg(not(feature = "office"))]
     {
         let _ = (doc, format, writer);
-        return Err(Error::Unsupported("office support not enabled in this build".into()));
+        return Err(Error::Unsupported(crate::host::left_out::left_out("Office conversion", "office")));
     }
     #[cfg(feature = "office")]
     {
@@ -2025,6 +2025,17 @@ pub fn convert_to_format_writer<W: std::io::Write>(doc: &PdfDocument, format: &s
             "xlsx" => doc.to_xlsx_writer_flow(writer),
             _ => Err(Error::InvalidPdf(format!("Unknown conversion format: {}", format))),
         }
+        .map_err(export_refusal)
+    }
+}
+
+/// An image past a size limit refuses the whole export, named: the file would
+/// otherwise lack it without a word.
+#[cfg(feature = "office")]
+fn export_refusal(error: Error) -> Error {
+    match error {
+        Error::ResourceLimit(limit) => Error::Unsupported(format!("an image of the document is over a limit: {limit}")),
+        other => other,
     }
 }
 
@@ -2033,7 +2044,7 @@ pub fn convert_to_format(doc: &PdfDocument, format: &str) -> Result<Vec<u8>> {
     #[cfg(not(feature = "office"))]
     {
         let _ = (doc, format);
-        return Err(Error::Unsupported("office support not enabled in this build".into()));
+        return Err(Error::Unsupported(crate::host::left_out::left_out("Office conversion", "office")));
     }
     #[cfg(feature = "office")]
     {
@@ -2043,6 +2054,7 @@ pub fn convert_to_format(doc: &PdfDocument, format: &str) -> Result<Vec<u8>> {
             "xlsx" => doc.to_xlsx_bytes(),
             _ => Err(Error::InvalidPdf(format!("Unknown conversion format: {}", format))),
         }
+        .map_err(export_refusal)
     }
 }
 
@@ -2053,7 +2065,7 @@ pub fn convert_from_format_writer<R: std::io::Read + std::io::Seek + Send + 'sta
     #[cfg(not(feature = "office"))]
     {
         let _ = (reader, format, writer);
-        return Err(Error::Unsupported("office support not enabled in this build".into()));
+        return Err(Error::Unsupported(crate::host::left_out::left_out("Office conversion", "office")));
     }
     #[cfg(feature = "office")]
     {
@@ -3371,7 +3383,7 @@ mod extract_trim_probe_tests {
             Ok(_) => panic!("expected not-enabled error"),
             Err(e) => e,
         };
-        assert!(err.to_string().contains("not enabled in this build"));
+        assert!(err.to_string().contains("under `keep:`"));
     }
 
     // A trimmed build must answer an excluded extract-family op with the
@@ -3394,7 +3406,7 @@ mod extract_trim_probe_tests {
             Ok(_) => panic!("expected not-enabled error"),
             Err(e) => e,
         };
-        assert!(err.to_string().contains("not enabled in this build"));
+        assert!(err.to_string().contains("under `keep:`"));
     }
 }
 
@@ -3416,12 +3428,12 @@ mod signatures_trim_probe_tests {
             Ok(_) => panic!("expected not-enabled error"),
             Err(e) => e,
         };
-        assert!(err.to_string().contains("not enabled in this build"));
+        assert!(err.to_string().contains("under `keep:`"));
         let err = match verify_signatures(&mut doc) {
             Ok(_) => panic!("expected not-enabled error"),
             Err(e) => e,
         };
-        assert!(err.to_string().contains("not enabled in this build"));
+        assert!(err.to_string().contains("under `keep:`"));
     }
 }
 
@@ -3456,7 +3468,7 @@ mod rendering_trim_probe_tests {
             Ok(_) => panic!("expected not-enabled error"),
             Err(e) => e,
         };
-        assert!(err.to_string().contains("not enabled in this build"));
+        assert!(err.to_string().contains("under `keep:`"));
     }
 }
 
@@ -3472,7 +3484,7 @@ mod office_trim_probe_tests {
             Ok(_) => panic!("expected not-enabled error"),
             Err(e) => e,
         };
-        assert!(err.to_string().contains("not enabled in this build"));
+        assert!(err.to_string().contains("under `keep:`"));
     }
 }
 
@@ -3522,7 +3534,7 @@ mod trim_probe_tests {
             Ok(_) => panic!("expected not-enabled error"),
             Err(e) => e,
         };
-        assert!(err.to_string().contains("not enabled in this build"));
+        assert!(err.to_string().contains("under `keep:`"));
     }
 }
 

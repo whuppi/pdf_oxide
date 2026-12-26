@@ -69,7 +69,7 @@ fn redact(content: &[u8], regions: &RegionSet) -> Result<Vec<u8>> {
 fn assert_refused(content: &[u8], regions: &RegionSet) {
     match redact(content, regions) {
         Err(Error::Unsupported(message)) => assert!(
-            message.contains("this build leaves out rendering"),
+            message.contains("add `render` under `keep:`"),
             "the refusal must name the build: {message}"
         ),
         other => panic!("a covered object must refuse, got {other:?}"),

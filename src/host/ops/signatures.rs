@@ -144,5 +144,5 @@ fn handle_sign(
     _sink_writer: Option<BoxedWriter>,
     _cancel: &crate::cancel::CancelCheck,
 ) -> Vec<u8> {
-    ResponseWriter::error_kind(ErrorKind::Unsupported, "signatures feature not enabled")
+    ResponseWriter::error_kind(ErrorKind::Unsupported, &crate::host::left_out::left_out("signatures", "signatures"))
 }
