@@ -15979,9 +15979,9 @@ impl PdfDocument {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            std::thread::available_parallelism()
-                .map_or(1, |n| n.get())
-                .min(8)
+            // ── pdf_manipulator patch: the engine starts no thread of its own ──
+            1
+            // ── end pdf_manipulator patch ──
         }
     }
 
@@ -38748,7 +38748,12 @@ impl PdfDocument {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+            // ── pdf_manipulator patch: the engine starts no thread of its own ──
+            // A job's cancel check, heap count, caches and font env belong to
+            // its thread: a page read on another one is not cancelled, not
+            // counted, and reads the caches of no executor.
+            let cores = 1;
+            // ── end pdf_manipulator patch ──
             #[cfg(test)]
             let cores = PASS_CORES_FOR_TESTS.with(|c| c.get()).unwrap_or(cores);
             cores
