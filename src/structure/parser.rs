@@ -123,7 +123,9 @@ fn build_page_map(document: &PdfDocument) -> HashMap<u32, u32> {
     };
 
     let mut index: u32 = 0;
-    build_page_map_recursive(document, pages_ref, &mut page_map, &mut index);
+    // ── pdf_manipulator patch: a file does not decide how deep or how often this walk goes ──
+    build_page_map_recursive(document, pages_ref, &mut page_map, &mut index, &mut Default::default());
+    // ── end pdf_manipulator patch ──
     page_map
 }
 
@@ -133,7 +135,18 @@ fn build_page_map_recursive(
     node_ref: crate::object::ObjectRef,
     page_map: &mut HashMap<u32, u32>,
     index: &mut u32,
+    // ── pdf_manipulator patch: a file does not decide how deep or how often this walk goes ──
+    seen: &mut HashSet<crate::object::ObjectRef>,
+    // ── end pdf_manipulator patch ──
 ) {
+    // ── pdf_manipulator patch: a file does not decide how deep or how often this walk goes ──
+    if !seen.insert(node_ref) {
+        return;
+    }
+    // ── end pdf_manipulator patch ──
+    // ── pdf_manipulator patch: a file does not decide how deep this walk goes ──
+    let Ok(_level) = crate::host::depth::enter() else { return; };
+    // ── end pdf_manipulator patch ──
     let node = match document.load_object(node_ref) {
         Ok(n) => n,
         Err(_) => return,
@@ -153,7 +166,9 @@ fn build_page_map_recursive(
             if let Some(kids) = dict.get("Kids").and_then(|k| k.as_array()) {
                 let kid_refs: Vec<_> = kids.iter().filter_map(|k| k.as_reference()).collect();
                 for kid_ref in kid_refs {
-                    build_page_map_recursive(document, kid_ref, page_map, index);
+                    // ── pdf_manipulator patch: a file does not decide how deep or how often this walk goes ──
+                    build_page_map_recursive(document, kid_ref, page_map, index, seen);
+                    // ── end pdf_manipulator patch ──
                 }
             }
         },
@@ -566,6 +581,10 @@ pub(crate) fn walk_structure_tree(
         };
         let Some(candidate) = candidate else { continue };
 
+        // The elements a visitor keeps nest as deep as this stack.
+        if stack.len() >= crate::host::depth::MAX_FILE_DEPTH {
+            return Err(Error::RecursionLimitExceeded(crate::host::depth::MAX_FILE_DEPTH as u32));
+        }
         match walk.open_element(&candidate)? {
             Some(opened) => {
                 let page = opened.head.page;

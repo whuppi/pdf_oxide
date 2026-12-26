@@ -49,6 +49,66 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// three exception rows retire their executor.
 pub const KEEP_BYTES: usize = 32 * 1024 * 1024;
 
+/// The most one decoded stream or one parsed object may expand to. A few
+/// kilobytes of a file can ask for gigabytes, and a phone ends the whole app
+/// where a desktop swaps. It bounds what a file expands to, never what a job
+/// holds, so a large bitmap, merge or converted document does not count.
+pub const EXPANSION_LIMIT_BYTES: usize = 1024 * 1024 * 1024;
+
+std::thread_local! {
+    /// The limit the running job met, when it met one.
+    static REFUSED: Cell<Option<Refusal>> = const { Cell::new(None) };
+}
+
+/// The limit a job met.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    /// A stream or object past [`EXPANSION_LIMIT_BYTES`].
+    Size,
+    /// An object nested past [`crate::host::depth::MAX_FILE_DEPTH`].
+    Depth,
+}
+
+impl Refusal {
+    pub(crate) fn error(self) -> crate::error::Error {
+        match self {
+            Refusal::Size => crate::error::Error::ResourceLimit(format!(
+                "a stream or object of the file expands past {} MiB",
+                EXPANSION_LIMIT_BYTES / (1024 * 1024)
+            )),
+            Refusal::Depth => crate::error::Error::RecursionLimitExceeded(crate::host::depth::MAX_FILE_DEPTH as u32),
+        }
+    }
+}
+
+/// Records a refusal. The code above one may read it as damage and read on,
+/// which would change what the file means; the request door answers the
+/// refusal instead.
+pub(crate) fn note_refusal(refusal: Refusal) {
+    REFUSED.with(|refused| refused.set(Some(refusal)));
+}
+
+/// Whether the running job has refused anything.
+pub(crate) fn refused() -> bool {
+    REFUSED.with(Cell::get).is_some()
+}
+
+/// What the running job refused, forgetting it: the start and the end of a job.
+pub(crate) fn take_refusal() -> Option<Refusal> {
+    REFUSED.with(|refused| refused.replace(None))
+}
+
+/// The refusal of a stream or object past [`EXPANSION_LIMIT_BYTES`].
+pub fn past_limit() -> crate::error::Error {
+    note_refusal(Refusal::Size);
+    Refusal::Size.error()
+}
+
+/// Whether what began when the thread held `base` bytes may grow by `extra`.
+pub(crate) fn may_expand(base: usize, extra: usize) -> bool {
+    live().saturating_sub(base).saturating_add(extra) <= EXPANSION_LIMIT_BYTES
+}
+
 struct Counting;
 
 std::thread_local! {

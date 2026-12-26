@@ -77,10 +77,13 @@ pub(crate) fn note_cancelled_read() {
     CANCELLED_READ.with(|seen| seen.set(true));
 }
 
-/// Whether a read of the running op failed or was cancelled. From then on the
-/// engine works from incomplete data: an edit does not commit.
+/// Whether a read of the running op failed or was cancelled, or a stream or
+/// object was refused for its size. From then on the engine works from
+/// incomplete data: an edit does not commit.
 pub(crate) fn interrupted() -> bool {
-    SOURCE_FAILURE.with(|failure| failure.borrow().is_some()) || CANCELLED_READ.with(std::cell::Cell::get)
+    SOURCE_FAILURE.with(|failure| failure.borrow().is_some())
+        || CANCELLED_READ.with(std::cell::Cell::get)
+        || crate::host::heap::refused()
 }
 
 /// A sink writer that buffers: it holds bytes back until `flush`, and
@@ -209,6 +212,7 @@ pub(crate) fn handle_request(
     let _job = crate::cancel::enter(cancel);
     take_source_failure();
     CANCELLED_READ.with(|seen| seen.set(false));
+    crate::host::heap::take_refusal();
     let req = match Request::parse(bytes) {
         Ok(r) => r,
         Err(e) => return ResponseWriter::error(&format!("parse error: {e}")),
@@ -237,16 +241,21 @@ pub(crate) fn handle_request(
     // A source that failed a read ends the op, whatever the engine made of
     // the error on its way up: a parser that took it for damage, a loop that
     // skipped the object it was reading, a rebuild that read on. So does a
-    // read that answered cancelled. A cancel stays a cancel, and a handle the
-    // op made is dropped with the op.
+    // read that answered cancelled, and a stream or object refused for its
+    // size. A cancel stays a cancel, and a handle the op made is dropped with
+    // the op.
     let cancelled_read = CANCELLED_READ.with(|seen| seen.replace(false));
     let failure = take_source_failure();
-    if cancelled_read || failure.is_some() {
+    let refused = crate::host::heap::take_refusal();
+    if cancelled_read || failure.is_some() || refused.is_some() {
         if cancelled_read {
             response = ResponseWriter::cancelled();
         } else if response != ResponseWriter::cancelled() {
-            let message = failure.unwrap_or_default();
-            response = ResponseWriter::error_of(&crate::Error::Io(std::io::Error::other(message)));
+            response = match failure {
+                Some(message) => ResponseWriter::error_of(&crate::Error::Io(std::io::Error::other(message))),
+                None => ResponseWriter::error_of(&refused.unwrap_or(crate::host::heap::Refusal::Size).error()),
+            };
+            crate::host::heap::take_refusal();
         }
         ctx.state.documents.retain(|id, _| Some(*id) <= documents_before);
         ctx.state.editors.retain(|id, _| Some(*id) <= editors_before);

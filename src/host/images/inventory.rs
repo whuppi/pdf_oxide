@@ -15,6 +15,19 @@ use crate::document::PdfDocument;
 use crate::error::Result;
 use crate::object::{Object, ObjectRef};
 
+// ── pdf_manipulator patch: a page's draws inside its forms are bounded ──
+/// The draws a page may make from inside its forms: ten times and more the
+/// most any page of the test corpus makes. A form drawn many times multiplies
+/// the draws inside it, so a file of a few kilobytes can ask for more work
+/// than ever ends. Tests take a smaller one.
+pub(crate) const MAX_DRAWS_IN_FORMS: usize = if cfg!(test) { 20_000 } else { 100_000 };
+
+/// The refusal of a page past [`MAX_DRAWS_IN_FORMS`].
+pub(crate) fn too_many_draws() -> crate::error::Error {
+    crate::host::images::limit(format!("a page draws more than {MAX_DRAWS_IN_FORMS} times inside its forms"))
+}
+// ── end pdf_manipulator patch ──
+
 /// One painted image XObject and every place it is drawn.
 pub struct Entry {
     /// The image XObject.
@@ -92,11 +105,12 @@ pub(crate) fn inherited_resources(
     source: &PdfDocument,
     page_ref: ObjectRef,
 ) -> Result<Option<HashMap<String, Object>>> {
-    let mut node = source.load_object(page_ref)?;
-    // A cycle in /Parent is malformed; the page tree is never deeper than
-    // this in practice, and the bound keeps a hostile file finite.
-    for _ in 0..64 {
-        let Some(dict) = node.as_dict() else {
+    // ── pdf_manipulator patch: a /Pages node is read once, not once per page under it ──
+    // `seen` ends a `/Parent` chain that returns to itself.
+    let mut seen = std::collections::HashSet::new();
+    let mut at = page_ref;
+    loop {
+        let Some(dict) = source.inherited_node(at)? else {
             return Ok(None);
         };
         if let Some(resources) = dict.get("Resources") {
@@ -104,11 +118,11 @@ pub(crate) fn inherited_resources(
             return Ok(resolved.as_dict().cloned());
         }
         match dict.get("Parent").and_then(|p| p.as_reference()) {
-            Some(parent) => node = source.load_object(parent)?,
-            None => return Ok(None),
+            Some(parent) if seen.insert(parent.id) => at = parent,
+            _ => return Ok(None),
         }
     }
-    Ok(None)
+    // ── end pdf_manipulator patch ──
 }
 
 pub(crate) fn xobject_dict(source: &PdfDocument, value: &Object) -> Option<HashMap<String, Object>> {

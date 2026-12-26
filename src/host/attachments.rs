@@ -96,14 +96,20 @@ fn file_specs(doc: &PdfDocument) -> Result<Vec<Object>> {
         return Ok(Vec::new());
     };
     let mut out = Vec::new();
-    collect_specs(doc, &root, &mut out, 0);
+    collect_specs(doc, &root, &mut out, 0, &mut Default::default());
     Ok(out)
 }
 
-fn collect_specs(doc: &PdfDocument, node: &Object, out: &mut Vec<Object>, depth: u8) {
+fn collect_specs(
+    doc: &PdfDocument,
+    node: &Object,
+    out: &mut Vec<Object>,
+    depth: u8,
+    seen: &mut std::collections::HashSet<crate::object::ObjectRef>,
+) {
     // A malformed tree can point back at itself; 32 levels is far past
     // any real name tree's depth.
-    if depth > 32 {
+    if depth > 32 || node.as_reference().is_some_and(|r| !seen.insert(r)) {
         return;
     }
     let Ok(node) = doc.resolve_object(node) else { return };
@@ -123,7 +129,7 @@ fn collect_specs(doc: &PdfDocument, node: &Object, out: &mut Vec<Object>, depth:
     if let Some(kids) = dict.get("Kids").and_then(|k| doc.resolve_object(k).ok()) {
         if let Some(arr) = kids.as_array() {
             for kid in arr {
-                collect_specs(doc, kid, out, depth + 1);
+                collect_specs(doc, kid, out, depth + 1, seen);
             }
         }
     }

@@ -5,7 +5,7 @@
 //! and compares with the legacy chain over the whole input.
 
 use super::legacy_decoders as legacy;
-use crate::decoders::stream::{chain, read_whole, Pieces, TEST_ALLOCATION_LIMIT};
+use crate::decoders::stream::{chain, read_whole, Pieces};
 use crate::decoders::DecodeParams;
 use crate::error::{Error, Result};
 use std::io::{Read, Write};
@@ -515,47 +515,16 @@ fn a_64_mib_stream_through_ascii85_and_flate_is_never_held() {
     eprintln!("64 MiB through A85+Fl: peak growth {growth} bytes");
 }
 
-/// A zlib stream of `gib` GiB of zeros, built by repeating one synced block of
-/// 1 MiB of zeros: the deflate blocks of zeros are position independent.
-fn zeros_bomb(gib: usize) -> Vec<u8> {
-    use flate2::{Compress, Compression, FlushCompress};
-    let mib = vec![0u8; 1 << 20];
-    let mut c = Compress::new(Compression::best(), false);
-    let mut block = vec![0u8; 8192];
-    let produced = {
-        let before = c.total_out();
-        c.compress(&mib, &mut block, FlushCompress::Full).unwrap();
-        (c.total_out() - before) as usize
-    };
-    block.truncate(produced);
-    let mut raw = Vec::new();
-    for _ in 0..gib * 1024 {
-        raw.extend_from_slice(&block);
-    }
-    raw.extend_from_slice(&[0x03, 0x00]); // a final empty fixed block
-    let n = (gib as u64) << 30;
-    let adler = (((n % 65521) as u32) << 16) | 1;
-    [vec![0x78, 0x9C], raw, adler.to_be_bytes().to_vec()].concat()
-}
 
-/// No Dart battery sees it: it refuses the allocator on purpose, a hook that exists only in the engine's test build.
+/// No Dart battery sees the edge: it takes a gigabyte of zeros to stand on it.
 #[test]
-fn a_flate_bomb_read_whole_is_a_typed_error_and_never_an_abort() {
-    let inner = zeros_bomb(8);
-    let outer = zlib(&inner);
-    eprintln!("bomb: outer stream {} bytes, inner {} bytes, decoded 8 GiB", outer.len(), inner.len());
-    // The inner stream alone decodes to 8 GiB of zeros; read counting, not holding, its first 256 MiB.
-    let names = vec!["FlateDecode".to_string()];
-    let source = || -> Result<Box<dyn Read + '_>> { Ok(Box::new(&inner[..])) };
-    let mut r = chain(&names, None, source).unwrap().take(256 * 1024 * 1024);
-    assert_eq!(std::io::copy(&mut r, &mut std::io::sink()).unwrap(), 256 * 1024 * 1024);
-
-    // Read whole through the two-stage chain with the allocator refusing past 64 MiB.
-    TEST_ALLOCATION_LIMIT.with(|l| l.set(Some(64 * 1024 * 1024)));
-    let refused = run(&["FlateDecode", "FlateDecode"], None, &outer, 65536);
-    TEST_ALLOCATION_LIMIT.with(|l| l.set(None));
-    match refused {
-        Err(Error::Decode(msg)) => assert!(msg.contains("could not allocate"), "{msg}"),
-        other => panic!("expected a typed decode error, got {}", summary(&other)),
+fn a_stream_of_the_expansion_limit_is_read_whole_and_one_byte_more_is_refused() {
+    let limit = crate::host::heap::EXPANSION_LIMIT_BYTES as u64;
+    // Zeros made as they are read, never a file.
+    let read = |len: u64| read_whole(std::io::repeat(0).take(len), 0).map(|out| out.len() as u64);
+    assert_eq!(read(limit).expect("a stream of the limit's size"), limit);
+    match read(limit + 1) {
+        Err(Error::ResourceLimit(message)) => assert!(message.contains("1024 MiB"), "{message}"),
+        other => panic!("expected the resource limit, got {other:?}"),
     }
 }

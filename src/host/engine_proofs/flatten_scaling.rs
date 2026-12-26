@@ -59,6 +59,7 @@ fn catalog_reads(n: usize, filled: bool) -> usize {
     editor.source().catalog_reads.load(Ordering::Relaxed) - before
 }
 
+/// No Dart battery can observe it: it counts the engine's own reads of the catalog, which no result shows.
 #[test]
 fn a_flatten_reads_the_catalog_no_more_often_for_more_widgets() {
     for filled in [false, true] {

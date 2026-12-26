@@ -770,7 +770,10 @@ impl Pruner<'_, '_> {
     /// once every page is read, since other pages inherit them too.
     fn inherited_resources(&mut self, page: u32, named: bool) -> Option<Rc<Ctx>> {
         let mut at = page;
-        for _ in 0..MAX_NESTING {
+        // ── pdf_manipulator patch: the page tree is walked by a loop, however deep ──
+        let mut seen = std::collections::HashSet::new();
+        while seen.insert(at) {
+        // ── end pdf_manipulator patch ──
             let obj = self.object(at)?;
             let dict = dict_of(&obj)?;
             if let Some(value) = dict.get("Resources") {

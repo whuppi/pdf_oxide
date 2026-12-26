@@ -286,7 +286,13 @@ pub fn encode_jpeg_rows(
     // Baseline JPEG carries dimensions in 16 bits.
     let (w16, h16) = match (u16::try_from(width), u16::try_from(height)) {
         (Ok(w), Ok(h)) => (w, h),
-        _ => return Err(Error::Image(format!("encode_jpeg: {width}x{height} exceeds 65535"))),
+        // ── pdf_manipulator patch: a side the format cannot hold is a limit ──
+        _ => {
+            return Err(crate::host::images::limit(format!(
+                "a JPEG holds no side past 65535, and this image is {width} x {height}"
+            )))
+        },
+        // ── end pdf_manipulator patch ──
     };
     let failure = RefCell::new(None);
     let feed = RowFeed {

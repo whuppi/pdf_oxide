@@ -151,6 +151,14 @@ pub fn parse_content_stream(data: &[u8]) -> Result<Vec<Operator>> {
                     break;
                 }
             },
+            // ── pdf_manipulator patch: a content nested past the depth limit is read no further ──
+            Err(nom::Err::Failure(e))
+                if e.code == nom::error::ErrorKind::TooLarge || e.code == crate::parser::PAST_LIMIT =>
+            {
+                log::warn!("Content stream is past a limit, bailing out ({} bytes remaining)", input.len());
+                break;
+            },
+            // ── end pdf_manipulator patch ──
             Err(_) => {
                 consecutive_errors += 1;
                 // ── pdf_manipulator patch: a cancel stops the parse within a stride of tokens ──

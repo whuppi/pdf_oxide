@@ -187,6 +187,12 @@ pub struct SeparationPlate {
 /// paint operations to all referenced plates in parallel. Form XObjects
 /// are also recursed into once per page. Unreferenced inks short-circuit
 /// to an all-zero plate before any pixmap is allocated.
+// ── pdf_manipulator patch: what this renderer holds, unbounded ──
+// pdf_manipulator does not call it (the Python binding does). It is not banded
+// and has no limit: for each ink it holds one RGBA pixmap of the whole page and
+// one plate byte per pixel, so page size times resolution times inks, and its
+// walk of the forms has no draw budget.
+// ── end pdf_manipulator patch ──
 pub fn render_separations(
     doc: &PdfDocument,
     page_num: usize,
@@ -496,6 +502,9 @@ fn scan_operators_for_inks(
     referenced: &mut Vec<String>,
     visited: &mut Vec<String>,
 ) -> Result<()> {
+    // ── pdf_manipulator patch: a file does not decide how deep this walk goes ──
+    let _level = crate::host::depth::enter()?;
+    // ── end pdf_manipulator patch ──
     let xobjects = match resources {
         Object::Dictionary(rd) => rd.get("XObject").and_then(|o| doc.resolve_object(o).ok()),
         _ => None,
@@ -754,6 +763,11 @@ fn classify_resolved(
     resources: &Object,
     doc: &PdfDocument,
 ) -> ResolvedSpace {
+    // ── pdf_manipulator patch: a file does not decide how deep or how often this walk goes ──
+    let Ok(_level) = crate::host::depth::enter() else {
+        return ResolvedSpace::Unknown;
+    };
+    // ── end pdf_manipulator patch ──
     // Plain name (e.g. /DeviceCMYK as the array's tail target).
     if let Some(name) = cs_obj.as_name() {
         return match name {

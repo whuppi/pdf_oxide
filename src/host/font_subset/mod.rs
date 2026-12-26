@@ -56,7 +56,6 @@ use crate::fonts::{CIDToGIDMap, FontInfo};
 use crate::host::content::parts::decoded_reader;
 use crate::object::{Object, ObjectRef};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::Read;
 
 pub(crate) type Dict = HashMap<String, Object>;
 
@@ -576,11 +575,8 @@ impl<'a> Collector<'a> {
 
     fn subset(&self, id: u32, kind: Kind, set: &BTreeSet<u16>, level: u32) -> Option<Object> {
         let Object::Stream { dict, body } = self.read(id)? else { return None };
-        let mut program = Vec::new();
-        decoded_reader(&Object::Stream { dict: dict.clone(), body: body.clone() })
-            .ok()?
-            .read_to_end(&mut program)
-            .ok()?;
+        let stored = Object::Stream { dict: dict.clone(), body: body.clone() };
+        let program = crate::decoders::stream::read_whole(decoded_reader(&stored).ok()?, 0).ok()?;
         let cut = match kind {
             Kind::TrueTypeSimple | Kind::TrueTypeCid => truetype::subset(&program, set)?,
             Kind::CffCid => cff::subset(&program, set)?,

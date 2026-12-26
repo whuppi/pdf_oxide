@@ -204,6 +204,8 @@ pub struct Operators<R: Read, N: Lexical = Silent> {
     lexer: Lexer<R, N>,
     mode: Mode,
     stack: Vec<Frame>,
+    /// The thread's heap where the outermost open array or dictionary began.
+    object_base: usize,
     pending: SmallVec<[Object; 6]>,
     /// Absolute offset of the first byte of each pending operand.
     starts: VecDeque<u64>,
@@ -268,6 +270,7 @@ impl<R: Read, N: Lexical> Operators<R, N> {
             operand_start: 0,
             in_inline_dict: false,
             active: false,
+            object_base: 0,
             chunked: false,
             tj_continued: false,
             tj_continues: false,
@@ -422,8 +425,21 @@ impl<R: Read, N: Lexical> Operators<R, N> {
     }
 
     fn step(&mut self, token: Token) -> Result<Option<Operator>> {
+        // What the outermost array or dictionary expands to is counted from here.
+        if self.stack.is_empty() && matches!(token, Token::ArrayStart | Token::DictStart) {
+            self.object_base = crate::host::heap::live();
+        }
         match token {
             Token::Value(object) => self.push(object),
+            // A content stream does not decide how deep the objects it builds nest.
+            Token::ArrayStart | Token::DictStart if self.stack.len() >= crate::host::depth::MAX_FILE_DEPTH => {
+                crate::host::heap::note_refusal(crate::host::heap::Refusal::Depth);
+                // Reading on from the next byte would nest as deep again.
+                self.lexer.give_up();
+                self.stack.clear();
+                self.pending.clear();
+                Ok(None)
+            },
             Token::ArrayStart => {
                 self.stack.push(Frame::Array(Vec::new()));
                 Ok(None)
@@ -471,6 +487,10 @@ impl<R: Read, N: Lexical> Operators<R, N> {
             },
             Some(Frame::Dict { entries, key }) => match key.take() {
                 Some(name) => {
+                    let grows = entries.capacity() * std::mem::size_of::<(String, Object)>();
+                    if entries.len() == entries.capacity() && !crate::host::heap::may_expand(self.object_base, grows) {
+                        return Err(crate::host::heap::past_limit());
+                    }
                     entries.insert(name, object);
                 },
                 None => match object {
@@ -479,6 +499,10 @@ impl<R: Read, N: Lexical> Operators<R, N> {
                 },
             },
             Some(Frame::Array(items)) => {
+                let grows = items.capacity() * std::mem::size_of::<Object>();
+                if items.len() == items.capacity() && !crate::host::heap::may_expand(self.object_base, grows) {
+                    return Err(crate::host::heap::past_limit());
+                }
                 if lone_array && items.len() == TJ_CHUNK {
                     let chunk = std::mem::take(items);
                     items.push(object);
