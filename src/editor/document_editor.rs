@@ -1313,36 +1313,48 @@ struct MergedPageImport {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Sanitized {
     metadata: bool,
+    application_data: bool,
     javascript: bool,
     embedded_files: bool,
-    actions: bool,
+    multimedia: bool,
+    web_links: bool,
+    external_actions: bool,
 }
 
 impl Sanitized {
     fn of(opts: &crate::redaction::RedactionOptions) -> Self {
         Self {
             metadata: opts.scrub_metadata,
+            application_data: opts.remove_application_data,
             javascript: opts.remove_javascript,
             embedded_files: opts.remove_embedded_files,
-            actions: opts.remove_actions,
+            multimedia: opts.remove_multimedia,
+            web_links: opts.remove_web_links,
+            external_actions: opts.remove_external_actions,
         }
     }
 
     fn with(self, other: Self) -> Self {
         Self {
             metadata: self.metadata || other.metadata,
+            application_data: self.application_data || other.application_data,
             javascript: self.javascript || other.javascript,
             embedded_files: self.embedded_files || other.embedded_files,
-            actions: self.actions || other.actions,
+            multimedia: self.multimedia || other.multimedia,
+            web_links: self.web_links || other.web_links,
+            external_actions: self.external_actions || other.external_actions,
         }
     }
 
     fn options(self) -> crate::redaction::RedactionOptions {
         crate::redaction::RedactionOptions {
             scrub_metadata: self.metadata,
+            remove_application_data: self.application_data,
             remove_javascript: self.javascript,
             remove_embedded_files: self.embedded_files,
-            remove_actions: self.actions,
+            remove_multimedia: self.multimedia,
+            remove_web_links: self.web_links,
+            remove_external_actions: self.external_actions,
             ..Default::default()
         }
     }
@@ -2706,7 +2718,8 @@ impl DocumentEditor {
         // Read clean from the start, so what a sanitize took out of this
         // document does not come in with the pages.
         if let Some(sanitized) = self.sanitized {
-            let clean = Self::sanitized_objects(&source_doc, sanitized, cancel)?;
+            let clean =
+                Self::sanitized_objects(&source_doc, sanitized, &mut Default::default(), cancel)?;
             source_doc.staged.lay_for_good(std::sync::Arc::new(clean));
         }
 
@@ -13357,11 +13370,11 @@ impl DocumentEditor {
     fn sanitized_objects(
         doc: &PdfDocument,
         sanitized: Sanitized,
+        counts: &mut crate::redaction::SanitizeCounts,
         cancel: &crate::cancel::CancelCheck,
     ) -> Result<HashMap<u32, Object>> {
         let opts = sanitized.options();
         let mut out = HashMap::new();
-        let mut counts = Default::default();
         cancel.each(doc.all_object_ids(), |id| {
             let load = |id: u32| doc.load_object(ObjectRef { id, gen: 0 }).ok();
             let Some(object) = load(id) else { return Ok(()) };
@@ -13370,7 +13383,7 @@ impl DocumentEditor {
                 &opts,
                 load,
                 &mut Vec::new(),
-                &mut counts,
+                counts,
             )?;
             if let Some(clean) = clean.or_else(|| doc.staged.get(id)) {
                 out.insert(id, clean);
@@ -13417,6 +13430,7 @@ impl DocumentEditor {
         mut catalog: HashMap<String, Object>,
         opts: &crate::redaction::RedactionOptions,
         roots: &mut Vec<u32>,
+        counts: &mut crate::redaction::SanitizeCounts,
     ) -> Result<(HashMap<String, Object>, Vec<(u32, Object)>)> {
         use crate::host::sanitize_xfa::{reaches_out, runs_script, without_metadata};
 
@@ -13426,9 +13440,8 @@ impl DocumentEditor {
         let mut staged = Vec::new();
         let Some(Object::Dictionary(mut form)) = load(&entry) else { return Ok((catalog, Vec::new())) };
         let Some(xfa) = form.get("XFA").cloned() else { return Ok((catalog, Vec::new())) };
-        if (opts.remove_javascript && runs_script(&xfa, &load))
-            || (opts.remove_actions && reaches_out(&xfa, &load))
-        {
+        let scripted = opts.remove_javascript && runs_script(&xfa, &load);
+        if scripted || (opts.remove_external_actions && reaches_out(&xfa, &load)) {
             let fields = form.get("Fields").and_then(|fields| load(fields));
             if fields.as_ref().and_then(Object::as_array).is_none_or(|fields| fields.is_empty()) {
                 return Err(Error::Unsupported(
@@ -13440,12 +13453,18 @@ impl DocumentEditor {
             }
             form.remove("XFA");
             catalog.remove("NeedsRendering");
+            if scripted {
+                counts.javascript += 1;
+            } else {
+                counts.external_actions += 1;
+            }
             crate::redaction::sanitize::collect_ref_ids(&xfa, roots);
         } else if opts.scrub_metadata {
             let Some((layer, packets)) = without_metadata(&xfa, &load)? else {
                 return Ok((catalog, Vec::new()));
             };
             form.insert("XFA".to_string(), layer);
+            counts.metadata_streams += 1;
             crate::redaction::sanitize::collect_ref_ids(&xfa, roots);
             staged = packets;
         } else {
@@ -13472,6 +13491,16 @@ impl DocumentEditor {
         opts: crate::redaction::RedactionOptions,
         cancel: &crate::cancel::CancelCheck,
     ) -> Result<crate::redaction::RedactionReport> {
+        self.sanitize_document_counted(opts, cancel).map(|(report, _)| report)
+    }
+
+    /// [`Self::sanitize_document_cancellable`] that also says how much of each
+    /// kind it removed.
+    pub fn sanitize_document_counted(
+        &mut self,
+        opts: crate::redaction::RedactionOptions,
+        cancel: &crate::cancel::CancelCheck,
+    ) -> Result<(crate::redaction::RedactionReport, crate::redaction::SanitizeCounts)> {
         // ── end pdf_manipulator patch ──
         use std::collections::{HashSet, VecDeque};
 
@@ -13501,20 +13530,46 @@ impl DocumentEditor {
 
         // ── pdf_manipulator patch: what the edits staged is what is scrubbed ──
         let mut layer_roots = Vec::new();
-        let (catalog_dict, form_layer) =
-            self.without_form_layer(catalog_dict, &opts, &mut layer_roots)?;
+        let mut layer_counts = crate::redaction::SanitizeCounts::default();
+        let (mut catalog_dict, form_layer) =
+            self.without_form_layer(catalog_dict, &opts, &mut layer_roots, &mut layer_counts)?;
+        // The actions of the catalog are read as those of any other object: a
+        // jump to a page is no script.
+        let actions: Vec<(&str, Option<Object>)> = ["OpenAction", "AA"]
+            .map(|key| (key, catalog_dict.remove(key)))
+            .into();
+        let scripts = catalog_dict.get("Names").and_then(|names| self.staged_value(names).ok());
+        let scripts = scripts
+            .as_ref()
+            .and_then(Object::as_dict)
+            .and_then(|names| names.get("JavaScript"))
+            .filter(|_| opts.remove_javascript)
+            .map_or(0, |tree| {
+                crate::host::sanitize_objects::names_in_tree(tree, &|id| {
+                    self.staged_object(ObjectRef { id, gen: 0 }).ok()
+                })
+            });
         let scrub = crate::redaction::sanitize_catalog(&catalog_dict, &opts, |id| {
             self.staged_object(ObjectRef { id, gen: 0 }).ok()
         });
         // ── end pdf_manipulator patch ──
-        let mut counts = scrub.counts;
+        let mut counts = crate::redaction::SanitizeCounts {
+            // Each script of the tree, and each file where it is held.
+            javascript: scripts + layer_counts.javascript,
+            embedded_files: 0,
+            metadata_streams: scrub.counts.metadata_streams + layer_counts.metadata_streams,
+            external_actions: layer_counts.external_actions,
+            ..scrub.counts
+        };
         let mut removed_roots = scrub.removed_roots.clone();
 
         // ── pdf_manipulator patch: every object is scrubbed, not only the catalog ──
         // Every other object, and the catalog's inline dictionaries, are
         // scrubbed before anything is staged, so a cancel leaves the editor
         // untouched.
-        let catalog_object = Object::Dictionary(scrub.catalog);
+        let mut catalog = scrub.catalog;
+        catalog.extend(actions.into_iter().filter_map(|(key, value)| Some((key.to_string(), value?))));
+        let catalog_object = Object::Dictionary(catalog);
         let catalog_object = crate::host::sanitize_objects::sanitize_object(
             &catalog_object,
             &opts,
@@ -13570,14 +13625,18 @@ impl DocumentEditor {
         let merged = self
             .merged_sources
             .iter()
-            .map(|source| Self::sanitized_objects(&source.doc, sanitized, cancel))
+            .map(|source| Self::sanitized_objects(&source.doc, sanitized, &mut counts, cancel))
             .collect::<Result<Vec<_>>>()?;
         for (source, clean) in self.merged_sources.iter().zip(merged) {
             source.doc.staged.lay_for_good(std::sync::Arc::new(clean));
         }
         self.sanitized = Some(self.sanitized.unwrap_or_default().with(sanitized));
         if opts.remove_embedded_files {
+            counts.embedded_files += self.embedded_files.len();
             self.embedded_files.clear();
+        }
+        if opts.scrub_metadata && (info_root.is_some() || self.modified_info.is_some()) {
+            counts.metadata_streams += 1;
         }
 
         // Stage the scrubbed catalog and the cleared /Info first so the
@@ -13657,11 +13716,12 @@ impl DocumentEditor {
         self.redacted_orphan_ids.extend(to_drop.iter().copied());
         self.edit.record_edit();
 
-        Ok(crate::redaction::RedactionReport {
+        let report = crate::redaction::RedactionReport {
             annotations_removed: counts.total(),
             bytes_removed,
             ..crate::redaction::RedactionReport::default()
-        })
+        };
+        Ok((report, counts))
     }
 
     // ── pdf_manipulator patch: the queued marks are the page's redaction state ──

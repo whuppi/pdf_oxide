@@ -1808,16 +1808,9 @@ pub struct RedactionReportRow {
     pub paths_pruned: usize,
     /// Shared XObjects/patterns/Type3 fonts cloned-and-specialized.
     pub xobjects_specialized: usize,
-    /// The document has bookmarks.
-    pub has_bookmarks: bool,
-    /// The document has metadata about its content.
-    pub has_metadata: bool,
-    /// The document lists attached files.
-    pub has_attachments: bool,
-    /// A form field that is left has a text value.
-    pub has_form_values: bool,
-    /// The document has a page that is in no page tree.
-    pub has_hidden_pages: bool,
+    /// The parts of the document that the redaction did not read and that may
+    /// repeat removed text, by their wire names.
+    pub unredacted_parts: Vec<&'static str>,
 }
 
 impl From<crate::redaction::RedactionReport> for RedactionReportRow {
@@ -1829,11 +1822,16 @@ impl From<crate::redaction::RedactionReport> for RedactionReportRow {
             images_removed: r.images_removed,
             paths_pruned: r.paths_pruned,
             xobjects_specialized: r.xobjects_specialized,
-            has_bookmarks: r.has_bookmarks,
-            has_metadata: r.has_metadata,
-            has_attachments: r.has_attachments,
-            has_form_values: r.has_form_values,
-            has_hidden_pages: r.has_hidden_pages,
+            unredacted_parts: [
+                ("bookmarks", r.has_bookmarks),
+                ("metadata", r.has_metadata),
+                ("attachments", r.has_attachments),
+                ("formValues", r.has_form_values),
+                ("hiddenPages", r.has_hidden_pages),
+            ]
+            .into_iter()
+            .filter_map(|(part, is_there)| is_there.then_some(part))
+            .collect(),
         }
     }
 }
@@ -1856,31 +1854,64 @@ pub fn edit_scrub_metadata(
         scrub_metadata: true,
         remove_javascript: false,
         remove_embedded_files: false,
+        remove_multimedia: false,
         ..Default::default()
     };
     editor.sanitize_document_cancellable(opts, cancel)?;
     Ok(())
 }
 
-/// Sanitize the document: scrub metadata, strip JavaScript, drop embedded files
-/// and media, and strip the actions that reach outside the document.
+/// The categories of a sanitize, by their wire names, in the order of the
+/// counts [`sanitize_count`] gives.
+pub const SANITIZE_CATEGORIES: [&str; 7] = [
+    "metadata",
+    "applicationData",
+    "scripts",
+    "attachments",
+    "multimedia",
+    "webLinks",
+    "externalActions",
+];
+
+/// How much of `category` a sanitize removed.
+pub fn sanitize_count(counts: &crate::redaction::SanitizeCounts, category: &str) -> usize {
+    match category {
+        "metadata" => counts.metadata_streams,
+        "applicationData" => counts.application_data,
+        "scripts" => counts.javascript,
+        "attachments" => counts.embedded_files,
+        "multimedia" => counts.multimedia,
+        "webLinks" => counts.web_links,
+        "externalActions" => counts.external_actions,
+        _ => 0,
+    }
+}
+
+/// Removes the `categories` ([`SANITIZE_CATEGORIES`]) of content from the
+/// document and says how much of each it removed. None removes nothing.
 pub fn edit_sanitize(
     editor: &mut DocumentEditor,
-    metadata: bool,
-    javascript: bool,
-    embedded_files: bool,
-    actions: bool,
+    categories: &[&str],
     cancel: &crate::cancel::CancelCheck,
-) -> Result<()> {
+) -> Result<crate::redaction::SanitizeCounts> {
+    if let Some(unknown) = categories.iter().find(|name| !SANITIZE_CATEGORIES.contains(*name)) {
+        return Err(Error::InvalidOperation(format!("unknown sanitize category: {unknown}")));
+    }
+    if categories.is_empty() {
+        return Ok(crate::redaction::SanitizeCounts::default());
+    }
+    let asked = |category: &str| categories.contains(&category);
     let opts = crate::redaction::RedactionOptions {
-        scrub_metadata: metadata,
-        remove_javascript: javascript,
-        remove_embedded_files: embedded_files,
-        remove_actions: actions,
+        scrub_metadata: asked("metadata"),
+        remove_application_data: asked("applicationData"),
+        remove_javascript: asked("scripts"),
+        remove_embedded_files: asked("attachments"),
+        remove_multimedia: asked("multimedia"),
+        remove_web_links: asked("webLinks"),
+        remove_external_actions: asked("externalActions"),
         ..Default::default()
     };
-    editor.sanitize_document_cancellable(opts, cancel)?;
-    Ok(())
+    editor.sanitize_document_counted(opts, cancel).map(|(_, counts)| counts)
 }
 
 // ── Save ──

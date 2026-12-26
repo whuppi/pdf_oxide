@@ -22,33 +22,15 @@ fn is_name(d: &HashMap<String, Object>, key: &str, value: &str) -> bool {
     matches!(d.get(key), Some(Object::Name(n)) if n == value)
 }
 
-/// The annotations whose payload is a file or media: each goes whole with the
-/// attachments. Sound, movie, screen, 3D and rich media annotations hold their
-/// media as a stream, a file or a model.
-const MEDIA_ANNOTATIONS: [&str; 6] =
-    ["FileAttachment", "Sound", "Movie", "Screen", "RichMedia", "3D"];
+/// The annotations that hold a sound, a movie, a model or a player.
+const MEDIA_ANNOTATIONS: [&str; 5] = ["Sound", "Movie", "Screen", "RichMedia", "3D"];
 
-/// The actions that reach outside the document or run something, and are no
-/// script: they start a program, send or load data, open another document or
-/// an address, or play media. The others act inside the open document (`GoTo`,
-/// `Named`, `Hide`, `ResetForm`, a layer or a 3D view), and so does a `Thread`
-/// that names no file.
-pub const REACHING_ACTIONS: [&str; 10] = [
-    "Launch",
-    "SubmitForm",
-    "ImportData",
-    "GoToR",
-    "GoToE",
-    "URI",
-    "Sound",
-    "Movie",
-    "Rendition",
-    "RichMediaExecute",
-];
-
-/// The actions that play a media file, a sound or a clip they hold: they go with
-/// the attachments.
+/// The actions that play what such an annotation, or the action itself, holds.
 const MEDIA_ACTIONS: [&str; 4] = ["Sound", "Movie", "Rendition", "RichMediaExecute"];
+
+/// The actions that open another file or a program, or send or read data
+/// outside the document.
+const EXTERNAL_ACTIONS: [&str; 5] = ["Launch", "SubmitForm", "ImportData", "GoToR", "GoToE"];
 
 /// The entries that hold one action, or a list of them.
 const ACTION_KEYS: [&str; 4] = ["A", "PA", "Next", "OpenAction"];
@@ -65,12 +47,13 @@ struct ObjectScrub<'a> {
     counts: &'a mut SanitizeCounts,
 }
 
-/// Which switch an action goes with.
+/// The category an action goes with.
 #[derive(Clone, Copy)]
 enum Stripped {
     Script,
     Media,
-    Action,
+    WebLink,
+    External,
 }
 
 impl ObjectScrub<'_> {
@@ -81,28 +64,22 @@ impl ObjectScrub<'_> {
         }
     }
 
-    /// `obj`, or the object a reference names, satisfies `test`.
-    fn is(&self, obj: &Object, test: impl Fn(&HashMap<String, Object>) -> bool) -> bool {
-        match obj {
-            Object::Reference(r) => (self.resolve)(r.id)
-                .as_ref()
-                .and_then(dict_of)
-                .is_some_and(test),
-            other => dict_of(other).is_some_and(test),
-        }
-    }
-
-    /// Whether the switches name the action `d`, and as a script.
+    /// The category asked for that the action `d` belongs to.
     fn strips_action(&self, d: &HashMap<String, Object>) -> Option<Stripped> {
-        if self.opts.remove_javascript && self.runs_javascript(d) {
+        // A rendition that also plays something loses its script alone.
+        let plays = is_name(d, "S", "Rendition") && (d.contains_key("OP") || d.contains_key("R"));
+        if self.opts.remove_javascript && !plays && self.runs_javascript(d) {
             return Some(Stripped::Script);
         }
-        if self.opts.remove_embedded_files && MEDIA_ACTIONS.iter().any(|kind| is_name(d, "S", kind)) {
+        let one_of = |kinds: &[&str]| kinds.iter().any(|kind| is_name(d, "S", kind));
+        if self.opts.remove_multimedia && one_of(&MEDIA_ACTIONS) {
             return Some(Stripped::Media);
         }
-        let reaches = REACHING_ACTIONS.iter().any(|kind| is_name(d, "S", kind))
-            || (is_name(d, "S", "Thread") && d.contains_key("F"));
-        (self.opts.remove_actions && reaches).then_some(Stripped::Action)
+        if self.opts.remove_web_links && is_name(d, "S", "URI") {
+            return Some(Stripped::WebLink);
+        }
+        (self.opts.remove_external_actions && one_of(&EXTERNAL_ACTIONS))
+            .then_some(Stripped::External)
     }
 
     /// What is left of the action or the list of actions `value`, in the order
@@ -162,8 +139,9 @@ impl ObjectScrub<'_> {
         for stripped in found {
             match stripped {
                 Stripped::Script => self.counts.javascript += 1,
-                Stripped::Media => self.counts.embedded_files += 1,
-                Stripped::Action => self.counts.actions += 1,
+                Stripped::Media => self.counts.multimedia += 1,
+                Stripped::WebLink => self.counts.web_links += 1,
+                Stripped::External => self.counts.external_actions += 1,
             }
         }
         match left {
@@ -189,7 +167,6 @@ impl ObjectScrub<'_> {
             stripped |= !found.is_empty();
         }
         match d.get("AA").and_then(|events| self.resolved(events)) {
-            Some(Object::Dictionary(_)) if self.opts.remove_javascript => true,
             Some(Object::Dictionary(events)) => {
                 let mut found = Vec::new();
                 let left = events.values().any(|e| !self.left_of(e, &mut 0, &mut found).is_empty());
@@ -222,6 +199,7 @@ impl ObjectScrub<'_> {
 
     fn dict(&mut self, d: &mut HashMap<String, Object>) -> bool {
         let mut changed = false;
+        let mut uncounted = 0;
         let keys: Vec<String> = d.keys().cloned().collect();
         for key in keys {
             if ACTION_KEYS.contains(&key.as_str()) {
@@ -229,7 +207,10 @@ impl ObjectScrub<'_> {
             }
             let Some(value) = d.get(&key) else { continue };
             let removed = match key.as_str() {
-                "AA" | "OnInstantiate" if self.opts.remove_javascript => {
+                "OnInstantiate" if self.opts.remove_javascript => {
+                    Some(&mut self.counts.javascript)
+                },
+                "JS" if self.opts.remove_javascript && is_name(d, "S", "Rendition") => {
                     Some(&mut self.counts.javascript)
                 },
                 "Scripts"
@@ -238,11 +219,12 @@ impl ObjectScrub<'_> {
                 {
                     Some(&mut self.counts.javascript)
                 },
-                "EF" | "AF" if self.opts.remove_embedded_files => {
-                    Some(&mut self.counts.embedded_files)
-                },
-                "Metadata" | "PieceInfo" if self.opts.scrub_metadata => {
-                    Some(&mut self.counts.metadata_streams)
+                "EF" if self.opts.remove_embedded_files => Some(&mut self.counts.embedded_files),
+                // It names files that are counted where they are held.
+                "AF" if self.opts.remove_embedded_files => Some(&mut uncounted),
+                "Metadata" if self.opts.scrub_metadata => Some(&mut self.counts.metadata_streams),
+                "PieceInfo" if self.opts.remove_application_data => {
+                    Some(&mut self.counts.application_data)
                 },
                 _ => None,
             };
@@ -306,13 +288,19 @@ impl ObjectScrub<'_> {
             };
             if let Some(kind) = whole {
                 match kind {
-                    Whole::Media | Whole::Action(Stripped::Media) => {
-                        self.counts.embedded_files += 1;
+                    Whole::Media => self.counts.multimedia += 1,
+                    // Its file is counted where it is held.
+                    Whole::File => {},
+                    // Its actions are counted, here when it is written here.
+                    Whole::Link => {
+                        if let Object::Dictionary(link) = &element {
+                            self.dict(&mut link.clone());
+                        }
                     },
                     Whole::Action(Stripped::Script) => self.counts.javascript += 1,
-                    Whole::Action(Stripped::Action) => self.counts.actions += 1,
-                    // Its actions are counted where they stand.
-                    Whole::Link => {},
+                    Whole::Action(Stripped::Media) => self.counts.multimedia += 1,
+                    Whole::Action(Stripped::WebLink) => self.counts.web_links += 1,
+                    Whole::Action(Stripped::External) => self.counts.external_actions += 1,
                 }
                 collect_ref_ids(&element, self.roots);
                 changed = true;
@@ -337,8 +325,11 @@ impl ObjectScrub<'_> {
     /// the structure tree, a popup or a reply, must not keep it in the file. A
     /// structure element, whose `/S` is any name, is no action.
     fn goes_whole(&self, d: &HashMap<String, Object>) -> Option<Whole> {
-        if self.opts.remove_embedded_files && is_media_annotation(d) {
+        if self.opts.remove_multimedia && is_annotation(d, &MEDIA_ANNOTATIONS) {
             return Some(Whole::Media);
+        }
+        if self.opts.remove_embedded_files && is_annotation(d, &["FileAttachment"]) {
+            return Some(Whole::File);
         }
         if self.is_dead_link(d) {
             return Some(Whole::Link);
@@ -356,34 +347,63 @@ impl ObjectScrub<'_> {
 /// What an object that goes whole is.
 enum Whole {
     Media,
+    File,
     Link,
     Action(Stripped),
 }
 
-/// Whether `d` is an annotation of one of [`MEDIA_ANNOTATIONS`]: a model stream
-/// and a 3D view have a `/Subtype` too, but no `/Rect`.
-fn is_media_annotation(d: &HashMap<String, Object>) -> bool {
-    MEDIA_ANNOTATIONS.iter().any(|subtype| is_name(d, "Subtype", subtype))
+/// Whether `d` is an annotation of one of `subtypes`: a model stream and a 3D
+/// view have a `/Subtype` too.
+fn is_annotation(d: &HashMap<String, Object>, subtypes: &[&str]) -> bool {
+    subtypes.iter().any(|subtype| is_name(d, "Subtype", subtype))
         && !d.get("Type").and_then(Object::as_name).is_some_and(|kind| kind != "Annot")
+}
+
+/// How many names the name tree `node` holds.
+pub(crate) fn names_in_tree(node: &Object, load: &dyn Fn(u32) -> Option<Object>) -> usize {
+    let mut met = std::collections::HashSet::new();
+    let mut stack = vec![node.clone()];
+    let mut count = 0;
+    let resolved = |value: Option<&Object>| match value {
+        Some(Object::Reference(r)) => load(r.id),
+        other => other.cloned(),
+    };
+    while let Some(node) = stack.pop() {
+        if crate::cancel::poll().is_err() {
+            return count;
+        }
+        if node.as_reference().is_some_and(|r| !met.insert(r.id)) {
+            continue;
+        }
+        let Some(node) = resolved(Some(&node)) else { continue };
+        let Some(node) = dict_of(&node) else { continue };
+        if let Some(Object::Array(names)) = resolved(node.get("Names")) {
+            count += names.len() / 2;
+        }
+        if let Some(Object::Array(kids)) = resolved(node.get("Kids")) {
+            stack.extend(kids);
+        }
+    }
+    count
 }
 
 /// One non-catalog object with what `opts` strips removed, or `None` when
 /// nothing changed. The scrub reaches every inline dictionary and array
 /// inside the object:
 ///
-/// * `remove_javascript`     → every `/AA`; any `/A`, `/PA`, `/Next` or
-///   `/OpenAction` value, and any element of a `/Next` array, that is a
-///   JavaScript action (`/S /JavaScript`, a `/JS` key, or a link to a
-///   `javascript:` address), inline or referenced; the script a 3D model runs
-///   (`/OnInstantiate`) and those of rich media (`/Scripts`)
-/// * `remove_embedded_files` → every `/EF` and `/AF`; elements of an `/Annots`
-///   array that are [`MEDIA_ANNOTATIONS`] (an indirect `/Annots` array is an
-///   object of its own and loses them when it is the object scrubbed); the
-///   actions that play media
-/// * `remove_actions`        → every action of [`REACHING_ACTIONS`] at the
-///   same places, and in `/AA`
-/// * `scrub_metadata`        → every `/Metadata` and `/PieceInfo`, and the
-///   metadata inside a JPEG or JPEG 2000 file
+/// * `remove_javascript`       → any action of `/A`, `/PA`, `/Next`,
+///   `/OpenAction` or `/AA` that is a script (`/S /JavaScript`, a `/JS` key, or
+///   a link to a `javascript:` address), inline or referenced; the script beside
+///   what a rendition plays; the script a 3D model runs (`/OnInstantiate`) and
+///   those of rich media (`/Scripts`)
+/// * `remove_embedded_files`   → every `/EF` and `/AF`, and file attachment
+///   annotations
+/// * `remove_multimedia`       → [`MEDIA_ANNOTATIONS`] and [`MEDIA_ACTIONS`]
+/// * `remove_web_links`        → `URI` actions
+/// * `remove_external_actions` → [`EXTERNAL_ACTIONS`]
+/// * `remove_application_data` → every `/PieceInfo`
+/// * `scrub_metadata`          → every `/Metadata`, and the metadata inside a
+///   JPEG or JPEG 2000 file
 ///
 /// An action that goes is replaced by those its `/Next` ran after it, so the
 /// chain keeps the others in their order. A link that is left with nothing to
@@ -407,7 +427,11 @@ pub fn sanitize_object(
         counts,
     };
     if let Object::Dictionary(d) = obj {
-        if scrub.goes_whole(d).is_some() {
+        if let Some(whole) = scrub.goes_whole(d) {
+            // A link goes for the actions it lost: they are counted.
+            if matches!(whole, Whole::Link) {
+                scrub.dict(&mut d.clone());
+            }
             collect_ref_ids(obj, scrub.roots);
             return Ok(Some(Object::Null));
         }
@@ -481,7 +505,8 @@ mod tests {
     #[test]
     fn sanitize_object_drops_page_and_field_aa() {
         let page = Object::Dictionary(dict(vec![("Type", name("Page")), ("AA", r(30))]));
-        let (out, roots, counts) = sanitize(&page, &RedactionOptions::default(), |_| None);
+        let events = |id| (id == 30).then(|| Object::Dictionary(dict(vec![("O", js_action())])));
+        let (out, roots, counts) = sanitize(&page, &RedactionOptions::default(), events);
         let d = dict_in(out);
         assert!(!d.contains_key("AA"));
         assert!(d.contains_key("Type"));
@@ -555,12 +580,16 @@ mod tests {
     /// itself ends.
     #[test]
     fn a_chain_keeps_its_other_actions_in_their_order() {
-        let opts = RedactionOptions { remove_actions: true, ..RedactionOptions::default() };
+        let opts = RedactionOptions {
+            remove_web_links: true,
+            remove_external_actions: true,
+            ..RedactionOptions::default()
+        };
         let list = |actions: Vec<Object>| Some(Object::Array(actions));
         let next = action(
             "URI",
             list(vec![
-                action("GoTo", list(vec![action("Launch", None), action("Named", None)])),
+                action("GoTo", list(vec![action("Launch", None), action("Trans", None)])),
                 action("JavaScript", Some(action("Hide", Some(action("GoToR", None))))),
                 r(41),
             ]),
@@ -574,9 +603,10 @@ mod tests {
         };
         let holder = |a: Object| Object::Dictionary(dict(vec![("Title", name("t")), ("A", a)]));
         let (out, _, counts) = sanitize(&holder(next), &opts, load);
-        assert_eq!(order(&dict_in(out)["A"], &load), ["GoTo", "Named", "Hide", "ResetForm"]);
-        // The movie goes with the media, which these options strip too.
-        assert_eq!((counts.javascript, counts.actions, counts.embedded_files), (1, 3, 1));
+        assert_eq!(order(&dict_in(out)["A"], &load), ["GoTo", "Trans", "Hide", "ResetForm"]);
+        let counted =
+            (counts.javascript, counts.multimedia, counts.web_links, counts.external_actions);
+        assert_eq!(counted, (1, 1, 1, 2));
         let (out, _, _) = sanitize(&holder(r(50)), &opts, load);
         assert!(!dict_in(out).contains_key("A"));
     }
@@ -586,7 +616,11 @@ mod tests {
     /// none.
     #[test]
     fn a_link_left_with_nothing_goes() {
-        let opts = RedactionOptions { remove_actions: true, ..RedactionOptions::default() };
+        let opts = RedactionOptions {
+            remove_web_links: true,
+            remove_external_actions: true,
+            ..RedactionOptions::default()
+        };
         let link = |entries: Vec<(&str, Object)>| {
             let mut d = dict(vec![("Subtype", name("Link"))]);
             d.extend(dict(entries));
@@ -638,7 +672,7 @@ mod tests {
             other => panic!("a changed array expected, got {other:?}"),
         }
         assert!(roots.contains(&50) && roots.contains(&51));
-        assert_eq!(counts.embedded_files, 2);
+        assert_eq!(counts.embedded_files, 0, "a file is counted where it is held");
 
         let filespec = Object::Dictionary(dict(vec![
             ("Type", name("Filespec")),
@@ -650,7 +684,7 @@ mod tests {
         assert!(!d.contains_key("EF") && !d.contains_key("AF"));
         assert!(d.contains_key("Type"));
         assert!(roots.contains(&52) && roots.contains(&53));
-        assert_eq!(counts.embedded_files, 2);
+        assert_eq!(counts.embedded_files, 1);
     }
 
     #[test]
@@ -678,6 +712,8 @@ mod tests {
             scrub_metadata: false,
             remove_javascript: false,
             remove_embedded_files: false,
+            remove_application_data: false,
+            remove_multimedia: false,
             ..RedactionOptions::default()
         };
         let busy = Object::Dictionary(dict(vec![

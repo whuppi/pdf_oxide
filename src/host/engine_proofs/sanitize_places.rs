@@ -9,8 +9,10 @@ use crate::editor::{DocumentEditor, DocumentInfo, EncryptionConfig, SaveOptions}
 use crate::error::{Error, Result};
 use crate::host::dispatch::{
     convert_xfa_to_acroform, edit_merge, edit_sanitize, edit_set_form_field_value, edit_set_metadata,
+    sanitize_count, SANITIZE_CATEGORIES,
 };
 use crate::object::{Object, ObjectRef};
+use crate::redaction::SanitizeCounts;
 use crate::PdfDocument;
 use std::time::Duration;
 
@@ -131,14 +133,14 @@ fn sanitize_source() -> Vec<u8> {
              /EmbeddedFiles << /Names [(f) 50 0 R] >> /Renditions << /Names [(r) 21 0 R] >> \
              /Templates << /Names [(t) 22 0 R] >> >> /AcroForm << /Fields [30 0 R 34 0 R] /XFA [(template) 31 0 R (datasets) 33 0 R (xmpmeta) 137 0 R] >> \
              /Outlines 60 0 R /Metadata 70 0 R /PieceInfo << /App << /Private (SECRET-PIECE-CATALOG) >> >> \
-             /Collection << /D (f) /Schema << /X << /N (SECRET-META-COLLECTION) /Subtype /S >> >> >> \
-             /OCProperties << /OCGs [80 0 R] /D << /OFF [80 0 R] >> >> /SpiderInfo << /V 1 /C [<< /URL (SECRET-META-SPIDER) >>] >> \
-             /Lang (en) /Perms << >> /URI << /Base (SECRET-ACT-URIBASE) >>",
+             /Collection << /D (f) /Schema << /X << /N (SECRET-STAY-COLLECTION) /Subtype /S >> >> >> \
+             /OCProperties << /OCGs [80 0 R] /D << /OFF [80 0 R] >> >> /SpiderInfo << /V 1 /C [<< /URL (SECRET-STAY-SPIDER) >>] >> \
+             /Lang (en) /Perms << >> /URI << /Base (SECRET-STAY-URIBASE) >>",
             js("OPENACTION"),
             js("CATALOGAA")
         ),
         &format!(
-            "/AA << /O {} >> /Annots [{}] /PieceInfo << /App << /Private (SECRET-PIECE-PAGE) >> >> /LastModified (SECRET-META-LASTMODIFIED) \
+            "/AA << /O {} >> /Annots [{}] /PieceInfo << /App << /Private (SECRET-PIECE-PAGE) >> >> /LastModified (SECRET-STAY-LASTMODIFIED) \
              /Metadata 71 0 R /Thumb 72 0 R",
             js("PAGEAA"),
             annots.join(" ")
@@ -146,7 +148,7 @@ fn sanitize_source() -> Vec<u8> {
         "/XObject << /Im0 73 0 R /Fm0 74 0 R >>",
         vec![
             text(20, &js("NAMED")),
-            text(21, "<< /S /MR /N (r) /C << /S /MCD /D << /Type /Filespec /F (SECRET-ACT-RENDITION) >> >> >>"),
+            text(21, "<< /S /MR /N (r) /C << /S /MCD /D << /Type /Filespec /F (SECRET-PLAY-RENDITION) >> >> >>"),
             text(22, &format!("<< /Type /Template /MediaBox [0 0 9 9] /AA << /O {} >> >>", js("TEMPLATEAA"))),
             text(30, &format!("<< /FT /Tx /T (f) /V (v) /Kids [100 0 R] /AA << /K {} /V {} >> >>", js("FIELDK"), js("FIELDV"))),
             data(31, "", b"<template><subform><event><script contentType=\"application/x-javascript\">SECRET-JS-XFASCRIPT</script></event></subform></template>"),
@@ -159,7 +161,7 @@ fn sanitize_source() -> Vec<u8> {
             text(62, &format!("<< /Title (two) /Parent 60 0 R /Prev 61 0 R /A {} >>", action("Launch", "OUTLINELAUNCH", "/F"))),
             data(70, "/Type /Metadata /Subtype /XML", b"SECRET-META-XMP"),
             data(71, "/Type /Metadata /Subtype /XML", b"SECRET-META-PAGEXMP"),
-            data(72, "/Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", b"SECRET-META-THUMB"),
+            data(72, "/Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", b"SECRET-STAY-THUMB"),
             data(
                 73,
                 "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /DCTDecode /Metadata 75 0 R",
@@ -168,7 +170,7 @@ fn sanitize_source() -> Vec<u8> {
             data(74, "/Type /XObject /Subtype /Form /BBox [0 0 9 9] /PieceInfo << /App << /Private (SECRET-PIECE-FORM) >> >> /Metadata 76 0 R /AF [50 0 R]", b"0 0 1 1 re f"),
             data(75, "/Type /Metadata /Subtype /XML", b"SECRET-META-IMAGEXMP"),
             data(76, "/Type /Metadata /Subtype /XML", b"SECRET-META-FORMXMP"),
-            text(80, "<< /Type /OCG /Name (SECRET-META-LAYERNAME) >>"),
+            text(80, "<< /Type /OCG /Name (SECRET-STAY-LAYERNAME) >>"),
             text(100, &format!("<< /Type /Annot /Subtype /Widget /Parent 30 0 R /Rect [10 100 50 110] /AA << /E {} >> /A {} >>", js("WIDGETAA"), js("WIDGETA"))),
             link(101, &format!("/A {}", js("LINKA"))),
             link(102, &format!("/PA {}", js("LINKPA"))),
@@ -176,18 +178,18 @@ fn sanitize_source() -> Vec<u8> {
             link(104, &format!("/A << /S /GoTo /D [3 0 R /Fit] /Next [{} << /S /GoTo /D [3 0 R /Fit] /Next {} >>] >>", js("NEXTLIST"), js("NEXTDEEP"))),
             link(105, "/A << /S /Rendition /OP 0 /JS (SECRET-JS-RENDITION) >>"),
             link(106, "/A << /S /URI /URI (javascript:SECRET-JS-JSURI) >>"),
-            link(107, "/PA << /S /URI /URI (SECRET-ACT-PAURI) >>"),
-            link(108, &format!("/A {}", action("URI", "URI", "/URI"))),
+            link(107, "/PA << /S /URI /URI (SECRET-WEB-PAURI) >>"),
+            link(108, &format!("/A {}", "<< /S /URI /URI (SECRET-WEB-URI) >>")),
             link(109, &format!("/A {}", action("Launch", "LAUNCH", "/F"))),
             link(110, &format!("/A {}", action("SubmitForm", "SUBMIT", "/F"))),
             link(111, &format!("/A {}", action("ImportData", "IMPORT", "/F"))),
             link(112, &format!("/A {}", action("GoToR", "GOTOR", "/F"))),
             link(113, &format!("/A {}", action("GoToE", "GOTOE", "/F"))),
-            text(114, "<< /Type /Annot /Subtype /RichMedia /Rect [10 114 50 119] /RichMediaContent << /Assets << /Names [(m) 51 0 R] >> \
-                       /Configurations [<< /Instances [<< /Params << /FlashVars (SECRET-FILE-FLASHVARS) >> >>] >>] >> >>"),
+            text(114, "<< /Type /Annot /Subtype /RichMedia /Rect [10 114 50 119] /RichMediaContent << /Assets << /Names [(m) 138 0 R] >> \
+                       /Configurations [<< /Instances [<< /Params << /FlashVars (SECRET-PLAY-FLASHVARS) >> >>] >>] >> >>"),
             text(115, "<< /Type /Annot /Subtype /3D /Rect [10 115 50 120] /3DD 126 0 R >>"),
             text(116, "<< /Type /Annot /Subtype /FileAttachment /Rect [10 116 50 121] /FS << /Type /Filespec /F (b) /EF << /F 127 0 R >> >> >>"),
-            text(117, "<< /Type /Annot /Subtype /Movie /Rect [10 117 50 122] /Movie << /F (SECRET-FILE-MOVIE) >> >>"),
+            text(117, "<< /Type /Annot /Subtype /Movie /Rect [10 117 50 122] /Movie << /F (SECRET-PLAY-MOVIE) >> >>"),
             text(118, "<< /Type /Annot /Subtype /Screen /Rect [10 118 50 123] /AA << /PO << /S /JavaScript /JS (SECRET-JS-SCREEN) >> >> >>"),
             text(119, "<< /Type /Annot /Subtype /Sound /Rect [10 119 50 124] /Sound 128 0 R >>"),
             link(120, "/A 129 0 R"),
@@ -196,14 +198,16 @@ fn sanitize_source() -> Vec<u8> {
             link(123, "/A << /S /Named /N /NextPage >>"),
             text(132, "<< /Type /Annot /Subtype /Popup /Parent 119 0 R /Rect [60 119 90 124] >>"),
             link(133, "/A << /S /Sound /Sound 134 0 R >>"),
-            data(134, "/R 8000", b"SECRET-FILE-ACTIONSOUND"),
+            data(134, "/R 8000", b"SECRET-PLAY-ACTIONSOUND"),
             link(135, "/A << /S /URI /URI (\\n JavaScript:SECRET-JS-BLANKURI) >>"),
             text(136, "<< /Type /StructTreeRoot /K << /Type /StructElem /S /Annot /K << /Type /OBJR /Obj 119 0 R >> >> >>"),
+            text(138, "<< /Type /Filespec /F (m) /EF << /F 139 0 R >> >>"),
+            data(139, "/Type /EmbeddedFile", b"SECRET-PLAY-ASSET"),
             data(137, "/Type /Metadata /Subtype /XML", b"<x:xmpmeta>SECRET-META-XFAXMP</x:xmpmeta>"),
             link(124, "/PieceInfo << /App << /Private (SECRET-PIECE-ANNOT) >> >>"),
-            data(126, "/Type /3D /Subtype /U3D /OnInstantiate 131 0 R", b"SECRET-FILE-MODEL"),
+            data(126, "/Type /3D /Subtype /U3D /OnInstantiate 131 0 R", b"SECRET-PLAY-MODEL"),
             data(127, "/Type /EmbeddedFile", b"SECRET-FILE-ANNOT"),
-            data(128, "/R 8000", b"SECRET-FILE-SOUND"),
+            data(128, "/R 8000", b"SECRET-PLAY-SOUND"),
             text(129, &js("LINKREF")),
             data(130, "", b"SECRET-JS-STREAM"),
             data(131, "", b"SECRET-JS-3DINSTANTIATE"),
@@ -224,74 +228,109 @@ fn source() -> Vec<u8> {
     with_info(sanitize_source())
 }
 
-fn sanitize(
-    editor: &mut DocumentEditor,
-    [metadata, scripts, files, actions]: [bool; 4],
-) -> Result<()> {
-    edit_sanitize(editor, metadata, scripts, files, actions, &crate::cancel::CancelCheck::none())
+fn sanitize(editor: &mut DocumentEditor, categories: &[&str]) -> Result<SanitizeCounts> {
+    edit_sanitize(editor, categories, &crate::cancel::CancelCheck::none())
 }
 
-/// What no switch names: the names of layers, what a portfolio shows, where a
-/// web capture came from, a page's thumbnail and the date of its last edit.
-const NOT_PROMISED: [&str; 5] =
-    ["META-COLLECTION", "META-LASTMODIFIED", "META-LAYERNAME", "META-SPIDER", "META-THUMB"];
+/// What `sanitize()` and its three switches took before.
+const FIVE: [&str; 5] = ["metadata", "applicationData", "scripts", "attachments", "multimedia"];
 
-/// The marks of `source` a sanitize with these switches leaves.
-fn promised(source: &[u8], [metadata, scripts, files, actions]: [bool; 4]) -> Vec<String> {
+/// Whether a sanitize of `categories` takes the mark `mark`: its category is
+/// asked for, or that of what it is written in.
+fn goes(mark: &str, categories: &[&str]) -> bool {
+    let own = match mark.split('-').next().unwrap_or_default() {
+        "META" => "metadata",
+        "PIECE" => "applicationData",
+        "JS" => "scripts",
+        "FILE" => "attachments",
+        "PLAY" => "multimedia",
+        "WEB" => "webLinks",
+        "ACT" => "externalActions",
+        "STAY" => return false,
+        other => panic!("a mark of no kind: {other}"),
+    };
+    let within = match mark {
+        // A script in a model, a screen or an action that plays.
+        "JS-3DINSTANTIATE" | "JS-SCREEN" | "JS-RENDITION" => "multimedia",
+        // A link to a script's address is a link.
+        "JS-JSURI" | "JS-BLANKURI" => "webLinks",
+        // The XFA layer goes whole when it holds a script.
+        "META-XFAXMP" => "scripts",
+        // A file that rich media plays is an embedded file.
+        "PLAY-ASSET" => "attachments",
+        _ => own,
+    };
+    categories.contains(&own) || categories.contains(&within)
+}
+
+fn left_by(source: &[u8], categories: &[&str]) -> Vec<String> {
     let mut left = marks(source);
-    left.retain(|mark| {
-        let kind = mark.split('-').next().unwrap_or_default();
-        NOT_PROMISED.contains(&mark.as_str())
-            || match kind {
-                "META" | "PIECE" => !metadata,
-                "JS" => !scripts,
-                "FILE" => !files,
-                // The base of a document's addresses is no action, nor is what
-                // the tree of renditions names.
-                "ACT" => !actions || ["ACT-URIBASE", "ACT-RENDITION"].contains(&mark.as_str()),
-                other => panic!("a mark of no kind: {other}"),
-            }
-    });
+    left.retain(|mark| !goes(mark, categories));
     left
 }
 
-const SWITCHES: [[bool; 4]; 7] = [
-    [true, false, false, false],
-    [false, true, false, false],
-    [false, false, true, false],
-    [false, false, false, true],
-    [true, true, false, false],
-    [true, true, true, false],
-    [true; 4],
-];
+/// Every category alone, some together, and all.
+fn asked() -> Vec<Vec<&'static str>> {
+    let mut asked: Vec<Vec<&str>> =
+        SANITIZE_CATEGORIES.iter().map(|category| vec![*category]).collect();
+    asked.extend([
+        vec!["metadata", "scripts"],
+        vec!["attachments", "webLinks"],
+        FIVE.to_vec(),
+        SANITIZE_CATEGORIES.to_vec(),
+    ]);
+    asked
+}
 
-/// Each switch takes its own marks, wherever they stand, and leaves the rest.
+/// Each category takes its own marks, wherever they stand, and leaves the rest,
+/// and says that it took some. No category takes nothing.
 #[test]
-fn each_switch_strips_what_it_names_and_nothing_else() {
+fn each_category_takes_what_it_names_and_nothing_else() {
     let source = source();
-    for switches in SWITCHES {
+    for categories in asked() {
         let mut editor = open_editor_from_bytes(&source, "sanitize_places");
-        sanitize(&mut editor, switches).unwrap();
-        let mut expected = promised(&source, switches);
-        if switches[2] {
-            // A script in an annotation that goes, goes with it, and so does
-            // the tree of renditions with the media it names.
-            let within = ["JS-3DINSTANTIATE", "JS-SCREEN", "JS-RENDITION", "ACT-RENDITION"];
-            expected.retain(|mark| !within.contains(&mark.as_str()));
+        let counts = sanitize(&mut editor, &categories).unwrap();
+        for category in SANITIZE_CATEGORIES {
+            let counted = sanitize_count(&counts, category) > 0;
+            assert_eq!(counted, categories.contains(&category), "{categories:?}: {category}");
         }
-        if switches[3] {
-            // A link to a script's address, an action that plays with a
-            // script beside it, and the sound of a sound action.
-            let within = ["JS-JSURI", "JS-BLANKURI", "JS-RENDITION", "FILE-ACTIONSOUND"];
-            expected.retain(|mark| !within.contains(&mark.as_str()));
-        }
-        if switches[1] {
-            // A form's XFA layer goes whole when it holds a script.
-            expected.retain(|mark| mark != "META-XFAXMP");
-        }
-        assert_eq!(marks(&save(&mut editor).unwrap()), expected, "{switches:?}");
-        assert_eq!(marks(&packed(&mut editor)), expected, "{switches:?}, packed");
+        let expected = left_by(&source, &categories);
+        assert_eq!(marks(&save(&mut editor).unwrap()), expected, "{categories:?}");
+        assert_eq!(marks(&packed(&mut editor)), expected, "{categories:?}, packed");
     }
+    let mut editor = open_editor_from_bytes(&source, "sanitize_places");
+    assert_eq!(sanitize(&mut editor, &[]).unwrap(), SanitizeCounts::default());
+    assert!(!editor.is_modified() && editor.incremental_refusal().is_none());
+    sanitize(&mut editor, &["everything"]).unwrap_err();
+}
+
+/// The counts of a document whose content is known: each script, file and link
+/// is one.
+#[test]
+fn a_sanitize_counts_what_it_removes() {
+    let source = file(
+        LINES,
+        "/Names << /JavaScript << /Names [(a) 20 0 R (b) 21 0 R] >> /EmbeddedFiles << /Names [(f) 50 0 R] >> >> /Metadata 70 0 R",
+        "/Annots [100 0 R 101 0 R 102 0 R 103 0 R]",
+        "",
+        vec![
+            text(20, "<< /S /JavaScript /JS (a) >>"),
+            text(21, "<< /S /JavaScript /JS (b) >>"),
+            text(50, "<< /Type /Filespec /F (a) /EF << /F 51 0 R >> >>"),
+            data(51, "/Type /EmbeddedFile", b"a"),
+            data(70, "/Type /Metadata /Subtype /XML", b"xmp"),
+            text(100, "<< /Type /Annot /Subtype /Link /Rect [9 9 50 20] /A << /S /URI /URI (https://a.example) >> >>"),
+            text(101, "<< /Type /Annot /Subtype /Link /Rect [9 29 50 40] /A << /S /URI /URI (mailto:a@example.com) >> >>"),
+            text(102, "<< /Type /Annot /Subtype /FileAttachment /Rect [9 49 50 60] /FS 104 0 R >>"),
+            text(103, "<< /Type /Annot /Subtype /Link /Rect [9 69 50 80] /A << /S /Launch /F (x) >> >>"),
+            text(104, "<< /Type /Filespec /F (b) /EF << /F 105 0 R >> >>"),
+            data(105, "/Type /EmbeddedFile", b"b"),
+        ],
+    );
+    let mut editor = open_editor_from_bytes(&source, "sanitize_places");
+    let counts = sanitize(&mut editor, &SANITIZE_CATEGORIES).unwrap();
+    let counted = SANITIZE_CATEGORIES.map(|category| sanitize_count(&counts, category));
+    assert_eq!(counted, [1, 0, 2, 2, 0, 2, 1]);
 }
 
 fn value_of(pdf: &[u8], name: &str) -> String {
@@ -308,7 +347,7 @@ fn a_field_is_filled_before_or_after_a_sanitize() {
     let source = source();
     let expected = {
         let mut editor = open_editor_from_bytes(&source, "sanitize_places");
-        sanitize(&mut editor, [true, true, true, false]).unwrap();
+        sanitize(&mut editor, &FIVE).unwrap();
         marks(&save(&mut editor).unwrap())
     };
     for order in ["fill, sanitize", "sanitize, fill", "sanitize, save, fill", "fill, save, sanitize"] {
@@ -316,7 +355,7 @@ fn a_field_is_filled_before_or_after_a_sanitize() {
         for step in order.split(", ") {
             match step {
                 "fill" => edit_set_form_field_value(&mut editor, "g", "typed").unwrap(),
-                "sanitize" => sanitize(&mut editor, [true, true, true, false]).unwrap(),
+                "sanitize" => drop(sanitize(&mut editor, &FIVE).unwrap()),
                 _ => drop(save(&mut editor).unwrap()),
             }
         }
@@ -333,28 +372,28 @@ fn a_field_is_filled_before_or_after_a_sanitize() {
 fn pages_merged_before_or_after_a_sanitize_are_clean() {
     let host = file(LINES, "", "", "", vec![]);
     let source = source();
-    for switches in SWITCHES {
+    for categories in asked() {
         let mut saved = Vec::new();
         for order in ["merge, sanitize", "sanitize, merge", "merge, sanitize, merge"] {
             let mut editor = open_editor_from_bytes(&host, "sanitize_places");
             for step in order.split(", ") {
                 match step {
                     "merge" => edit_merge(&mut editor, &[source.clone()]).unwrap(),
-                    _ => sanitize(&mut editor, switches).unwrap(),
+                    _ => drop(sanitize(&mut editor, &categories).unwrap()),
                 }
             }
             let left = marks(&save(&mut editor).unwrap());
-            assert_eq!(marks(&packed(&mut editor)), left, "{switches:?}, {order}, packed");
-            let allowed = promised(&source, switches);
+            assert_eq!(marks(&packed(&mut editor)), left, "{categories:?}, {order}, packed");
+            let allowed = left_by(&source, &categories);
             for mark in &left {
-                assert!(allowed.contains(mark), "{switches:?}, {order}: {mark}");
+                assert!(allowed.contains(mark), "{categories:?}, {order}: {mark}");
             }
             saved.push(left);
         }
-        assert!(saved.iter().all(|left| *left == saved[0]), "{switches:?}: {saved:?}");
-        // What stays of the pages is there: a link that is no script.
-        let kept = saved[0].iter().any(|mark| mark == "ACT-URI");
-        assert_eq!(kept, !switches[3], "{switches:?}");
+        assert!(saved.iter().all(|left| *left == saved[0]), "{categories:?}: {saved:?}");
+        // What stays of the pages is there: a web link.
+        let kept = saved[0].iter().any(|mark| mark == "WEB-URI");
+        assert_eq!(kept, !categories.contains(&"webLinks"), "{categories:?}");
     }
 }
 
@@ -366,7 +405,7 @@ fn what_is_set_after_a_sanitize_stays() {
     let mut editor = open_editor_from_bytes(&source(), "sanitize_places");
     edit_set_metadata(&mut editor, title("SET-BEFORE")).unwrap();
     editor.embed_file("before.txt", b"FILE-BEFORE".to_vec()).unwrap();
-    sanitize(&mut editor, [true, true, true, false]).unwrap();
+    sanitize(&mut editor, &FIVE).unwrap();
     edit_set_metadata(&mut editor, title("SET-AFTER")).unwrap();
     editor.embed_file("after.txt", b"FILE-AFTER".to_vec()).unwrap();
     let all = everything(save(&mut editor).unwrap()).unwrap();
@@ -380,7 +419,7 @@ fn what_is_set_after_a_sanitize_stays() {
 fn a_sanitized_document_is_not_saved_by_appending() {
     let source = file(LINES, "", "/AA << /O << /S /JavaScript /JS (SECRET-JS-PAGE) >> >>", "", vec![]);
     let mut editor = open_editor_from_bytes(&source, "sanitize_places");
-    sanitize(&mut editor, [false, true, false, false]).unwrap();
+    sanitize(&mut editor, &["scripts"]).unwrap();
     assert!(editor.incremental_refusal().is_some());
 }
 
@@ -406,14 +445,14 @@ fn a_scripted_xfa_layer_goes_and_a_form_of_nothing_else_is_refused() {
     };
     let hybrid = form("30 0 R");
     let mut editor = open_editor_from_bytes(&hybrid, "sanitize_places");
-    sanitize(&mut editor, [false, true, false, false]).unwrap();
+    sanitize(&mut editor, &["scripts"]).unwrap();
     let out = save(&mut editor).unwrap();
     assert!(marks(&out).is_empty() && !contains(&out, b"/XFA") && !contains(&out, b"NeedsRendering"));
     assert!(value_of(&out, "given").contains('v'));
 
     let alone = form("");
     let mut editor = open_editor_from_bytes(&alone, "sanitize_places");
-    let refused = sanitize(&mut editor, [false, true, false, false]).unwrap_err();
+    let refused = sanitize(&mut editor, &["scripts"]).unwrap_err();
     assert!(
         matches!(&refused, Error::Unsupported(why)
             if why.contains("XFA only") && why.contains("convertXfaToAcroForm")),
@@ -421,13 +460,13 @@ fn a_scripted_xfa_layer_goes_and_a_form_of_nothing_else_is_refused() {
     );
     assert_eq!(marks(&save(&mut editor).unwrap()), ["JS-XFA"]);
     // Without the scripts there is nothing to refuse.
-    sanitize(&mut editor, [true, false, true, false]).unwrap();
+    sanitize(&mut editor, &["metadata", "attachments"]).unwrap();
 
     let mut converted = Vec::new();
     let mut doc = PdfDocument::from_bytes(alone).unwrap();
     convert_xfa_to_acroform(&mut doc, &mut converted).unwrap();
     let mut editor = open_editor_from_bytes(&converted, "sanitize_places");
-    sanitize(&mut editor, [true, true, false, false]).unwrap();
+    sanitize(&mut editor, &["metadata", "scripts"]).unwrap();
     let out = save(&mut editor).unwrap();
     assert!(marks(&out).is_empty());
     let doc = PdfDocument::from_bytes(out).unwrap();
@@ -503,7 +542,7 @@ fn the_metadata_of_a_jpeg_goes_and_its_picture_is_untouched() {
     ] {
         for packed in [false, true] {
             let mut editor = open_editor_from_bytes(&source, "sanitize_places");
-            sanitize(&mut editor, [true, false, false, false]).unwrap();
+            sanitize(&mut editor, &["metadata"]).unwrap();
             let out = editor
                 .save_to_bytes_with_options(SaveOptions {
                     compress: packed,
@@ -533,34 +572,43 @@ fn a_jpeg_that_comes_in_after_a_sanitize_is_stripped() {
     let (plain, marked) = jpeg();
     let source = pictured("/Filter /DCTDecode", &marked);
     let mut editor = open_editor_from_bytes(&file(LINES, "", "", "", vec![]), "sanitize_places");
-    sanitize(&mut editor, [true, false, false, false]).unwrap();
+    sanitize(&mut editor, &["metadata"]).unwrap();
     edit_merge(&mut editor, &[source.clone()]).unwrap();
     let out = save(&mut editor).unwrap();
     assert!(contains(&out, &plain) && marks(&out).is_empty());
     let mut editor = open_editor_from_bytes(&source, "sanitize_places");
-    sanitize(&mut editor, [false, true, true, false]).unwrap();
+    sanitize(&mut editor, &["scripts", "attachments"]).unwrap();
     assert!(contains(&save(&mut editor).unwrap(), &marked));
 }
 
-/// The actions that reach outside the document or run something. A thread does
-/// when it names a file.
-const REACHING: [&str; 11] = [
-    "Launch",
-    "SubmitForm",
-    "ImportData",
-    "GoToR",
-    "GoToE",
-    "URI",
-    "Sound",
-    "Movie",
-    "Rendition",
-    "RichMediaExecute",
-    "Thread",
+/// Every action that a category names, with that category.
+const REMOVABLE: [(&str, &str); 10] = [
+    ("Launch", "externalActions"),
+    ("SubmitForm", "externalActions"),
+    ("ImportData", "externalActions"),
+    ("GoToR", "externalActions"),
+    ("GoToE", "externalActions"),
+    ("URI", "webLinks"),
+    ("Sound", "multimedia"),
+    ("Movie", "multimedia"),
+    ("Rendition /OP 0", "multimedia"),
+    ("RichMediaExecute", "multimedia"),
 ];
 
-/// The actions that act inside the open document.
-const INSIDE: [&str; 9] = [
-    "GoTo", "Named", "Hide", "ResetForm", "SetOCGState", "Trans", "GoTo3DView", "GoToDp", "Thread",
+/// Actions no category names: they act inside the open document.
+const INSIDE: [&str; 12] = [
+    "GoTo",
+    "Named /N /NextPage",
+    "Named /N /PrevPage",
+    "Named /N /FirstPage",
+    "Named /N /LastPage",
+    "Hide",
+    "ResetForm",
+    "SetOCGState",
+    "Trans",
+    "GoToDp",
+    "Thread",
+    "GoTo3DView",
 ];
 
 /// A document with one action of `kind` at every place that can hold one, each
@@ -614,65 +662,74 @@ fn placed(kind: &str, entry: &str) -> Vec<u8> {
     )
 }
 
-/// Every action that reaches outside goes from every place with the switch,
-/// and what a chain runs beside it stays, in the document's own pages and in
-/// merged ones. Without the switch each stays, and so does with it an action
-/// that acts inside the document. A link whose only action went goes, so no
-/// viewer shows a link that does nothing.
+/// Every action a category names goes from every place with that category, and
+/// what a chain runs beside it stays, in the document's own pages and in merged
+/// ones. The other categories leave it. An action that acts inside the document
+/// stays with all of them. A link whose only action went goes, so no viewer
+/// shows a link that does nothing.
 #[test]
-fn an_action_that_reaches_outside_goes_from_every_place() {
+fn an_action_goes_from_every_place_with_its_category_alone() {
     let host = file(LINES, "", "", "", vec![]);
-    let off = [true, false, false, false];
-    let on = [false, false, false, true];
-    let cases = REACHING
+    let cases = REMOVABLE
         .iter()
-        .map(|kind| (*kind, "F", true))
-        .chain(INSIDE.iter().map(|kind| (*kind, "Note", false)));
-    for (kind, entry, reaches) in cases {
+        .map(|(kind, category)| (*kind, "F", Some(*category)))
+        .chain(INSIDE.iter().map(|kind| (*kind, "Note", None)));
+    for (kind, entry, category) in cases {
         let source = placed(kind, entry);
         let all = marks(&source);
         assert_eq!(all.len(), 23, "{kind}: {all:?}");
-        let run = |switches| {
-            let mut editor = open_editor_from_bytes(&source, "sanitize_places");
-            sanitize(&mut editor, switches).unwrap();
-            marks(&save(&mut editor).unwrap())
-        };
-        assert_eq!(run(off), all, "{kind}, without the switch");
         let staying: Vec<String> =
             all.iter().filter(|mark| mark.starts_with("STAY-")).cloned().collect();
-        assert_eq!(run(on), if reaches { staying } else { all.clone() }, "{kind}");
-        let merged = |switches| {
+        let others: Vec<&str> =
+            SANITIZE_CATEGORIES.into_iter().filter(|other| Some(*other) != category).collect();
+        let own: Vec<&str> = category.into_iter().collect();
+        for (categories, left) in [(&others, &all), (&own, &staying)] {
+            let left = if category.is_none() { &all } else { left };
+            let mut editor = open_editor_from_bytes(&source, "sanitize_places");
+            let counts = sanitize(&mut editor, categories).unwrap();
+            assert_eq!(marks(&save(&mut editor).unwrap()), *left, "{kind}, {categories:?}");
+            if let ([category], Some(_)) = (categories.as_slice(), category) {
+                assert_eq!(sanitize_count(&counts, category), 18, "{kind}");
+            }
             let mut editor = open_editor_from_bytes(&host, "sanitize_places");
-            sanitize(&mut editor, switches).unwrap();
+            sanitize(&mut editor, categories).unwrap();
             edit_merge(&mut editor, &[source.clone()]).unwrap();
-            marks(&save(&mut editor).unwrap())
-        };
-        let left = merged(on);
-        assert!(!reaches || left == ["STAY-LINKCHAIN"], "{kind}, merged: {left:?}");
-        assert!(merged(off).len() > left.len() || !reaches, "{kind}, merged without the switch");
+            let merged = marks(&save(&mut editor).unwrap());
+            let expected = left.iter().filter(|mark| merged_too(mark)).cloned().collect::<Vec<_>>();
+            assert_eq!(merged, expected, "{kind}, merged, {categories:?}");
+        }
     }
 }
 
-/// The switch of the scripts alone takes a link to a script's address and
-/// leaves one to a page of the web; the switch of the actions takes both.
+/// Whether the mark stands on the page or its fields, which a merge takes along.
+fn merged_too(mark: &str) -> bool {
+    ["CATALOG", "OPEN", "OUTLINE"].iter().all(|place| !mark.contains(place))
+}
+
+/// The scripts take a link to a script's address and leave one to a page of the
+/// web; the web links take both.
 #[test]
-fn a_script_address_goes_with_either_switch_and_a_web_address_with_one() {
+fn a_script_address_goes_as_a_script_and_as_a_link() {
     let link = |id: u32, uri: &str| {
-        text(id, &format!("<< /Type /Annot /Subtype /Link /Rect [9 {id} 50 {}] /A << /S /URI /URI ({uri}) >> >>", id + 5))
+        text(
+            id,
+            &format!(
+                "<< /Type /Annot /Subtype /Link /Rect [9 {id} 50 {}] /A << /S /URI /URI ({uri}) >> >>",
+                id + 5
+            ),
+        )
     };
     let source = file(
         LINES,
         "",
         "/Annots [100 0 R 101 0 R]",
         "",
-        vec![link(100, "javascript:SECRET-SCRIPT"), link(101, "https://example.com/SECRET-WEB")],
+        vec![link(100, "javascript:SECRET-SCRIPT"), link(101, "https://example.com/SECRET-PAGE")],
     );
-    for (switches, left) in
-        [([false, true, false, false], &["WEB"][..]), ([false, false, false, true], &[])]
-    {
+    for (categories, left) in [(["scripts"], &["PAGE"][..]), (["webLinks"], &[])] {
         let mut editor = open_editor_from_bytes(&source, "sanitize_places");
-        sanitize(&mut editor, switches).unwrap();
-        assert_eq!(marks(&save(&mut editor).unwrap()), left, "{switches:?}");
+        sanitize(&mut editor, &categories).unwrap();
+        assert_eq!(marks(&save(&mut editor).unwrap()), left, "{categories:?}");
     }
 }
 
@@ -693,7 +750,7 @@ fn an_object_nothing_names_does_not_survive_a_sanitize() {
         ],
     );
     let mut editor = open_editor_from_bytes(&source, "sanitize_places");
-    sanitize(&mut editor, [true, true, true, false]).unwrap();
+    sanitize(&mut editor, &SANITIZE_CATEGORIES).unwrap();
     let out = editor
         .save_to_bytes_with_options(SaveOptions {
             compress: false,
@@ -740,7 +797,7 @@ fn an_object_the_sanitize_cannot_read_is_never_written() {
     ] {
         for collect in [true, false] {
             let mut editor = open_editor_from_bytes(&source, "sanitize_places");
-            let saved = sanitize(&mut editor, [true, true, true, false]).and_then(|()| {
+            let saved = sanitize(&mut editor, &FIVE).and_then(|_| {
                 editor.save_to_bytes_with_options(SaveOptions {
                     compress: false,
                     garbage_collect: collect,
@@ -756,24 +813,23 @@ fn an_object_the_sanitize_cannot_read_is_never_written() {
 }
 
 /// A media clip whose data is a stream, played by a button, goes with the
-/// attachments, and so does the picture of a JFIF header and the labels of a
-/// JPEG 2000 file with the metadata.
+/// button's action.
 #[test]
-fn media_that_an_action_plays_goes_with_the_attachments() {
+fn media_that_an_action_plays_goes_with_the_action() {
     let source = file(
         LINES,
         "",
         "/Annots [6 0 R 7 0 R]",
         "",
         vec![
-            text(6, "<< /Type /Annot /Subtype /Widget /FT /Btn /T (play) /Rect [9 9 50 50] /A << /S /Rendition /OP 0 /AN 7 0 R /R 8 0 R /Next << /S /Named /N /NextPage /Note (SECRET-ACT-KEPT) >> >> >>"),
+            text(6, "<< /Type /Annot /Subtype /Widget /FT /Btn /T (play) /Rect [9 9 50 50] /A << /S /Rendition /OP 0 /AN 7 0 R /R 8 0 R /Next << /S /Named /N /NextPage /Note (SECRET-STAY-KEPT) >> >> >>"),
             text(7, "<< /Type /Annot /Subtype /Screen /Rect [60 9 90 50] >>"),
             text(8, "<< /Type /Rendition /S /MR /C 9 0 R >>"),
             text(9, "<< /Type /MediaClip /S /MCD /CT (video/mp4) /D 10 0 R >>"),
-            data(10, "", b"SECRET-FILE-CLIP"),
+            data(10, "", b"SECRET-PLAY-CLIP"),
         ],
     );
     let mut editor = open_editor_from_bytes(&source, "sanitize_places");
-    sanitize(&mut editor, [false, false, true, false]).unwrap();
-    assert_eq!(marks(&save(&mut editor).unwrap()), ["ACT-KEPT"]);
+    sanitize(&mut editor, &["multimedia"]).unwrap();
+    assert_eq!(marks(&save(&mut editor).unwrap()), ["STAY-KEPT"]);
 }
