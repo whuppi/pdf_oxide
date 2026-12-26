@@ -162,8 +162,8 @@ fn a_stencil_mask_past_the_limit_is_refused() {
     );
 }
 
-/// No Dart battery sees it: the raster it refuses is 1.2 GB.
 #[cfg(feature = "rendering")]
+/// No Dart battery sees it: the raster it refuses is 1.2 GB.
 #[test]
 fn the_row_reader_refuses_a_raster_past_the_limit() {
     let mut jpeg = Vec::new();
