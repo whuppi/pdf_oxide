@@ -4241,11 +4241,93 @@ impl FontInfo {
         let result = self
             .char_to_unicode_uncached(char_code)
             .map(|s| normalize_cjk_radical_forms(&s));
+        // ── pdf_manipulator patch: backport of upstream 0.3.81: a WinAnsi mark copied into Unicode is no control code ──
+        let result = result.map(|text| self.text_without_c1_controls(char_code, text));
+        // ── end pdf_manipulator patch ──
         if let Ok(mut memo) = self.type0_unicode_memo.lock() {
             memo.insert(char_code, result.clone());
         }
         result
     }
+
+    // ── pdf_manipulator patch: backport of upstream 0.3.81: a WinAnsi mark copied into Unicode is no control code ──
+    /// `text` with no C1 control (U+0080 to U+009F) in it. No glyph shows one:
+    /// it is a code of WinAnsiEncoding copied into Unicode as if it were
+    /// Latin-1, by a `/ToUnicode` that maps a code to itself or by the reading
+    /// of a code nothing maps. One that means nothing in this font
+    /// ([`Self::meaning_of_c1`]) is U+FFFD.
+    fn text_without_c1_controls(&self, code: u32, text: String) -> String {
+        let is_c1 = |c: char| ('\u{80}'..='\u{9F}').contains(&c);
+        if !text.contains(is_c1) {
+            return text;
+        }
+        text.chars()
+            .map(|c| if is_c1(c) { self.meaning_of_c1(code, c).unwrap_or('\u{FFFD}') } else { c })
+            .collect()
+    }
+
+    /// The text of a code this font maps to no character: a simple font's code
+    /// from 128 to 159 is read as a mapped C1 control is, and any other as
+    /// [`fallback_char_to_unicode`](super::unicode_decode::fallback_char_to_unicode) has it.
+    pub(crate) fn unmapped_code_text(&self, code: u32) -> String {
+        match u8::try_from(code).ok().filter(|code| self.subtype != "Type0" && (0x80..=0x9F).contains(code)) {
+            Some(byte) => self.text_without_c1_controls(code, char::from(byte).to_string()),
+            None => super::unicode_decode::fallback_char_to_unicode(code),
+        }
+    }
+
+    /// The character the C1 control `c` in this font's mapping stands for:
+    /// that of WinAnsiEncoding's code, which has Latin-1's characters elsewhere
+    /// and quotation marks, dashes and the like here (Annex D.2); the codes it
+    /// leaves unused are its bullet (note 3). Wingdings and Webdings show
+    /// characters of their own.
+    ///
+    /// The codes of a font of symbols are of its own encoding (9.6.6.1), so
+    /// none is read. A font of symbols is known by a whole part of its name, so
+    /// a subset renamed `FF10_0_Symbol_00` is one and `Geosymbol` is not.
+    ///
+    /// Nor is a code that `/Differences` names a picture at: the name replaces
+    /// the encoding's character (9.6.6.1, Table 114) and is none itself. A name
+    /// with a figure in it (`g146`) is a number given to the glyph, and leaves
+    /// the code as good a guess as any. A `/ToUnicode` entry for the code comes
+    /// before its name (9.10.2).
+    fn meaning_of_c1(&self, code: u32, c: char) -> Option<char> {
+        let unread_name = u8::try_from(code)
+            .ok()
+            .and_then(|code| self.diff_glyph_names.get(&code))
+            .filter(|name| *name != ".notdef" && glyph_name_to_unicode_string(name).is_none());
+        let has_entry = || {
+            let cmap = self.to_unicode.as_ref().and_then(|c| c.get());
+            cmap.is_some_and(|cmap| cmap.get(&code).is_some())
+        };
+        if unread_name.is_some_and(|name| !name.bytes().any(|b| b.is_ascii_digit())) && !has_entry() {
+            return None;
+        }
+        let name = match self.base_font.split_once('+') {
+            Some((tag, rest)) if tag.len() == 6 && tag.bytes().all(|b| b.is_ascii_uppercase()) => rest,
+            _ => &self.base_font,
+        };
+        if let Some(shown) = super::symbol_font_codes::wingdings_character(name, c) {
+            return Some(shown);
+        }
+        let named = |known: &[&str]| {
+            name.split([',', '-', ' ', '_'])
+                .any(|part| known.iter().any(|k| part.eq_ignore_ascii_case(k)))
+        };
+        if named(&["Symbol", "SymbolMT"]) || is_zapf_dingbats(name) {
+            return None;
+        }
+        // A font that names MacRomanEncoding copies that encoding's codes.
+        let encoding = match &self.encoding {
+            Encoding::Standard(name) if name == "MacRomanEncoding" => "MacRomanEncoding",
+            _ => "WinAnsiEncoding",
+        };
+        match u8::try_from(u32::from(c)).ok().and_then(|code| standard_encoding_lookup(encoding, code)) {
+            Some(meant) => meant.chars().next(),
+            None => unread_name.is_none().then_some('\u{2022}'),
+        }
+    }
+    // ── end pdf_manipulator patch ──
 
     /// Uncached decode cascade behind [`Self::char_to_unicode`].
     fn char_to_unicode_uncached(&self, char_code: u32) -> Option<String> {

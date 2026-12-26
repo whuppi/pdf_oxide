@@ -38,6 +38,9 @@ pub mod truetype_cmap;
 /// TrueType/OpenType font parser for PDF embedding (v0.3.0).
 pub mod truetype_parser;
 /// Type 1 font encoding parser for extracting built-in encoding from FontFile data.
+// ── pdf_manipulator patch: backport of upstream 0.3.81: the pictures Wingdings and Webdings show ──
+mod symbol_font_codes;
+// ── end pdf_manipulator patch ──
 pub mod type1_encoding;
 /// The one glyph decoder shared by extraction and rendering.
 pub(crate) mod unicode_decode;

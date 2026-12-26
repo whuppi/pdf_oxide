@@ -397,7 +397,9 @@ fn resolve_char(font: &FontInfo, code: u32, policy: DecodePolicy) -> String {
     if char::from_u32(code).is_none() && !policy.question_mark_for_invalid {
         return "\u{FFFD}".to_string();
     }
-    fallback_char_to_unicode(code)
+    // ── pdf_manipulator patch: backport of upstream 0.3.81: a WinAnsi mark copied into Unicode is no control code ──
+    font.unmapped_code_text(code)
+    // ── end pdf_manipulator patch ──
 }
 
 pub(crate) fn decode_text_to_unicode(
