@@ -455,7 +455,7 @@ fn test_copying_an_object_stream_decrypts_it() {
     };
     assert_eq!(
         // ── pdf_manipulator patch: stream bodies are StreamBody ──
-        &body.inline().expect("an inline body")[..],
+        &body.read_whole_raw().expect("the raw data")[..],
         // ── end pdf_manipulator patch ──
         &objstm_payload()[..],
         "the copied object stream still holds ciphertext"

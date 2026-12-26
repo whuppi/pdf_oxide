@@ -138,7 +138,16 @@ impl XmpExtractor {
     /// mark and white space), which ciphertext does not; anything else is
     /// left to fail.
     fn unencrypted_packet(stream: &Object) -> Option<Vec<u8>> {
-        let bytes = stream.decode_stream_data().ok()?.to_vec();
+        // ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
+        let Object::Stream { dict, body } = stream else {
+            return None;
+        };
+        let stored = Object::Stream {
+            dict: dict.clone(),
+            body: body.as_stored(),
+        };
+        let bytes = stored.decode_stream_data().ok()?;
+        // ── end pdf_manipulator patch ──
         let body = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
         let start = body.iter().position(|b| !b.is_ascii_whitespace())?;
         let head = &body[start..];

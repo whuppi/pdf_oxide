@@ -98,7 +98,22 @@ pub trait SymmetricCipher: Send + Sync {
     /// Required for PDF Standard Security R≤4 (ISO 32000-1 §7.6.3).
     /// Returns [`super::error::Error::AlgorithmNotPermitted`] under FIPS providers.
     fn rc4(&self, key: &[u8], data: &[u8]) -> Result<Vec<u8>>;
+
+    // ── pdf_manipulator patch: stream bodies decrypt in pieces ──
+    /// RC4 as a stateful keystream: each [`StreamCipher::apply`] continues
+    /// where the last one stopped, so data handed over in pieces enciphers
+    /// as the whole does. Refused where [`Self::rc4`] is.
+    fn rc4_stream(&self, key: &[u8]) -> Result<Box<dyn StreamCipher>>;
+    // ── end pdf_manipulator patch ──
 }
+
+// ── pdf_manipulator patch: stream bodies decrypt in pieces ──
+/// A cipher whose keystream runs on from one piece of data to the next.
+pub trait StreamCipher: Send {
+    /// Enciphers or deciphers `data` in place.
+    fn apply(&mut self, data: &mut [u8]);
+}
+// ── end pdf_manipulator patch ──
 
 /// Verify a digital signature.
 ///

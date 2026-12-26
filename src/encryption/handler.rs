@@ -5,6 +5,9 @@
 
 use super::algorithms;
 use super::{Algorithm, EncryptDict, Permissions};
+// ── pdf_manipulator patch: stream bodies decrypt in pieces ──
+use crate::crypto::AesKeySize;
+// ── end pdf_manipulator patch ──
 use crate::error::{Error, Result};
 use crate::object::Object;
 use std::collections::HashMap;
@@ -33,6 +36,21 @@ pub struct EncryptionHandler {
     /// envelope is addressed to this recipient.
     filter_keys: HashMap<String, Option<Vec<u8>>>,
 }
+
+// ── pdf_manipulator patch: stream bodies decrypt in pieces ──
+/// An AES cipher under the first bytes of `key`, which must hold enough.
+fn aes(size: AesKeySize, key: &[u8], what: &str) -> Result<super::stream::Cipher> {
+    let need = size.key_bytes();
+    let Some(key) = key.get(..need) else {
+        return Err(Error::InvalidPdf(format!(
+            "AES-{} {what} too short: {} bytes (need {need})",
+            need * 8,
+            key.len()
+        )));
+    };
+    Ok(super::stream::Cipher::Aes { size, key: key.to_vec() })
+}
+// ── end pdf_manipulator patch ──
 
 impl EncryptionHandler {
     /// Create a new encryption handler from an encryption dictionary.
@@ -483,6 +501,83 @@ impl EncryptionHandler {
             Algorithm::None | Algorithm::Aes256 => unreachable!("handled above"),
         }
     }
+
+    // ── pdf_manipulator patch: stream bodies decrypt in pieces ──
+    /// How the stream of object `obj_num` is enciphered under `crypt`: its
+    /// cipher and key, with no data. The same rules, in the same order, as
+    /// [`Self::decrypt_stream`], [`Self::decrypt_embedded_file`] and
+    /// [`Self::decrypt_with_crypt_filter`].
+    pub(crate) fn cipher_for(
+        &self,
+        crypt: &super::stream::Crypt,
+        obj_num: u32,
+        gen_num: u32,
+    ) -> Result<super::stream::Cipher> {
+        use super::stream::{Cipher, Crypt};
+
+        let algorithm = match crypt {
+            Crypt::Clear => return Ok(Cipher::Identity),
+            Crypt::Metadata if !self.metadata_is_encrypted() => return Ok(Cipher::Identity),
+            Crypt::Named(name) => return self.named_cipher(name),
+            Crypt::Stream | Crypt::Metadata if self.dict.streams_identity => {
+                return Ok(Cipher::Identity)
+            },
+            Crypt::EmbeddedFile if self.dict.embedded_files_identity => {
+                return Ok(Cipher::Identity)
+            },
+            Crypt::Stream | Crypt::Metadata => self.algorithm,
+            Crypt::EmbeddedFile => self.embedded_file_algorithm,
+        };
+        let key = self.encryption_key.as_ref().ok_or(Error::EncryptedPdf)?;
+        match algorithm {
+            Algorithm::None => Ok(Cipher::Identity),
+            // AES-256 takes the file key as it is (ISO 32000-2:2020 §7.6.3.3).
+            Algorithm::Aes256 => aes(AesKeySize::Aes256, key, "file key"),
+            Algorithm::RC4_40 | Algorithm::Rc4_128 => Ok(Cipher::Rc4 {
+                key: self.compute_object_key(key, obj_num, gen_num, algorithm)?,
+            }),
+            Algorithm::Aes128 => aes(
+                AesKeySize::Aes128,
+                &self.compute_object_key(key, obj_num, gen_num, algorithm)?,
+                "object key",
+            ),
+        }
+    }
+
+    /// The cipher of the crypt filter `name`: its method, and the file key
+    /// **as is**, without Algorithm 1's per-object key (§7.4.10).
+    fn named_cipher(&self, name: &str) -> Result<super::stream::Cipher> {
+        use super::stream::Cipher;
+
+        if name == "Identity" {
+            return Ok(Cipher::Identity);
+        }
+        let method = self.dict.crypt_filter_methods.get(name).ok_or_else(|| {
+            Error::InvalidPdf(format!("the crypt filter /{name} is not in /CF (§7.6.5)"))
+        })?;
+        if method == "None" {
+            return Ok(Cipher::Identity);
+        }
+        if !matches!(method.as_str(), "V2" | "AESV2" | "AESV3") {
+            return Err(Error::Unsupported(format!("crypt filter method /{method} of /{name}")));
+        }
+        let key = match self.filter_keys.get(name) {
+            Some(Some(key)) => key,
+            Some(None) => {
+                return Err(Error::InvalidPdf(format!(
+                    "the crypt filter /{name} has its own recipients and this certificate \
+                     is not among them (§7.6.4.3)"
+                )))
+            },
+            None => self.encryption_key.as_ref().ok_or(Error::EncryptedPdf)?,
+        };
+        match method.as_str() {
+            "V2" => Ok(Cipher::Rc4 { key: key.clone() }),
+            "AESV2" => aes(AesKeySize::Aes128, key, "file key"),
+            _ => aes(AesKeySize::Aes256, key, "file key"),
+        }
+    }
+    // ── end pdf_manipulator patch ──
 
     /// Decrypt a string using the encryption key.
     ///

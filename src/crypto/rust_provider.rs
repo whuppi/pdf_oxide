@@ -277,6 +277,27 @@ impl SymmetricCipher for RustSymmetric {
             Ok(crate::encryption::rc4::rc4_crypt_impl(key, data))
         }
     }
+
+    // ── pdf_manipulator patch: stream bodies decrypt in pieces ──
+    #[cfg_attr(not(legacy_crypto), allow(unused_variables))]
+    fn rc4_stream(&self, key: &[u8]) -> Result<Box<dyn super::provider::StreamCipher>> {
+        #[cfg(not(legacy_crypto))]
+        {
+            Err(Error::AlgorithmNotPermitted {
+                kind: crate::crypto::error::AlgorithmKind::SymmetricCipher,
+                name: "RC4",
+                reason: "legacy algorithms not compiled in (`legacy-crypto` off or `fips` on)",
+            })
+        }
+        #[cfg(legacy_crypto)]
+        {
+            if key.is_empty() || key.len() > 256 {
+                return Err(Error::InvalidInput("RC4 key must be 1..=256 bytes"));
+            }
+            Ok(Box::new(crate::encryption::rc4::Rc4Cipher::new(key)))
+        }
+    }
+    // ── end pdf_manipulator patch ──
 }
 
 fn check_key_iv(key_size: AesKeySize, key: &[u8], iv: &[u8]) -> Result<()> {

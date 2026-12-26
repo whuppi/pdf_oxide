@@ -57,6 +57,9 @@ mod saslprep_unassigned;
 // `provider.rc4() → rc4_crypt → provider.rc4()` cycle). RC4 is
 // required by PDF Standard Security Handler R≤4 (ISO 32000-1 §7.6.3).
 pub(crate) mod rc4;
+// ── pdf_manipulator patch: stream bodies decrypt in pieces ──
+pub(crate) mod stream;
+// ── end pdf_manipulator patch ──
 mod write_handler;
 
 #[cfg(test)]

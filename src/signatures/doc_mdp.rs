@@ -1712,7 +1712,7 @@ impl<'a> Canonical<'a> {
             // ── end pdf_manipulator patch ──
                 self.write_dict(dict, out)?;
                 // ── pdf_manipulator patch: stream bodies are StreamBody ──
-                let _ = write!(out, " stream {}", Self::digest(&body.read_whole_shared().ok()?));
+                let _ = write!(out, " stream {}", Self::digest(&body.read_whole_stored().ok()?));
                 // ── end pdf_manipulator patch ──
             },
             other => {

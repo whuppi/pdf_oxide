@@ -37,6 +37,9 @@ pub use policy::{
     AlgorithmId, AlgorithmUse, AuditEvent, AuditSink, Decision, LogAuditSink, NoopAuditSink,
     PolicyMode, PolicyParseError, SecurityPolicy, SecurityPolicyBuilder,
 };
+// ── pdf_manipulator patch: stream bodies decrypt in pieces ──
+pub use provider::StreamCipher;
+// ── end pdf_manipulator patch ──
 pub use provider::{
     CryptoProvider, Hasher, SignatureVerifier, Signer, SigningKeyMaterial, SymmetricCipher,
 };

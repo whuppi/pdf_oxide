@@ -148,6 +148,10 @@ pub(crate) mod actions;
 // Text strings (§7.9.2.2): the one decoder
 pub(crate) mod text_string;
 
+// ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
+pub(crate) mod extent;
+// ── end pdf_manipulator patch ──
+
 // Core PDF parsing
 pub mod document;
 // A document's bytes: in memory, or a file read by offset

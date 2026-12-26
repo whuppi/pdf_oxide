@@ -319,60 +319,51 @@ fn parse_object_at_depth(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
     }
 }
 
-/// Parse stream data after the `stream` keyword.
+// ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
+/// An object, or a stream's dictionary and where its data lies in the input.
+pub(crate) enum Located {
+    Object(Object),
+    Stream(HashMap<String, Object>, std::ops::Range<usize>),
+}
+
+/// [`parse_object`] that leaves a stream's data where it is.
+pub(crate) fn parse_object_located(input: &[u8]) -> IResult<&[u8], Located> {
+    if let Ok((after, Token::DictStart)) = token(input) {
+        let (remaining, dict) = parse_dictionary(after, 0)?;
+        return match (dict, token(remaining)) {
+            (Object::Dictionary(dict), Ok((after, Token::StreamStart))) => {
+                let (rest, data) = locate_stream_data(after, &dict)?;
+                let at = data.as_ptr() as usize - input.as_ptr() as usize;
+                Ok((rest, Located::Stream(dict, at..at + data.len())))
+            },
+            (object, _) => Ok((remaining, Located::Object(object))),
+        };
+    }
+    parse_object(input).map(|(rest, object)| (rest, Located::Object(object)))
+}
+
+fn parse_stream_data<'a>(
+    input: &'a [u8],
+    dict: &HashMap<String, Object>,
+) -> IResult<&'a [u8], Vec<u8>> {
+    locate_stream_data(input, dict).map(|(rest, data)| (rest, data.to_vec()))
+}
+
+/// Find stream data after the `stream` keyword.
+// ── end pdf_manipulator patch ──
 ///
 /// Stream data starts after a newline following `stream` and ends with `endstream`.
 /// The Length entry in the dictionary tells us how many bytes to read.
 ///
 /// PDF Spec: ISO 32000-1:2008, Section 7.3.8.1 - Stream Objects
 /// The keyword stream must be followed by either a CRLF or LF sequence, but not CR alone.
-fn parse_stream_data<'a>(
+// ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
+fn locate_stream_data<'a>(
     input: &'a [u8],
     dict: &HashMap<String, Object>,
-) -> IResult<&'a [u8], Vec<u8>> {
-    // SPEC COMPLIANCE: PDF Spec ISO 32000-1:2008, Section 7.3.8.1 states that
-    // the 'stream' keyword must be followed by either CRLF or LF, but NOT CR alone.
-    //
-    // We accept CR alone in lenient mode for compatibility with malformed PDFs,
-    // but log a warning. In strict mode, this should be an error (requires ParserOptions).
-
-    let input = if input.starts_with(b"\r\n") {
-        // CRLF - correct per PDF spec
-        &input[2..]
-    } else if input.starts_with(b"\n") {
-        // LF - correct per PDF spec
-        &input[1..]
-    } else if input.starts_with(b"\r") {
-        // CR alone - SPEC VIOLATION
-        // PDF Spec ISO 32000-1:2008, Section 7.3.8.1 requires CRLF or LF, not CR alone
-        let msg = "SPEC VIOLATION: Stream keyword followed by CR alone (should be CRLF or LF). \
-            Accepting in lenient mode for compatibility. \
-            PDF Spec: ISO 32000-1:2008, Section 7.3.8.1";
-        log::warn!("{}", msg);
-        // push into the process-wide structured sink
-        // so callers can retrieve via `flatten_warnings()` instead of
-        // parsing stderr from `log::warn`.
-        crate::extractors::warnings::push_global_warning(crate::extractors::warnings::Warning {
-            category: crate::extractors::warnings::WarningCategory::SpecViolation,
-            page: None,
-            message: msg.to_string(),
-            spec_section: Some("7.3.8.1"),
-        });
-        &input[1..]
-    } else {
-        // No newline after 'stream' - SPEC VIOLATION
-        let msg = "SPEC VIOLATION: No newline after stream keyword (should be CRLF or LF). \
-            PDF Spec: ISO 32000-1:2008, Section 7.3.8.1";
-        log::warn!("{}", msg);
-        crate::extractors::warnings::push_global_warning(crate::extractors::warnings::Warning {
-            category: crate::extractors::warnings::WarningCategory::SpecViolation,
-            page: None,
-            message: msg.to_string(),
-            spec_section: Some("7.3.8.1"),
-        });
-        input
-    };
-
+) -> IResult<&'a [u8], &'a [u8]> {
+    let input = after_stream_keyword(input);
+    // ── end pdf_manipulator patch ──
     // Get the length from the dictionary
     if let Some(length_obj) = dict.get("Length") {
         if let Some(length) = length_obj.as_integer() {
@@ -380,7 +371,9 @@ fn parse_stream_data<'a>(
             let length = usize::try_from(length).unwrap_or(usize::MAX);
             if length <= input.len() {
                 // Read exactly 'length' bytes
-                let stream_data = input[..length].to_vec();
+                // ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
+                let stream_data = &input[..length];
+                // ── end pdf_manipulator patch ──
                 let remaining = &input[length..];
 
                 // Skip whitespace and expect 'endstream' — the keyword, not
@@ -436,7 +429,9 @@ fn parse_stream_data<'a>(
                 if end > 0 && input[end - 1] == b'\r' {
                     end -= 1;
                 }
-                let stream_data = input[..end].to_vec();
+                // ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
+                let stream_data = &input[..end];
+                // ── end pdf_manipulator patch ──
                 let remaining = &input[pos..];
                 let (remaining, _) = token(remaining)?;
                 return Ok((remaining, stream_data));
@@ -465,7 +460,9 @@ fn parse_stream_data<'a>(
         if end > 0 && input[end - 1] == b'\r' {
             end -= 1;
         }
-        let stream_data = input[..end].to_vec();
+        // ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
+        let stream_data = &input[..end];
+        // ── end pdf_manipulator patch ──
         let remaining = &input[pos..];
 
         // Skip 'endstream' keyword
@@ -476,6 +473,55 @@ fn parse_stream_data<'a>(
 
     Err(nom::Err::Error(nom::error::Error::new(input, nom::error::ErrorKind::Eof)))
 }
+
+// ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
+/// Skip the end of line that follows the `stream` keyword, reporting one that
+/// §7.3.8.1 does not allow.
+pub(crate) fn after_stream_keyword(input: &[u8]) -> &[u8] {
+    // SPEC COMPLIANCE: PDF Spec ISO 32000-1:2008, Section 7.3.8.1 states that
+    // the 'stream' keyword must be followed by either CRLF or LF, but NOT CR alone.
+    //
+    // We accept CR alone in lenient mode for compatibility with malformed PDFs,
+    // but log a warning. In strict mode, this should be an error (requires ParserOptions).
+
+    if input.starts_with(b"\r\n") {
+        // CRLF - correct per PDF spec
+        &input[2..]
+    } else if input.starts_with(b"\n") {
+        // LF - correct per PDF spec
+        &input[1..]
+    } else if input.starts_with(b"\r") {
+        // CR alone - SPEC VIOLATION
+        // PDF Spec ISO 32000-1:2008, Section 7.3.8.1 requires CRLF or LF, not CR alone
+        let msg = "SPEC VIOLATION: Stream keyword followed by CR alone (should be CRLF or LF). \
+            Accepting in lenient mode for compatibility. \
+            PDF Spec: ISO 32000-1:2008, Section 7.3.8.1";
+        log::warn!("{}", msg);
+        // push into the process-wide structured sink
+        // so callers can retrieve via `flatten_warnings()` instead of
+        // parsing stderr from `log::warn`.
+        crate::extractors::warnings::push_global_warning(crate::extractors::warnings::Warning {
+            category: crate::extractors::warnings::WarningCategory::SpecViolation,
+            page: None,
+            message: msg.to_string(),
+            spec_section: Some("7.3.8.1"),
+        });
+        &input[1..]
+    } else {
+        // No newline after 'stream' - SPEC VIOLATION
+        let msg = "SPEC VIOLATION: No newline after stream keyword (should be CRLF or LF). \
+            PDF Spec: ISO 32000-1:2008, Section 7.3.8.1";
+        log::warn!("{}", msg);
+        crate::extractors::warnings::push_global_warning(crate::extractors::warnings::Warning {
+            category: crate::extractors::warnings::WarningCategory::SpecViolation,
+            page: None,
+            message: msg.to_string(),
+            spec_section: Some("7.3.8.1"),
+        });
+        input
+    }
+}
+// ── end pdf_manipulator patch ──
 
 /// Find the position of 'endstream' keyword in input.
 fn find_endstream(input: &[u8]) -> Option<usize> {

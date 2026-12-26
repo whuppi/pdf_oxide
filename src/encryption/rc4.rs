@@ -12,7 +12,9 @@
 /// Simple RC4 cipher implementation.
 ///
 /// RC4 is a stream cipher that generates a pseudorandom keystream based on the key.
-struct Rc4Cipher {
+// ── pdf_manipulator patch: stream bodies decrypt in pieces ──
+pub(crate) struct Rc4Cipher {
+    // ── end pdf_manipulator patch ──
     s: [u8; 256],
     i: u8,
     j: u8,
@@ -23,7 +25,9 @@ impl Rc4Cipher {
     /// Initialize RC4 cipher with a key.
     ///
     /// PDF Spec: RC4 key length is 5-16 bytes (40-128 bits)
-    fn new(key: &[u8]) -> Self {
+    // ── pdf_manipulator patch: stream bodies decrypt in pieces ──
+    pub(crate) fn new(key: &[u8]) -> Self {
+        // ── end pdf_manipulator patch ──
         let mut s = [0u8; 256];
         for (i, val) in s.iter_mut().enumerate() {
             *val = i as u8;
@@ -54,6 +58,15 @@ impl Rc4Cipher {
         }
     }
 }
+
+// ── pdf_manipulator patch: stream bodies decrypt in pieces ──
+#[cfg(legacy_crypto)]
+impl crate::crypto::StreamCipher for Rc4Cipher {
+    fn apply(&mut self, data: &mut [u8]) {
+        self.apply_keystream(data);
+    }
+}
+// ── end pdf_manipulator patch ──
 
 /// Pure RC4 cipher entry point.
 ///
@@ -92,29 +105,46 @@ pub fn rc4_crypt(key: &[u8], data: &[u8]) -> crate::Result<Vec<u8>> {
     crate::crypto::active()
         .symmetric()
         .rc4(key, data)
-        .map_err(|e| match &e {
-            crate::crypto::Error::AlgorithmNotPermitted { .. } => {
-                crate::Error::InvalidPdf(format!(
-                    "RC4 rejected by active CryptoProvider '{}': {}. \
-                     RC4 is required for PDF Standard Security R≤4. \
-                     Re-encrypt at R=6 (AES-256) or build pdf_oxide \
-                     without the 'fips' feature so the default \
-                     'rust-crypto' provider stays active.",
-                    crate::crypto::active().name(),
-                    e
-                ))
-            },
-            crate::crypto::Error::InvalidInput(s) => {
-                crate::Error::InvalidPdf(format!("RC4 invalid input: {s}"))
-            },
-            crate::crypto::Error::Backend(s) => {
-                crate::Error::InvalidPdf(format!("RC4 backend error: {s}"))
-            },
-            crate::crypto::Error::Verification(s) => {
-                crate::Error::InvalidPdf(format!("RC4 verification error: {s}"))
-            },
-        })
+        // ── pdf_manipulator patch: stream bodies decrypt in pieces ──
+        .map_err(refused)
+    // ── end pdf_manipulator patch ──
 }
+
+// ── pdf_manipulator patch: stream bodies decrypt in pieces ──
+/// [`rc4_crypt`] as a running keystream, for data that arrives in pieces.
+pub(crate) fn rc4_stream(key: &[u8]) -> crate::Result<Box<dyn crate::crypto::StreamCipher>> {
+    crate::crypto::active()
+        .symmetric()
+        .rc4_stream(key)
+        .map_err(refused)
+}
+
+/// What a provider that will not run RC4 is reported as.
+fn refused(e: crate::crypto::Error) -> crate::Error {
+    match &e {
+        crate::crypto::Error::AlgorithmNotPermitted { .. } => {
+            crate::Error::InvalidPdf(format!(
+                "RC4 rejected by active CryptoProvider '{}': {}. \
+                 RC4 is required for PDF Standard Security R≤4. \
+                 Re-encrypt at R=6 (AES-256) or build pdf_oxide \
+                 without the 'fips' feature so the default \
+                 'rust-crypto' provider stays active.",
+                crate::crypto::active().name(),
+                e
+            ))
+        },
+        crate::crypto::Error::InvalidInput(s) => {
+            crate::Error::InvalidPdf(format!("RC4 invalid input: {s}"))
+        },
+        crate::crypto::Error::Backend(s) => {
+            crate::Error::InvalidPdf(format!("RC4 backend error: {s}"))
+        },
+        crate::crypto::Error::Verification(s) => {
+            crate::Error::InvalidPdf(format!("RC4 verification error: {s}"))
+        },
+    }
+}
+// ── end pdf_manipulator patch ──
 
 #[cfg(all(test, legacy_crypto))]
 mod tests {

@@ -13,18 +13,25 @@ use std::io::Read;
 // ── end pdf_manipulator patch ──
 
 // ── pdf_manipulator patch: stream bodies are StreamBody ──
+pub use crate::extent::Extent;
+
 /// The data of a stream before its filters.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum StreamBody {
-    /// Held in memory, as it is stored.
+    /// Held in memory, and never enciphered: a stream made here, not one
+    /// loaded from a document.
     Inline(bytes::Bytes),
+    /// A window onto the document the stream was loaded from.
+    Extent(Extent),
 }
 
 impl StreamBody {
-    /// The stored length.
+    /// The stored length: the bytes held, or the window's length (for an
+    /// enciphered stream, the ciphertext's).
     pub fn len(&self) -> u64 {
         match self {
             StreamBody::Inline(bytes) => bytes.len() as u64,
+            StreamBody::Extent(extent) => extent.len(),
         }
     }
 
@@ -33,32 +40,86 @@ impl StreamBody {
         self.len() == 0
     }
 
-    /// The held bytes.
+    /// The held bytes, or `None` for an extent.
     pub fn inline(&self) -> Option<&bytes::Bytes> {
         match self {
             StreamBody::Inline(bytes) => Some(bytes),
+            StreamBody::Extent(_) => None,
         }
     }
 
-    /// The data with its filters still applied, read in pieces.
+    /// The data once deciphered, with its filters still applied, read in
+    /// pieces.
     pub fn raw_reader(&self) -> Result<Box<dyn Read + '_>> {
         match self {
             StreamBody::Inline(bytes) => Ok(Box::new(&bytes[..])),
+            StreamBody::Extent(extent) => Ok(extent.raw_reader()?),
         }
     }
 
-    /// The whole data with its filters still applied; a body held in memory
-    /// is shared, not copied.
+    /// The whole deciphered data with its filters still applied; a body held
+    /// in memory is shared, not copied.
     pub(crate) fn read_whole_shared(&self) -> Result<bytes::Bytes> {
         match self {
             StreamBody::Inline(bytes) => Ok(bytes.clone()),
+            StreamBody::Extent(extent) => read_window(extent.raw_reader()?, extent.len()),
         }
     }
 
-    /// The whole data in one buffer: the one named whole read of raw bytes.
-    pub fn read_whole_raw(&self) -> Result<Vec<u8>> {
+    /// The whole data as the document stores it, enciphered or not: for
+    /// comparing what two revisions hold, and for a caller that deciphers it
+    /// itself.
+    pub(crate) fn read_whole_stored(&self) -> Result<bytes::Bytes> {
         match self {
-            StreamBody::Inline(bytes) => Ok(bytes.to_vec()),
+            StreamBody::Inline(bytes) => Ok(bytes.clone()),
+            StreamBody::Extent(extent) => read_window(extent.stored_reader()?, extent.len()),
+        }
+    }
+
+    /// The same data read as it is stored, for a stream its producer left in
+    /// the clear in an encrypted document.
+    pub(crate) fn as_stored(&self) -> Self {
+        match self {
+            StreamBody::Inline(_) => self.clone(),
+            StreamBody::Extent(extent) => {
+                StreamBody::Extent(extent.under(crate::encryption::stream::Crypt::Clear))
+            },
+        }
+    }
+
+    /// The whole deciphered data in one buffer: the one named whole read of
+    /// raw bytes.
+    pub fn read_whole_raw(&self) -> Result<Vec<u8>> {
+        self.read_whole_shared().map(Vec::from)
+    }
+}
+
+/// Reads a window's reader to its end. Deciphered data is never longer than
+/// the stored data, so one allocation holds it; a refused one is an error.
+fn read_window(mut reader: Box<dyn Read>, len: u64) -> Result<bytes::Bytes> {
+    let refused = || Error::Decode(format!("could not allocate {len} bytes to hold a stream"));
+    let room = usize::try_from(len).map_err(|_| refused())?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(room).map_err(|_| refused())?;
+    reader
+        .read_to_end(&mut out)
+        .map_err(crate::encryption::stream::from_io)?;
+    Ok(out.into())
+}
+
+/// By the bytes as they are stored, whichever way each body has them.
+impl PartialEq for StreamBody {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (StreamBody::Inline(a), StreamBody::Inline(b)) => a == b,
+            (StreamBody::Extent(a), StreamBody::Extent(b)) => a == b,
+            (StreamBody::Inline(held), StreamBody::Extent(extent))
+            | (StreamBody::Extent(extent), StreamBody::Inline(held)) => {
+                extent.len() == held.len() as u64
+                    && extent
+                        .stored_reader()
+                        .is_ok_and(|stored| crate::extent::same_bytes(&held[..], stored))
+            },
         }
     }
 }
@@ -345,7 +406,12 @@ impl Object {
             },
             // ── pdf_manipulator patch: stream bodies are StreamBody ──
             Object::Stream { dict, body } => {
-                let data = body.read_whole_shared()?;
+                // A caller that deciphers takes the bytes as they are stored;
+                // otherwise the body deciphers itself.
+                let data = match decryption_fn {
+                    Some(_) => body.read_whole_stored()?,
+                    None => body.read_whole_shared()?,
+                };
             // ── end pdf_manipulator patch ──
                 // Step 1: Decrypt stream data BEFORE applying filters
                 // PDF Spec: Section 7.6.2 - Encryption must be applied before compression

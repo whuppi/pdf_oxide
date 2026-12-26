@@ -4,6 +4,9 @@ use crate::encryption::EncryptionHandler;
 use crate::error::{Error, Result};
 use crate::layout::TextSpan;
 use crate::object::{Object, ObjectRef};
+// ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
+use crate::object::StreamBody;
+// ── end pdf_manipulator patch ──
 use crate::parser::parse_object;
 use crate::parser_config::ParserOptions;
 use crate::pipeline::{
@@ -1295,7 +1298,9 @@ fn shared_by_page<T>(by_page: HashMap<u32, Vec<T>>) -> HashMap<u32, Arc<[T]>> {
 /// When a stream's first filter is `/Crypt` (§7.4.10), the crypt filter it
 /// names (its decode parameters' `/Name`, default `Identity`) and the
 /// stream dictionary with that filter and its parameters removed.
-fn split_crypt_filter(
+// ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
+pub(crate) fn split_crypt_filter(
+    // ── end pdf_manipulator patch ──
     dict: &HashMap<String, Object>,
     resolve: impl Fn(&Object) -> Option<Object>,
 ) -> Option<(String, HashMap<String, Object>)> {
@@ -1929,7 +1934,12 @@ pub struct PdfDocument {
     lazy_object_stream_decodes: Mutex<HashMap<u32, u8>>,
     /// Encryption handler (if PDF is encrypted).
     /// Wrapped in RefCell for interior mutability (lazy initialization from &self).
-    encryption_handler: Mutex<Option<EncryptionHandler>>,
+    // ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
+    /// Shared with the document's streams, which decipher themselves.
+    encryption_handler: Arc<Mutex<Option<EncryptionHandler>>>,
+    /// What a stream loaded from this document reads through.
+    stream_source: Arc<crate::extent::StreamSource>,
+    // ── end pdf_manipulator patch ──
     /// ObjectRef of the /Encrypt dictionary, cached so its strings are
     /// skipped during per-object string decryption. The entries in the
     /// encryption dict (/O, /U, /OE, /UE, /Perms, …) are key material used
@@ -4022,6 +4032,9 @@ impl PdfDocument {
         let mut reader = memory.reader();
         reader.seek(SeekFrom::Start(position))?;
         *self.reader.get_mut().unwrap_or_else(|p| p.into_inner()) = reader;
+        // ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
+        self.stream_source.move_to(memory.clone());
+        // ── end pdf_manipulator patch ──
         self.source = memory;
         Ok(())
     }
@@ -4197,6 +4210,11 @@ impl PdfDocument {
         // only has &self access which prevents initialization.
         // We now initialize eagerly to ensure the handler is ready when needed.
         let cache_budget = crate::cache::SharedByteBudget::new(DOCUMENT_CACHE_MAX_BYTES);
+        // ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
+        let encryption_handler = Arc::new(Mutex::new(None));
+        let stream_source =
+            crate::extent::StreamSource::new(source.clone(), Arc::clone(&encryption_handler));
+        // ── end pdf_manipulator patch ──
         let document = Self {
             reader: Mutex::new(reader),
             load_lock: Mutex::new(()),
@@ -4207,7 +4225,10 @@ impl PdfDocument {
             object_cache: Mutex::new(BoundedObjectCache::new(DEFAULT_OBJECT_CACHE_MAX_BYTES)),
             decoded_object_streams: Mutex::new(decoded_object_streams()),
             lazy_object_stream_decodes: Mutex::new(HashMap::new()),
-            encryption_handler: Mutex::new(None),
+            // ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
+            encryption_handler,
+            stream_source,
+            // ── end pdf_manipulator patch ──
             encrypt_dict_ref: Mutex::new(None),
             options: ParserOptions::default(),
             header_offset,
@@ -4783,7 +4804,10 @@ impl PdfDocument {
     pub(crate) fn decode_stream_with_encryption(
         &self,
         stream_obj: &Object,
-        obj_ref: ObjectRef,
+        // ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
+        // The stream knows which object it is.
+        _obj_ref: ObjectRef,
+        // ── end pdf_manipulator patch ──
     ) -> Result<Vec<u8>> {
         if matches!(stream_obj, Object::Null) {
             return Ok(Vec::new());
@@ -4801,87 +4825,37 @@ impl PdfDocument {
             },
             None => stream_obj,
         };
+        // ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
         // §7.4.10: a stream whose first filter is /Crypt names its own crypt
-        // filter. Algorithm 1 is not applied: the named filter decrypts it
-        // with the file key as is (Identity, the default, leaves it), and
-        // the remaining filters follow.
-        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        // filter; the remaining filters follow. Any other stream already
+        // knows which rule deciphers it.
         if let Object::Stream { dict, body } = stream_obj {
-        // ── end pdf_manipulator patch ──
-            if let Some((name, rest)) = split_crypt_filter(dict, |o| self.resolve_object(o).ok()) {
-                let decrypted = match self.encryption_handler.lock_or_recover().as_ref() {
-                    // ── pdf_manipulator patch: stream bodies are StreamBody ──
-                    Some(handler) => {
-                        handler.decrypt_with_crypt_filter(&name, &body.read_whole_shared()?)?
-                    },
-                    None if name == "Identity" => body.read_whole_raw()?,
-                    // ── end pdf_manipulator patch ──
-                    None => {
-                        return Err(Error::InvalidPdf(format!(
-                            "stream {} {} names the crypt filter /{name} in an unencrypted \
-                             document",
-                            obj_ref.id, obj_ref.gen
-                        )))
-                    },
-                };
-                return Object::Stream {
-                    dict: rest,
-                    // ── pdf_manipulator patch: stream bodies are StreamBody ──
-                    body: decrypted.into(),
-                    // ── end pdf_manipulator patch ──
-                }
-                .decode_stream_data();
+            if let Some((dict, body)) = self.under_named_crypt_filter(dict, body) {
+                return Object::Stream { dict, body }.decode_stream_data();
             }
         }
-
-        // ISO 32000-1:2008 §7.5.8.2: "The cross-reference stream shall not be
-        // encrypted". It is the only stream exempt; an object stream is
-        // encrypted as a whole (§7.5.7) and is decrypted like any other.
-        let is_unencrypted_stream_type = if let Object::Stream { dict, .. } = stream_obj {
-            dict.get("Type")
-                .and_then(|t| t.as_name())
-                .is_some_and(|name| name == "XRef")
-        } else {
-            false
-        };
-
-        // §7.6.5 Table 20: an embedded file stream is decrypted with the
-        // filter /EFF names, which may differ from /StmF's.
-        let is_embedded_file = matches!(stream_obj, Object::Stream { dict, .. }
-            if dict.get("Type").and_then(|t| t.as_name()) == Some("EmbeddedFile"));
-
-        let is_metadata = matches!(stream_obj, Object::Stream { dict, .. }
-            if dict.get("Type").and_then(|t| t.as_name()) == Some("Metadata"));
-
-        let handler_ref = self.encryption_handler.lock_or_recover();
-        if let Some(handler) = handler_ref.as_ref() {
-            // Table 20: with /EncryptMetadata false a metadata stream is in
-            // the clear (as qpdf and pdf.js read it); running it through the
-            // decryptor corrupts it.
-            if is_unencrypted_stream_type || (is_metadata && !handler.metadata_is_encrypted()) {
-                // Never encrypted, per §7.5.8.2
-                drop(handler_ref);
-                return stream_obj.decode_stream_data();
-            }
-            // Create decryption closure for this specific object
-            let decrypt_fn = |data: &[u8]| -> Result<Vec<u8>> {
-                if is_embedded_file {
-                    handler.decrypt_embedded_file(data, obj_ref.id, obj_ref.gen as u32)
-                } else {
-                    handler.decrypt_stream(data, obj_ref.id, obj_ref.gen as u32)
-                }
-            };
-            stream_obj.decode_stream_data_with_decryption(
-                Some(&decrypt_fn),
-                obj_ref.id,
-                obj_ref.gen as u32,
-            )
-        } else {
-            drop(handler_ref);
-            // No encryption, use regular decoding
-            stream_obj.decode_stream_data()
-        }
+        stream_obj.decode_stream_data()
     }
+
+    /// The stream without its `/Crypt` filter, its data deciphered by the
+    /// crypt filter that names (§7.4.10); `None` when `/Crypt` is not its
+    /// first filter. Indirect `/Filter` and `/DecodeParms` are resolved.
+    fn under_named_crypt_filter(
+        &self,
+        dict: &HashMap<String, Object>,
+        body: &StreamBody,
+    ) -> Option<(HashMap<String, Object>, StreamBody)> {
+        let (name, rest) = split_crypt_filter(dict, |o| self.resolve_object(o).ok())?;
+        let body = match body {
+            StreamBody::Extent(extent) => {
+                StreamBody::Extent(extent.under(crate::encryption::stream::Crypt::Named(name)))
+            },
+            // Data held in memory is not enciphered.
+            StreamBody::Inline(_) => body.clone(),
+        };
+        Some((rest, body))
+    }
+    // ── end pdf_manipulator patch ──
 
     /// A stream's data as stored in the file, decrypted but not decoded,
     /// with the dictionary its remaining filters are read from.
@@ -4913,29 +4887,13 @@ impl PdfDocument {
                 obj_ref.id, obj_ref.gen
             )));
         }
-        if let Some((name, rest)) = split_crypt_filter(&dict, |o| self.resolve_object(o).ok()) {
-            let decrypted = match self.encryption_handler.lock_or_recover().as_ref() {
-                // ── pdf_manipulator patch: stream bodies are StreamBody ──
-                Some(handler) => {
-                    handler.decrypt_with_crypt_filter(&name, &body.read_whole_shared()?)?
-                },
-                None if name == "Identity" => body.read_whole_raw()?,
-                // ── end pdf_manipulator patch ──
-                None => {
-                    return Err(Error::InvalidPdf(format!(
-                        "stream {} {} names the crypt filter /{name} in an unencrypted document",
-                        obj_ref.id, obj_ref.gen
-                    )))
-                },
-            };
-            return Ok((rest, decrypted));
-        }
-        // ── pdf_manipulator patch: stream bodies are StreamBody ──
-        match self.decrypt_stream_for_copy(Object::Stream { dict, body }, obj_ref)? {
-            Object::Stream { dict, body } => Ok((dict, body.read_whole_raw()?)),
+        // ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
+        let (dict, body) = self
+            .under_named_crypt_filter(&dict, &body)
+            .unwrap_or((dict, body));
+        let data = body.read_whole_raw()?;
+        Ok((dict, data))
         // ── end pdf_manipulator patch ──
-            _ => unreachable!("decrypt_stream_for_copy returns the stream it is given"),
-        }
     }
 
     /// Supply the data of streams kept in external files (Table 5 `/F`).
@@ -5024,56 +4982,23 @@ impl PdfDocument {
         obj: Object,
         obj_ref: ObjectRef,
     ) -> Result<Object> {
-        // ── pdf_manipulator patch: stream bodies are StreamBody ──
-        let Object::Stream { mut dict, body } = obj else {
-        // ── end pdf_manipulator patch ──
+        // ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
+        let Object::Stream { dict, body } = obj else {
             return Ok(obj);
         };
-        // The cross-reference stream is never encrypted (ISO 32000-1:2008
-        // §7.5.8.2) — the same exclusion as `decode_stream_with_encryption`
-        // above, and the only one.
-        let is_unencrypted_stream_type = dict
-            .get("Type")
-            .and_then(|t| t.as_name())
-            .is_some_and(|name| name == "XRef");
-        if is_unencrypted_stream_type {
-            // ── pdf_manipulator patch: stream bodies are StreamBody ──
-            return Ok(Object::Stream { dict, body });
-            // ── end pdf_manipulator patch ──
-        }
-        let handler_ref = self.encryption_handler.lock_or_recover();
-        let Some(handler) = handler_ref.as_ref() else {
-            drop(handler_ref);
-            // ── pdf_manipulator patch: stream bodies are StreamBody ──
-            return Ok(Object::Stream { dict, body });
-            // ── end pdf_manipulator patch ──
-        };
-        // Table 20: a clear metadata stream (/EncryptMetadata false) is
-        // copied as it is.
-        if dict.get("Type").and_then(|t| t.as_name()) == Some("Metadata")
-            && !handler.metadata_is_encrypted()
-        {
-            drop(handler_ref);
-            // ── pdf_manipulator patch: stream bodies are StreamBody ──
-            return Ok(Object::Stream { dict, body });
-            // ── end pdf_manipulator patch ──
-        }
-        // ── pdf_manipulator patch: stream bodies are StreamBody ──
-        let data = body.read_whole_shared()?;
+        // The body deciphers itself wherever it is read, so the copy is the
+        // object. It may not keep a /Crypt filter, whose name means nothing
+        // in another file, and data that has no key is refused here, not
+        // halfway through writing the output.
+        let (dict, body) = self
+            .under_named_crypt_filter(&dict, &body)
+            .unwrap_or((dict, body));
+        body.raw_reader().map_err(|e| {
+            log::debug!("stream {} {} cannot be copied: {e}", obj_ref.id, obj_ref.gen);
+            e
+        })?;
+        Ok(Object::Stream { dict, body })
         // ── end pdf_manipulator patch ──
-        let decrypted = if dict.get("Type").and_then(|t| t.as_name()) == Some("EmbeddedFile") {
-            handler.decrypt_embedded_file(&data, obj_ref.id, obj_ref.gen as u32)?
-        } else {
-            handler.decrypt_stream(&data, obj_ref.id, obj_ref.gen as u32)?
-        };
-        drop(handler_ref);
-        dict.insert("Length".to_string(), Object::Integer(decrypted.len() as i64));
-        Ok(Object::Stream {
-            dict,
-            // ── pdf_manipulator patch: stream bodies are StreamBody ──
-            body: decrypted.into(),
-            // ── end pdf_manipulator patch ──
-        })
     }
 
     /// Open a file with a configuration.
@@ -8727,6 +8652,11 @@ impl PdfDocument {
         // Check if there's content after "obj" on the same line
         // Some PDFs have "N G obj\n<<..." while others have "N G obj<<..." on one line
         let mut data = Vec::new();
+        // ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
+        // `data` is a run of the file; this is where it starts, so a place in
+        // it is a place in the file.
+        let mut data_from = body_offset;
+        // ── end pdf_manipulator patch ──
 
         // Anything after the keyword on its line is the start of the value:
         // `body_at` is the byte just past `obj`, on whichever header line
@@ -8749,6 +8679,9 @@ impl PdfDocument {
             if content_start < header_bytes.len() && header_bytes[content_start] != b'\n' {
                 // There's content on the same line after "obj" - include it
                 data.extend_from_slice(&header_bytes[content_start..]);
+                // ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
+                data_from = offset + content_start as u64;
+                // ── end pdf_manipulator patch ──
                 log::debug!(
                     "Object {} has content after 'obj' on header line ({} bytes)",
                     obj_ref.id,
@@ -8765,7 +8698,9 @@ impl PdfDocument {
         // with the reader released), and the scan resumes after it. A
         // `/Length` that is absent or does not fit the file leaves the data
         // to the scan, as before.
-        let mut exact_stream_data: Option<Vec<u8>> = None;
+        // ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
+        let mut exact: Option<Object> = None;
+        // ── end pdf_manipulator patch ──
         // The keyword may close the header line itself (`1 0 obj << … >> stream`).
         let data_at = if ends_with_stream_keyword(&data) {
             Some(body_offset)
@@ -8773,16 +8708,19 @@ impl PdfDocument {
             self.read_object_lines(obj_ref, body_offset, &mut data, true)?
         };
         if let Some(data_at) = data_at {
-            let resume_at = match self.read_stream_data_by_length(&data, data_at) {
-                Some(bytes) => {
-                    data.extend_from_slice(&bytes);
-                    let end = data_at + bytes.len() as u64;
-                    exact_stream_data = Some(bytes);
-                    end
+            // ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
+            let resume_at = match self.locate_stream_by_length(&data, data_at) {
+                Some((dict, len)) => {
+                    exact = Some(self.loaded_stream(obj_ref, dict, data_at, len));
+                    data_at + len
                 },
                 None => data_at,
             };
-            self.read_object_lines(obj_ref, resume_at, &mut data, false)?;
+            // What follows located data is read for its `endobj` alone.
+            let mut after = Vec::new();
+            let rest = if exact.is_some() { &mut after } else { &mut data };
+            self.read_object_lines(obj_ref, resume_at, rest, false)?;
+            // ── end pdf_manipulator patch ──
         }
 
         // Parse the object data
@@ -8795,8 +8733,20 @@ impl PdfDocument {
 
         // Corrupted objects degrade to Null so extraction can continue on
         // partial PDFs rather than aborting.
-        let mut obj = match parse_object(&data) {
-            Ok((_, parsed_obj)) => parsed_obj,
+        // ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
+        let parsed = match exact {
+            Some(stream) => Ok(stream),
+            None => crate::parser::parse_object_located(&data).map(|(_, found)| match found {
+                crate::parser::Located::Object(object) => object,
+                crate::parser::Located::Stream(dict, at) => {
+                    let start = data_from + at.start as u64;
+                    self.loaded_stream(obj_ref, dict, start, at.len() as u64)
+                },
+            }),
+        };
+        let mut obj = match parsed {
+            Ok(parsed_obj) => parsed_obj,
+            // ── end pdf_manipulator patch ──
             Err(e) => {
                 let error_kind = match &e {
                     nom::Err::Incomplete(_) => "Incomplete data",
@@ -8846,22 +8796,10 @@ impl PdfDocument {
                 Object::Null
             },
         };
-        // The stream parser reads an indirect `/Length` as absent and scans
-        // for `endstream`; the bytes read by the resolved `/Length` are the
-        // data.
-        if let (
-            // ── pdf_manipulator patch: stream bodies are StreamBody ──
-            Object::Stream { body, .. },
-            // ── end pdf_manipulator patch ──
-            Some(exact),
-        ) = (&mut obj, exact_stream_data)
-        {
-            // ── pdf_manipulator patch: stream bodies are StreamBody ──
-            if body.len() != exact.len() as u64 {
-                *body = exact.into();
-            // ── end pdf_manipulator patch ──
-            }
-        }
+        // ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
+        // An indirect `/Length` is followed before the data is located, so the
+        // stream needs no second look here.
+        // ── end pdf_manipulator patch ──
 
         // Decrypt string values inside this uncompressed object before
         // caching. Skip the /Encrypt dict (its entries are key material)
@@ -9001,40 +8939,70 @@ impl PdfDocument {
         }
     }
 
-    /// The data of the stream whose dictionary and `stream` keyword are
-    /// `head`, read as the `/Length` bytes from `data_at` (§7.3.8.1).
+    // ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
+    /// The stream object whose data is the `len` bytes at `start`.
+    fn loaded_stream(
+        &self,
+        obj_ref: ObjectRef,
+        dict: HashMap<String, Object>,
+        start: u64,
+        len: u64,
+    ) -> Object {
+        let crypt = crate::encryption::stream::Crypt::of(&dict);
+        let source = Arc::clone(&self.stream_source);
+        Object::Stream {
+            dict,
+            body: StreamBody::Extent(crate::object::Extent::new(source, start, len, obj_ref, crypt)),
+        }
+    }
+
+    /// The dictionary of the stream whose dictionary and `stream` keyword are
+    /// `head`, and the length of its data, which starts at `data_at`
+    /// (§7.3.8.1). The data itself is not read.
     ///
     /// `None` when the dictionary does not parse, has no usable `/Length`
     /// (resolving an indirect one), names more bytes than the file holds, or
     /// is not followed by the `endstream` keyword — Table 5 defines the
     /// length as the bytes up to that keyword, so anything else there means
     /// the length is wrong. The caller then scans for `endstream`.
-    fn read_stream_data_by_length(&self, head: &[u8], data_at: u64) -> Option<Vec<u8>> {
+    fn locate_stream_by_length(
+        &self,
+        head: &[u8],
+        data_at: u64,
+    ) -> Option<(HashMap<String, Object>, u64)> {
         let keyword = head.len() - head.iter().rev().position(|b| !b.is_ascii_whitespace())?;
         let dict_bytes = head[..keyword].strip_suffix(b"stream")?;
-        let (_, dict) = parse_object(dict_bytes).ok()?;
-        let length = match dict.as_dict()?.get("Length")? {
+        let Ok((_, Object::Dictionary(dict))) = parse_object(dict_bytes) else {
+            return None;
+        };
+        let length = match dict.get("Length")? {
             Object::Reference(r) => self.load_object(*r).ok()?.as_integer()?,
             other => other.as_integer()?,
         };
         let length = u64::try_from(length).ok()?;
-        let mut reader = self.reader.lock_or_recover();
-        let file_len = reader.seek(SeekFrom::End(0)).ok()?;
-        if data_at.checked_add(length)? > file_len {
+        let end = data_at.checked_add(length)?;
+        if end > self.source.len() {
             return None;
         }
-        reader.seek(SeekFrom::Start(data_at)).ok()?;
-        let mut bytes = vec![0u8; usize::try_from(length).ok()?];
-        reader.read_exact(&mut bytes).ok()?;
         // At most an end-of-line (and stray white space) separates the data
         // from `endstream`.
         let mut tail = Vec::with_capacity(32);
-        (&mut *reader).take(32).read_to_end(&mut tail).ok()?;
-        let keyword = tail
+        {
+            let mut reader = self.reader.lock_or_recover();
+            reader.seek(SeekFrom::Start(end)).ok()?;
+            (&mut *reader).take(32).read_to_end(&mut tail).ok()?;
+        }
+        let at = tail
             .iter()
             .position(|&b| !crate::lexer::is_pdf_whitespace(b))?;
-        tail[keyword..].starts_with(b"endstream").then_some(bytes)
+        if !tail[at..].starts_with(b"endstream") {
+            return None;
+        }
+        // For the report on an end of line the keyword may not have.
+        crate::parser::after_stream_keyword(&head[keyword..]);
+        Some((dict, length))
     }
+    // ── end pdf_manipulator patch ──
 
     /// Parse an object stream, decrypting it first when the document is
     /// encrypted. Both `load_compressed_object` and the recovery sweep read
@@ -9071,33 +9039,27 @@ impl PdfDocument {
     ) -> Result<HashMap<u32, Object>> {
         use crate::objstm::parse_object_stream_with_decryption;
 
-        let handler_ref = self.encryption_handler.lock_or_recover();
-        let objects_map = match handler_ref.as_ref() {
-            Some(handler) => {
-                let decrypt_fn = |data: &[u8]| -> Result<Vec<u8>> {
-                    handler.decrypt_stream(data, stream_obj_num, 0)
-                };
-                match parse_object_stream_with_decryption(
-                    stream_obj,
-                    Some(&decrypt_fn),
-                    stream_obj_num,
-                    0,
-                ) {
-                    Ok(map) if !map.is_empty() => map,
-                    decrypted => {
-                        // No key yet, a stream the producer left in clear text,
-                        // or a decryption that recovered nothing.
-                        match parse_object_stream_with_decryption(stream_obj, None, 0, 0) {
-                            Ok(map) if !map.is_empty() => map,
-                            clear => decrypted.or(clear)?,
-                        }
-                    },
+        // ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
+        let deciphered = parse_object_stream_with_decryption(stream_obj, None, stream_obj_num, 0);
+        let clear = match (&deciphered, stream_obj) {
+            (Ok(map), _) if !map.is_empty() => return deciphered,
+            (_, Object::Stream { dict, body })
+                if self.encryption_handler.lock_or_recover().is_some() =>
+            {
+                Object::Stream {
+                    dict: dict.clone(),
+                    body: body.as_stored(),
                 }
             },
-            None => parse_object_stream_with_decryption(stream_obj, None, 0, 0)?,
+            _ => return deciphered,
         };
-        drop(handler_ref);
-        Ok(objects_map)
+        // No key yet, a stream the producer left in clear text, or a
+        // decryption that recovered nothing.
+        match parse_object_stream_with_decryption(&clear, None, stream_obj_num, 0) {
+            Ok(map) if !map.is_empty() => Ok(map),
+            clear => deciphered.or(clear),
+        }
+        // ── end pdf_manipulator patch ──
     }
 
     /// Load a compressed object from an object stream (Type 2 xref entry).

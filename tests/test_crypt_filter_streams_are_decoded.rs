@@ -9,7 +9,9 @@
 #![cfg(legacy_crypto)]
 
 use pdf_oxide::encryption::{compute_encryption_key, Algorithm, EncryptDictBuilder};
-use pdf_oxide::object::Object;
+// ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
+use pdf_oxide::object::{Object, ObjectRef};
+// ── end pdf_manipulator patch ──
 use pdf_oxide::writer::ObjectSerializer;
 use pdf_oxide::PdfDocument;
 use std::collections::HashMap;
@@ -126,3 +128,27 @@ fn test_identity_and_named_crypt_filters_decode() {
     assert!(text.contains("Identity text"), "the Identity crypt filter failed: {text:?}");
     assert!(text.contains("Named text"), "the named crypt filter failed: {text:?}");
 }
+
+// ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
+/// A copy in a file with no `/CF` can keep neither the ciphertext nor the
+/// filter's name: the stream is written deciphered, without its `/Crypt`.
+#[test]
+fn test_streams_under_crypt_filters_are_copied_in_the_clear() {
+    let doc = PdfDocument::from_bytes(pdf()).unwrap();
+    let saved = pdf_oxide::editor::DocumentEditor::from_document(doc)
+        .unwrap()
+        .save_to_bytes()
+        .unwrap();
+    let copy = PdfDocument::from_bytes(saved).unwrap();
+    assert!(!copy.is_encrypted(), "no encryption was asked for");
+    for id in copy.all_object_ids() {
+        if let Ok(Object::Stream { dict, .. }) = copy.load_object(ObjectRef::new(id, 0)) {
+            let filter = format!("{:?}", dict.get("Filter"));
+            assert!(!filter.contains("Crypt"), "object {id} still names a crypt filter: {filter}");
+        }
+    }
+    let text = copy.extract_text(0).unwrap();
+    assert!(text.contains("Identity text"), "{text:?}");
+    assert!(text.contains("Named text"), "{text:?}");
+}
+// ── end pdf_manipulator patch ──

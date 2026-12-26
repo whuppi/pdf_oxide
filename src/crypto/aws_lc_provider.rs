@@ -263,6 +263,16 @@ impl SymmetricCipher for AwsLcSymmetric {
              documents with R=6 (AES-256) under a non-FIPS provider before opening",
         ))
     }
+
+    // ── pdf_manipulator patch: stream bodies decrypt in pieces ──
+    fn rc4_stream(&self, _key: &[u8]) -> Result<Box<dyn super::provider::StreamCipher>> {
+        Err(not_permitted(
+            AlgorithmKind::SymmetricCipher,
+            "RC4",
+            "FIPS 140-3 forbids RC4",
+        ))
+    }
+    // ── end pdf_manipulator patch ──
 }
 
 // ---------------------------------------------------------------------------
