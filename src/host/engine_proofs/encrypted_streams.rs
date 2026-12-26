@@ -73,6 +73,56 @@ impl<R: Read> Read for Pieces<R> {
     }
 }
 
+/// `file` with an empty update whose trailer, on its own line, writes `/ID` as
+/// literal strings of the raw bytes, as other writers do.
+fn with_a_literal_id(file: Vec<u8>) -> Vec<u8> {
+    let doc = PdfDocument::from_bytes(file.clone()).unwrap();
+    let trailer = doc.trailer().as_dict().unwrap().clone();
+    let number = |key: &str| trailer[key].as_reference().unwrap().id;
+    let mut id = vec![b'('];
+    for &byte in trailer["ID"].as_array().unwrap()[0].as_string().unwrap() {
+        match byte {
+            b'\r' => id.extend_from_slice(b"\\r"),
+            b'(' | b')' | b'\\' => id.extend_from_slice(&[b'\\', byte]),
+            _ => id.push(byte),
+        }
+    }
+    id.push(b')');
+    let previous: usize = String::from_utf8_lossy(&file)
+        .rsplit("startxref")
+        .next()
+        .and_then(|tail| tail.split_whitespace().next()?.parse().ok())
+        .unwrap();
+
+    let mut out = file;
+    let at = out.len();
+    out.extend_from_slice(b"xref\n0 1\n0000000000 65535 f \ntrailer\n");
+    out.extend_from_slice(
+        format!(
+            "<< /Size {} /Root {} 0 R /Encrypt {} 0 R /Prev {previous} /ID [",
+            trailer["Size"].as_integer().unwrap(),
+            number("Root"),
+            number("Encrypt"),
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(&id);
+    out.extend_from_slice(&id);
+    out.extend_from_slice(format!("] >>\nstartxref\n{at}\n%%EOF\n").as_bytes());
+    out
+}
+
+/// No Dart battery sees it: the package writes its `/ID` as hex strings, and
+/// the failure needs one of raw bytes.
+#[test]
+fn an_update_trailer_keeps_the_bytes_of_its_id() {
+    for algorithm in ALGORITHMS {
+        let updated = with_a_literal_id(encrypted(plain_source(), algorithm));
+        let doc = PdfDocument::from_bytes(updated).unwrap();
+        assert!(doc.authenticate(b"user").unwrap(), "{algorithm:?}");
+    }
+}
+
 /// No Dart battery sees it: it opens each algorithm's file and reads each stream back by object number, and the RC4 or AES key is derived per object inside the engine.
 #[test]
 fn every_algorithm_decrypts_every_stream_and_an_extent_made_before_the_password_reads_after_it() {

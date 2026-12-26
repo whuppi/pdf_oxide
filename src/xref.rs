@@ -750,29 +750,30 @@ fn parse_traditional_xref<R: Read + Seek>(reader: &mut R, offset: u64) -> Result
     // ── pdf_manipulator patch: file-level scans run in bounded windows ──
     // The lines are taken while they can still be the dictionary: up to the
     // line that completes it, or to the word that ends the section.
-    let mut remaining_text = String::new();
+    // Bytes, not text: a literal string such as /ID holds any byte.
+    let mut remaining_text: Vec<u8> = Vec::new();
     let mut trailer_set = false;
-    for line in lines.by_ref() {
-        let word = line.trim_start();
-        if word.starts_with("startxref") || word.starts_with("%%EOF") {
+    while let Some(line) = lines.next_bytes() {
+        let word = line.trim_ascii_start();
+        if word.starts_with(b"startxref") || word.starts_with(b"%%EOF") {
             break;
         }
         if !remaining_text.is_empty() {
-            remaining_text.push('\n');
+            remaining_text.push(b'\n');
         }
-        remaining_text.push_str(&line);
-        let trimmed = remaining_text.trim();
+        remaining_text.extend_from_slice(&line);
+        let trimmed = remaining_text.trim_ascii();
         if trimmed.is_empty() {
             continue;
         }
         // The trailer dict should start with "<<" after optional whitespace
-        if !trimmed.starts_with("<<") {
+        if !trimmed.starts_with(b"<<") {
             break;
         }
         // A dictionary the text ends in the middle of parses as the entries
         // so far, with nothing left over; one that is closed leaves the line
         // ending after it. The line ending tells them apart.
-        let mut closed = trimmed.as_bytes().to_vec();
+        let mut closed = trimmed.to_vec();
         closed.push(b'\n');
         if let Ok((rest, trailer_obj)) = parse_object(&closed) {
             if !rest.is_empty() {
@@ -786,9 +787,9 @@ fn parse_traditional_xref<R: Read + Seek>(reader: &mut R, offset: u64) -> Result
     }
     if !trailer_set {
         // The section ended inside the dictionary: the entries read are all it has.
-        let trimmed = remaining_text.trim();
-        if trimmed.starts_with("<<") {
-            if let Ok((_, trailer_obj)) = parse_object(trimmed.as_bytes()) {
+        let trimmed = remaining_text.trim_ascii();
+        if trimmed.starts_with(b"<<") {
+            if let Ok((_, trailer_obj)) = parse_object(trimmed) {
                 if let Some(dict) = trailer_obj.as_dict() {
                     xref.set_trailer(dict.clone());
                 }

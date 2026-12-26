@@ -270,6 +270,31 @@ impl<R: Read> Lines<R> {
     }
 }
 
+impl<R: Read> Lines<R> {
+    /// The next line's bytes as they are, for a reader of binary strings.
+    pub(crate) fn next_bytes(&mut self) -> Option<Vec<u8>> {
+        if let Some(line) = self.pushed.take() {
+            return Some(line.into_bytes());
+        }
+        let mut line: Vec<u8> = Vec::new();
+        while let Some(byte) = self.peek() {
+            self.at += 1;
+            match byte {
+                b'\n' => return Some(line),
+                b'\r' => {
+                    if self.peek() == Some(b'\n') {
+                        self.at += 1;
+                    }
+                    return Some(line);
+                },
+                other => line.push(other),
+            }
+        }
+        // A last line with no line ending.
+        (!line.is_empty()).then_some(line)
+    }
+}
+
 impl<R: Read> Iterator for Lines<R> {
     type Item = String;
 
@@ -277,22 +302,7 @@ impl<R: Read> Iterator for Lines<R> {
         if let Some(line) = self.pushed.take() {
             return Some(line);
         }
-        let mut line: Vec<u8> = Vec::new();
-        while let Some(byte) = self.peek() {
-            self.at += 1;
-            match byte {
-                b'\n' => return Some(String::from_utf8_lossy(&line).into_owned()),
-                b'\r' => {
-                    if self.peek() == Some(b'\n') {
-                        self.at += 1;
-                    }
-                    return Some(String::from_utf8_lossy(&line).into_owned());
-                },
-                other => line.push(other),
-            }
-        }
-        // A last line with no line ending.
-        (!line.is_empty()).then(|| String::from_utf8_lossy(&line).into_owned())
+        self.next_bytes().map(|line| String::from_utf8_lossy(&line).into_owned())
     }
 }
 
