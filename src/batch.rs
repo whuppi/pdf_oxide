@@ -24,6 +24,7 @@
 //! }
 //! ```
 
+use crate::erased_sort::SortErased as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -148,7 +149,7 @@ impl BatchProcessor {
         }
 
         // Sort for deterministic order
-        pdf_paths.sort();
+        pdf_paths.sort_erased();
 
         let path_refs: Vec<&Path> = pdf_paths.iter().map(|p| p.as_path()).collect();
         Ok(self.extract_text_from_files(&path_refs))
@@ -237,6 +238,7 @@ impl BatchSummary {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     #[test]

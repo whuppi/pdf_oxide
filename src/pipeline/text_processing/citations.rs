@@ -3,6 +3,7 @@
 //! This module detects common citation formats in text and preserves their integrity
 //! to prevent corruption or fragmentation during text processing.
 
+use crate::erased_sort::SortErased as _;
 use regex::Regex;
 use std::sync::OnceLock;
 
@@ -56,7 +57,7 @@ impl CitationDetector {
         citations.extend(self.detect_combined_citations(text));
 
         // Sort by position for consistent ordering
-        citations.sort_by_key(|c| c.position);
+        citations.sort_by_key_erased(|c| c.position);
 
         // Remove duplicates (same position)
         citations.dedup_by_key(|c| c.position);
@@ -255,6 +256,7 @@ fn get_combined_regex() -> Option<&'static Regex> {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     #[test]

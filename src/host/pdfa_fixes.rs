@@ -9,6 +9,7 @@
 //! form and a catalog that asks for rendering are not fixed: each is a reason
 //! the file cannot be marked as PDF/A.
 
+use crate::erased_sort::SortErased as _;
 use std::collections::{HashMap, HashSet};
 
 use crate::cancel::CancelCheck;
@@ -156,7 +157,7 @@ fn trimmed_appearance(editor: &mut DocumentEditor, annotation: &mut Dictionary) 
         return None;
     }
     let mut removed: Vec<String> = dictionary.keys().filter(|key| *key != "N").cloned().collect();
-    removed.sort();
+    removed.sort_erased();
     dictionary.retain(|key, _| key == "N");
     match appearance {
         Object::Reference(r) => editor.insert_modified(r.id, Object::Dictionary(dictionary)),

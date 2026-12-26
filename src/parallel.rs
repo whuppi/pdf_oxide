@@ -28,6 +28,7 @@
 //! }
 //! ```
 
+use crate::erased_sort::SortErased as _;
 use std::path::Path;
 
 use rayon::prelude::*;
@@ -102,7 +103,7 @@ impl ParallelExtractor {
 
         // Flatten and sort by page index to guarantee order
         let mut all_results: Vec<(usize, String)> = batch_results?.into_iter().flatten().collect();
-        all_results.sort_unstable_by_key(|(idx, _)| *idx);
+        all_results.sort_by_key_erased(|(idx, _)| *idx);
         Ok(all_results.into_iter().map(|(_, text)| text).collect())
     }
 
@@ -159,7 +160,7 @@ impl ParallelExtractor {
             .collect();
 
         let mut all_results: Vec<(usize, String)> = batch_results?.into_iter().flatten().collect();
-        all_results.sort_unstable_by_key(|(idx, _)| *idx);
+        all_results.sort_by_key_erased(|(idx, _)| *idx);
         Ok(all_results.into_iter().map(|(_, md)| md).collect())
     }
 
@@ -211,6 +212,7 @@ pub fn extract_all_markdown_parallel(
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
     use std::path::PathBuf;
 

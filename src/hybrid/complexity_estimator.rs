@@ -4,6 +4,7 @@
 //! which is used to decide whether to use classical algorithms (fast)
 //! or ML models (accurate but slower).
 
+use crate::erased_sort::SortErased as _;
 use crate::layout::text_block::TextBlock;
 
 /// Page complexity classification.
@@ -156,7 +157,7 @@ impl ComplexityEstimator {
 
         // Collect and sort X positions
         let mut x_positions: Vec<f32> = blocks.iter().map(|b| b.bbox.x).collect();
-        x_positions.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+        x_positions.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
 
         // Count gaps larger than 20% of page width as column separators
         let mut columns = 1;
@@ -174,7 +175,7 @@ impl ComplexityEstimator {
     /// Count unique fonts in blocks.
     fn count_unique_fonts(blocks: &[TextBlock]) -> usize {
         let mut fonts: Vec<&str> = blocks.iter().map(|b| b.dominant_font.as_str()).collect();
-        fonts.sort_unstable();
+        fonts.sort_erased();
         fonts.dedup();
         fonts.len()
     }
@@ -240,6 +241,7 @@ impl ComplexityEstimator {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
     use crate::geometry::Rect;
     use crate::layout::text_block::{Color, FontWeight, TextBlock, TextChar};

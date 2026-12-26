@@ -24,6 +24,7 @@
 //! drives the region roles automatically; untagged PDFs fall back to the
 //! geometric/heuristic signals.
 
+use crate::erased_sort::SortErased as _;
 use crate::extractors::text::{ArtifactType, PaginationSubtype};
 use crate::geometry::Rect;
 use crate::layout::TextSpan;
@@ -231,7 +232,7 @@ fn detect_gutter_x(body: &[&TextSpan], page_width: f32) -> Option<f32> {
     if boxes.len() < 4 {
         return None;
     }
-    boxes.sort_by(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
+    boxes.sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
 
     // Sweep-merge the extents left-to-right; the widest forward jump between the
     // running right edge and the next span's left edge is the widest empty
@@ -456,6 +457,7 @@ pub(crate) fn build_structured_page_full(
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     fn span(text: &str, x: f32, y: f32, w: f32) -> TextSpan {

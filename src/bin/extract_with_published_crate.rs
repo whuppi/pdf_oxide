@@ -13,6 +13,7 @@
 //! Note: This binary requires the published crate dependency to be configured
 //! in Cargo.toml. See README.md for setup instructions.
 
+use crate::erased_sort::SortErased as _;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -89,7 +90,7 @@ fn discover_pdfs(base_dir: &Path) -> Vec<(PathBuf, String)> {
     }
 
     walk_dir(base_dir, &mut pdfs);
-    pdfs.sort();
+    pdfs.sort_erased();
     pdfs
 }
 

@@ -1,5 +1,6 @@
 //! Column-aware geometric reading order strategy.
 
+use crate::erased_sort::SortErased as _;
 use crate::error::Result;
 use crate::layout::TextSpan;
 use crate::pipeline::{OrderedTextSpan, ReadingOrderInfo};
@@ -54,7 +55,7 @@ impl GeometricStrategy {
 
         // Collect all X coordinates (left edges)
         let mut x_coords: Vec<f32> = spans.iter().map(|s| s.bbox.x).collect();
-        x_coords.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+        x_coords.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
         x_coords.dedup();
 
         if x_coords.len() < 2 {
@@ -87,7 +88,7 @@ impl GeometricStrategy {
 
         // Collect all X coordinates (left edges) - same as detect_columns
         let mut x_coords: Vec<f32> = spans.iter().map(|s| s.bbox.x).collect();
-        x_coords.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+        x_coords.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
         x_coords.dedup();
 
         if x_coords.len() < 2 {
@@ -114,7 +115,7 @@ impl GeometricStrategy {
         }
 
         // Sort gaps to find percentiles
-        gaps.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+        gaps.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
 
         // Use the 25th percentile as "typical" word spacing
         // This is more robust than median for documents with varying layouts
@@ -170,7 +171,7 @@ fn is_likely_columnar(spans: &[TextSpan]) -> bool {
     // Median char width estimate — font_size × 0.5 is a rough but stable
     // proxy across most Latin fonts (lowercase x-height ≈ 0.5 em).
     let mut sizes: Vec<f32> = spans.iter().map(|s| s.font_size).collect();
-    sizes.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+    sizes.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
     let median_size = sizes[sizes.len() / 2];
     let gutter_min = (median_size * 0.5) * 4.0;
 
@@ -179,7 +180,7 @@ fn is_likely_columnar(spans: &[TextSpan]) -> bool {
         .iter()
         .map(|s| (s.bbox.x, s.bbox.x + s.bbox.width))
         .collect();
-    intervals.sort_by(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
+    intervals.sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
 
     let mut merged: Vec<(f32, f32)> = Vec::new();
     for (start, end) in intervals {
@@ -283,7 +284,7 @@ impl ReadingOrderStrategy for GeometricStrategy {
             let row_baseline = crate::utils::snap_baselines_to_rows(&spans, &sorted);
             let row_of: std::collections::HashMap<usize, f32> =
                 sorted.iter().copied().zip(row_baseline).collect();
-            sorted.sort_by(|&a, &b| {
+            sorted.sort_by_erased(|&a, &b| {
                 crate::utils::row_band_then_x_axis(
                     spans[a].rotation_degrees,
                     row_of[&a],
@@ -358,6 +359,7 @@ impl ReadingOrderStrategy for GeometricStrategy {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
     use crate::geometry::Rect;
     use crate::layout::{Color, FontWeight};

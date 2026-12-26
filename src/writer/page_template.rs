@@ -13,6 +13,7 @@
 //!     .footer(Artifact::right("{page} of {pages}"));
 //! ```
 
+use crate::erased_sort::SortErased as _;
 use super::font_manager::FontWeight;
 
 /// Placeholder tokens that can be used in headers and footers.
@@ -66,7 +67,7 @@ impl Placeholder {
         }
 
         // Sort by position
-        placeholders.sort_by_key(|(pos, _)| *pos);
+        placeholders.sort_by_key_erased(|(pos, _)| *pos);
         placeholders
     }
 }
@@ -497,6 +498,7 @@ impl PageNumberFormat {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     #[test]

@@ -19,6 +19,7 @@
 //!     .build();
 //! ```
 
+use crate::erased_sort::SortErased as _;
 use crate::layout::Color;
 use crate::object::Object;
 use std::collections::HashMap;
@@ -207,7 +208,7 @@ impl LinearGradientBuilder {
     fn build_function(&self) -> (Object, Option<Object>) {
         // Sort stops by position
         let mut stops = self.stops.clone();
-        stops.sort_by(|a, b| crate::utils::safe_float_cmp(a.position, b.position));
+        stops.sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.position, b.position));
 
         // If no stops, use black to white
         if stops.is_empty() {
@@ -498,6 +499,7 @@ impl GradientPresets {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     #[test]

@@ -10,6 +10,7 @@
 //! `AF` array of the catalog, a page, an annotation or a form XObject lists its
 //! file specification as an object of its own.
 
+use crate::erased_sort::SortErased as _;
 use std::collections::{HashMap, HashSet};
 
 use crate::cancel::CancelCheck;
@@ -154,7 +155,7 @@ impl Scan<'_> {
             return;
         };
         let mut names: Vec<&String> = xobjects.keys().collect();
-        names.sort();
+        names.sort_erased();
         for name in names {
             self.form(&xobjects[name], depth + 1);
         }

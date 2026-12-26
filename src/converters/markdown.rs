@@ -6,6 +6,7 @@
 //! - Image embedding
 //! - Reading order determination
 
+use crate::erased_sort::SortErased as _;
 use crate::converters::text_post_processor::TextPostProcessor;
 use crate::converters::whitespace::cleanup_markdown;
 use crate::converters::{BoldMarkerBehavior, ConversionOptions, ReadingOrderMode};
@@ -785,7 +786,7 @@ impl MarkdownConverter {
         match mode {
             ReadingOrderMode::TopToBottomLeftToRight => {
                 // Sort by Y (top to bottom), then by X (left to right)
-                indices.sort_by(|&a, &b| {
+                indices.sort_by_erased(|&a, &b| {
                     let block_a = &blocks[a];
                     let block_b = &blocks[b];
 
@@ -863,7 +864,7 @@ impl MarkdownConverter {
         // Sort each MCID's block list by spatial position
         for indices in mcid_to_blocks.values_mut() {
             if indices.len() > 1 {
-                indices.sort_by(|&a, &b| {
+                indices.sort_by_erased(|&a, &b| {
                     let block_a = &blocks[a];
                     let block_b = &blocks[b];
                     let y_cmp = crate::utils::safe_float_cmp(block_b.bbox.y, block_a.bbox.y);
@@ -972,7 +973,7 @@ impl MarkdownConverter {
         }
 
         let mut font_sizes: Vec<f32> = chars.iter().map(|c| c.font_size).collect();
-        font_sizes.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+        font_sizes.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
 
         let mid = font_sizes.len() / 2;
         if font_sizes.len().is_multiple_of(2) {
@@ -1291,6 +1292,7 @@ fn render_table_row(row: &TableRow) -> String {
 #[cfg(test)]
 #[allow(deprecated)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
     use crate::geometry::Rect;
     use crate::layout::bold_validation::ValidatorError;
@@ -1544,7 +1546,7 @@ mod tests {
         assert_eq!(indices.len(), 4);
         // Verify all indices are present (XY-Cut returns them)
         let mut sorted_indices = indices.clone();
-        sorted_indices.sort();
+        sorted_indices.sort_erased();
         assert_eq!(sorted_indices, vec![0, 1, 2, 3]);
     }
 

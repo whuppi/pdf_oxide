@@ -3,6 +3,7 @@
 //! Provides functionality to create and write page labels to PDF documents.
 //! See ISO 32000-1:2008, Section 12.4.2 - Page Labels.
 
+use crate::erased_sort::SortErased as _;
 use crate::extractors::page_labels::{PageLabelRange, PageLabelStyle};
 use crate::object::Object;
 use std::collections::HashMap;
@@ -80,7 +81,7 @@ impl PageLabelsBuilder {
     /// Returns a dictionary suitable for the /PageLabels entry in the catalog.
     pub fn build(mut self) -> Object {
         // Sort ranges by start_page
-        self.ranges.sort_by_key(|r| r.start_page);
+        self.ranges.sort_by_key_erased(|r| r.start_page);
 
         // Build the /Nums array
         let mut nums = Vec::new();
@@ -141,6 +142,7 @@ fn range_to_object(range: &PageLabelRange) -> Object {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     #[test]

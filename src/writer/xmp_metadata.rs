@@ -4,6 +4,7 @@
 //! XMP is XML-based metadata that provides richer information than the
 //! traditional Info dictionary. See ISO 32000-1:2008, Section 14.3.2.
 
+use crate::erased_sort::SortErased as _;
 use crate::extractors::xmp::XmpMetadata;
 
 /// XMP namespace URIs
@@ -273,7 +274,7 @@ impl XmpWriter {
         // iterating it directly writes the properties in the per-process
         // randomized order and the packet's bytes differ between runs.
         let mut custom_keys: Vec<&String> = self.metadata.custom.keys().collect();
-        custom_keys.sort();
+        custom_keys.sort_erased();
         for key in custom_keys {
             if let Some(value) = self.metadata.custom.get(key) {
                 xml.push_str(&format!("      <{}>{}</{}>\n", key, escape_xml(value), key));
@@ -320,6 +321,7 @@ pub fn iso_timestamp() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     #[test]

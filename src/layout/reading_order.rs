@@ -4,6 +4,7 @@
 //! of text blocks in a document. Uses O(n log n) sort-based ordering by
 //! spatial position (top-to-bottom, left-to-right).
 
+use crate::erased_sort::SortErased as _;
 use crate::layout::text_block::TextBlock;
 
 /// Determine reading order using sort-based ordering.
@@ -37,7 +38,7 @@ pub fn graph_based_reading_order(blocks: &[TextBlock]) -> Vec<usize> {
     // "Top of page" = larger Y values, so sort Y descending.
     // Tolerance of 5 units for "same line" detection.
     let y_tolerance = 5.0;
-    indices.sort_by(|&a, &b| {
+    indices.sort_by_erased(|&a, &b| {
         let ay = blocks[a].bbox.top();
         let by = blocks[b].bbox.top();
 
@@ -63,6 +64,7 @@ pub fn graph_based_reading_order(blocks: &[TextBlock]) -> Vec<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
     use crate::geometry::Rect;
     use crate::layout::{Color, FontWeight, TextChar};

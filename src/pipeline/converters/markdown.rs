@@ -2,6 +2,7 @@
 //!
 //! Converts ordered text spans to Markdown format.
 
+use crate::erased_sort::SortErased as _;
 use crate::error::Result;
 use crate::layout::FontWeight;
 use crate::pipeline::{OrderedTextSpan, StructRole, TextPipelineConfig};
@@ -1054,7 +1055,7 @@ impl MarkdownOutputConverter {
             })
             .map(|s| s.span.bbox.x)
             .collect();
-        xs.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+        xs.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
         let mut levels: Vec<f32> = Vec::new();
         for x in xs {
             if levels.last().is_none_or(|&l| x - l > 3.0) {
@@ -1404,7 +1405,7 @@ impl MarkdownOutputConverter {
 
         // Sort by reading order
         let mut sorted: Vec<_> = spans.iter().collect();
-        sorted.sort_by_key(|s| s.reading_order);
+        sorted.sort_by_key_erased(|s| s.reading_order);
 
         // Body-font size for the heading-ratio reference. Span-count
         // mode bucketed to 0.5pt, with smaller-bucket tiebreak so body
@@ -2183,7 +2184,7 @@ impl MarkdownOutputConverter {
                 })
                 .collect();
             if !orphans.is_empty() {
-                orphans.sort_by_key(|s| s.reading_order);
+                orphans.sort_by_key_erased(|s| s.reading_order);
                 for orphan in orphans {
                     if !result.ends_with(' ') && !result.ends_with('\n') {
                         result.push(' ');
@@ -2614,7 +2615,7 @@ fn detect_footnotes(spans: &[&OrderedTextSpan], base_font_size: f32) -> Footnote
     let mut bottom: Vec<usize> = (0..spans.len())
         .filter(|&i| spans[i].span.bbox.y <= bottom_cut)
         .collect();
-    bottom.sort_by(|&a, &b| {
+    bottom.sort_by_erased(|&a, &b| {
         crate::utils::safe_float_cmp(spans[b].span.bbox.y, spans[a].span.bbox.y)
             .then(crate::utils::safe_float_cmp(spans[a].span.bbox.x, spans[b].span.bbox.x))
     });
@@ -2636,7 +2637,7 @@ fn detect_footnotes(spans: &[&OrderedTextSpan], base_font_size: f32) -> Footnote
     let mut cand_defs: Vec<(FootnoteToken, Vec<usize>, String)> = Vec::new();
     for line in &def_lines {
         let mut ordered = line.clone();
-        ordered.sort_by(|&a, &b| {
+        ordered.sort_by_erased(|&a, &b| {
             crate::utils::safe_float_cmp(spans[a].span.bbox.x, spans[b].span.bbox.x)
         });
         // The leading (marker) span must be in a smaller-than-body font.
@@ -2759,7 +2760,7 @@ fn detect_footnotes(spans: &[&OrderedTextSpan], base_font_size: f32) -> Footnote
         let order = name.parse::<u32>().unwrap_or(u32::MAX);
         ordered_defs.push((order, format!("[^{name}]: {def}")));
     }
-    ordered_defs.sort_by_key(|(o, _)| *o);
+    ordered_defs.sort_by_key_erased(|(o, _)| *o);
     plan.definitions = ordered_defs.into_iter().map(|(_, s)| s).collect();
     plan
 }
@@ -3083,6 +3084,7 @@ impl OutputConverter for MarkdownOutputConverter {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
     use crate::geometry::Rect;
     use crate::layout::{Color, TextSpan};

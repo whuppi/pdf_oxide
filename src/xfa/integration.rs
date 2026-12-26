@@ -3,6 +3,7 @@
 //! This module provides functions to integrate XFA conversion with
 //! the PDF creation and editing workflow.
 
+use crate::erased_sort::SortErased as _;
 use super::converter::{ConvertedField, ConvertedPage, XfaConversionOptions, XfaConverter};
 use super::extractor::XfaExtractor;
 use crate::document::PdfDocument;
@@ -219,7 +220,7 @@ pub fn analyze_xfa_document(doc: &mut PdfDocument) -> Result<XfaAnalysis> {
         .iter()
         .map(|f| format!("{:?}", f.field_type))
         .collect();
-    field_types.sort();
+    field_types.sort_erased();
     field_types.dedup();
 
     Ok(XfaAnalysis {
@@ -236,6 +237,7 @@ pub fn analyze_xfa_document(doc: &mut PdfDocument) -> Result<XfaAnalysis> {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
     use crate::geometry::Rect;
     use crate::writer::form_fields::{CheckboxWidget, TextFieldWidget};

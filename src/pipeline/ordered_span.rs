@@ -3,6 +3,7 @@
 //! This module provides the OrderedTextSpan type which wraps TextSpan
 //! with reading order information.
 
+use crate::erased_sort::SortErased as _;
 use crate::layout::TextSpan;
 use std::sync::Arc;
 
@@ -309,7 +310,7 @@ impl OrderedSpans {
     /// Get spans sorted by reading order.
     pub fn in_reading_order(&self) -> Vec<&OrderedTextSpan> {
         let mut sorted: Vec<_> = self.spans.iter().collect();
-        sorted.sort_by_key(|s| s.reading_order);
+        sorted.sort_by_key_erased(|s| s.reading_order);
         sorted
     }
 
@@ -332,7 +333,7 @@ impl OrderedSpans {
         }
 
         let mut sorted: Vec<_> = self.spans.iter().collect();
-        sorted.sort_by(|a, b| crate::utils::safe_float_cmp(b.span.bbox.y, a.span.bbox.y));
+        sorted.sort_by_erased(|a, b| crate::utils::safe_float_cmp(b.span.bbox.y, a.span.bbox.y));
 
         let mut lines: Vec<Vec<&OrderedTextSpan>> = Vec::new();
         let mut current_line: Vec<&OrderedTextSpan> = vec![sorted[0]];
@@ -373,6 +374,7 @@ impl IntoIterator for OrderedSpans {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
     use crate::geometry::Rect;
     use crate::layout::{Color, FontWeight};

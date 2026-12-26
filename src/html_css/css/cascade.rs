@@ -25,6 +25,7 @@
 //! property is inherited and the element doesn't declare it, the
 //! parent's computed value flows down.
 
+use crate::erased_sort::SortErased as _;
 use std::collections::HashMap;
 
 use super::counters::{evaluate_content, parse_content, CounterState};
@@ -144,7 +145,7 @@ pub fn cascade<'i, E: Element>(
     // Step 2: pick the winner per property.
     let mut properties: HashMap<String, ResolvedValue<'i>> = HashMap::new();
     for (name, mut cands) in candidates {
-        cands.sort_by(|a, b| {
+        cands.sort_by_erased(|a, b| {
             // Important true > important false.
             // Then specificity ascending; we'll pick the last (max).
             // Then source_order ascending; we'll pick the last (max).
@@ -466,6 +467,7 @@ pub fn first_ident<'a>(value: &'a [ComponentValue<'a>]) -> Option<&'a str> {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
     use crate::html_css::css::matcher::Element;
     use crate::html_css::css::parser::parse_stylesheet;

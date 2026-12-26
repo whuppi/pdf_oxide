@@ -9,6 +9,7 @@
 //! - Arabic numerals (1, 2, 3) for the main content
 //! - Prefixed numerals (A-1, A-2) for appendices
 
+use crate::erased_sort::SortErased as _;
 use crate::document::PdfDocument;
 use crate::error::{Error, Result};
 use crate::object::Object;
@@ -287,7 +288,7 @@ impl PageLabelExtractor {
         }
 
         // Sort by start_page
-        ranges.sort_by_key(|r| r.start_page);
+        ranges.sort_by_key_erased(|r| r.start_page);
 
         Ok(ranges)
     }
@@ -439,6 +440,7 @@ fn to_alpha(mut n: u32, uppercase: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     #[test]

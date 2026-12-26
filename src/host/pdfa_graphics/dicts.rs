@@ -1,6 +1,7 @@
 //! The rules about what a dictionary holds: output intents, ICC profiles,
 //! extended graphics states, halftones, images, forms and colour spaces.
 
+use crate::erased_sort::SortErased as _;
 use super::icc;
 use super::jpx;
 use super::{dictionary_of, number, Devices, Edit, IssueKind, Key, Loc, Node, Patch, Walk};
@@ -276,7 +277,7 @@ impl Walk<'_> {
         }
         if kind == Some(5) {
             let mut names: Vec<String> = dict.keys().filter(|k| !matches!(k.as_str(), "Type" | "HalftoneType" | "HalftoneName")).cloned().collect();
-            names.sort();
+            names.sort_erased();
             for name in names {
                 if let Some(sub) = self.entry(halftone, &name) {
                     self.halftone(&sub, Some(&name));
@@ -578,7 +579,7 @@ impl Walk<'_> {
     /// 6.2.4.4: every use of a separation name has the same alternate space and tint transform.
     pub(super) fn separations(&mut self) {
         let mut names: Vec<String> = self.separations.keys().cloned().collect();
-        names.sort();
+        names.sort_erased();
         for name in names {
             let uses = &self.separations[&name];
             let first = &uses[0];

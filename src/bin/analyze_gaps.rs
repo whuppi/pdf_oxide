@@ -2,6 +2,7 @@
 ///
 /// Usage: cargo run --release --bin analyze_gaps -- <pdf_path>
 /// Example: cargo run --release --bin analyze_gaps -- tests/fixtures/regression/policy/Anti-bribery.pdf
+use crate::erased_sort::SortErased as _;
 use pdf_oxide::document::PdfDocument;
 use pdf_oxide::extractors::{gap_statistics, SpanMergingConfig};
 use std::env;
@@ -172,7 +173,7 @@ fn analyze_pdf(pdf_path: &str) -> Result<(), Box<dyn std::error::Error>> {
                 .filter(|g| **g >= default_threshold)
                 .copied()
                 .collect();
-            above_gaps.sort_by(|a, b| a.total_cmp(b));
+            above_gaps.sort_by_erased(|a, b| a.total_cmp(b));
             println!("  Gaps that WOULD create spaces:");
             println!(
                 "    Min: {:.4}pt, Max: {:.4}pt, Count: {}",
@@ -240,7 +241,7 @@ fn analyze_gaps(spans: &[pdf_oxide::layout::TextSpan]) {
         println!("    (sorted from smallest to largest)\n");
 
         let mut sorted_gaps = gap_details.clone();
-        sorted_gaps.sort_by(|a, b| a.2.total_cmp(&b.2));
+        sorted_gaps.sort_by_erased(|a, b| a.2.total_cmp(&b.2));
 
         for (i, (text1, text2, gap)) in sorted_gaps.iter().take(20).enumerate() {
             let text1_display = if text1.len() > 15 {

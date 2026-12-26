@@ -1,3 +1,4 @@
+use crate::erased_sort::SortErased as _;
 use byteorder::{BigEndian, ReadBytesExt};
 /// TrueType cmap table extraction for font character mapping
 ///
@@ -519,6 +520,7 @@ impl TrueTypeCMap {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
     use byteorder::{BigEndian, WriteBytesExt};
 
@@ -781,7 +783,7 @@ mod tests {
     /// Assemble an sfnt from `(tag, data)` tables — sorted by tag (the directory
     /// is binary-searched), 4-byte aligned. Just enough for `ttf-parser`.
     fn assemble(mut tables: Vec<(u32, Vec<u8>)>) -> Vec<u8> {
-        tables.sort_by_key(|(tag, _)| *tag);
+        tables.sort_by_key_erased(|(tag, _)| *tag);
         let mut out = Vec::new();
         out.write_u32::<BigEndian>(0x0001_0000).unwrap(); // sfnt version
         out.write_u16::<BigEndian>(tables.len() as u16).unwrap();

@@ -1,5 +1,6 @@
 //! PDF document model.
 
+use crate::erased_sort::SortErased as _;
 use crate::encryption::EncryptionHandler;
 use crate::error::{Error, Result};
 use crate::layout::TextSpan;
@@ -2714,7 +2715,7 @@ impl PdfDocument {
         for r in self.object_cache.lock_or_recover().keys() {
             ids.push(r.id);
         }
-        ids.sort_unstable();
+        ids.sort_erased();
         ids.dedup();
         ids
     }
@@ -3733,7 +3734,7 @@ impl PdfDocument {
         // Cluster by X proximity (15pt gap threshold) — same heuristic
         // as `reorder_rowspan_labels`.
         let mut by_x: Vec<usize> = (0..spans.len()).collect();
-        by_x.sort_by(|&a, &b| crate::utils::safe_float_cmp(spans[a].bbox.x, spans[b].bbox.x));
+        by_x.sort_by_erased(|&a, &b| crate::utils::safe_float_cmp(spans[a].bbox.x, spans[b].bbox.x));
         const X_GAP: f32 = 15.0;
         let mut columns: Vec<Vec<usize>> = Vec::new();
         let mut cur: Vec<usize> = Vec::new();
@@ -3760,7 +3761,7 @@ impl PdfDocument {
 
         // Sort columns by span count descending to pick the dense clusters.
         let mut col_order: Vec<usize> = (0..columns.len()).collect();
-        col_order.sort_by(|&a, &b| columns[b].len().cmp(&columns[a].len()));
+        col_order.sort_by_erased(|&a, &b| columns[b].len().cmp(&columns[a].len()));
         let dense_cols_count = columns.iter().filter(|c| c.len() * 2 > max_count).count();
 
         let band_of = |y: f32| (y / crate::utils::ROW_BAND_TOLERANCE_PT).round() as i32;
@@ -3834,7 +3835,7 @@ impl PdfDocument {
         let all: Vec<usize> = (0..spans.len()).collect();
         let row_baseline = crate::utils::snap_baselines_to_rows(spans, &all);
         let mut order: Vec<usize> = all;
-        order.sort_by(|&a, &b| {
+        order.sort_by_erased(|&a, &b| {
             crate::utils::row_band_then_x(
                 row_baseline[a],
                 spans[a].bbox.x,
@@ -3859,7 +3860,7 @@ impl PdfDocument {
         // by left edge; start a new cluster whenever the gap exceeds the
         // threshold.
         let mut by_x: Vec<usize> = (0..spans.len()).collect();
-        by_x.sort_by(|&a, &b| crate::utils::safe_float_cmp(spans[a].bbox.x, spans[b].bbox.x));
+        by_x.sort_by_erased(|&a, &b| crate::utils::safe_float_cmp(spans[a].bbox.x, spans[b].bbox.x));
         const X_GAP: f32 = 15.0;
         let mut columns: Vec<Vec<usize>> = Vec::new();
         let mut cur: Vec<usize> = Vec::new();
@@ -3888,7 +3889,7 @@ impl PdfDocument {
         // Sort columns by span count descending so we can pick the top
         // dense cluster for anchor detection.
         let mut col_order: Vec<usize> = (0..columns.len()).collect();
-        col_order.sort_by(|&a, &b| columns[b].len().cmp(&columns[a].len()));
+        col_order.sort_by_erased(|&a, &b| columns[b].len().cmp(&columns[a].len()));
 
         // A column is "dense" when it holds a strict majority of the
         // most populous column's spans. Pages with multiple dense data
@@ -3900,7 +3901,7 @@ impl PdfDocument {
         // Most populous column, used for anchor Y lookups regardless.
         let dense_col = &columns[col_order[0]];
         let mut dense_ys: Vec<f32> = dense_col.iter().map(|&i| spans[i].bbox.y).collect();
-        dense_ys.sort_by(|a, b| crate::utils::safe_float_cmp(*b, *a));
+        dense_ys.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*b, *a));
 
         // Compute the set of Y bands that count as "data". When several
         // dense columns are available, require a band to have support in
@@ -3981,7 +3982,7 @@ impl PdfDocument {
                 .collect();
             if markers.len() >= 3 {
                 let mut xs: Vec<f32> = markers.iter().map(|&i| spans[i].bbox.x).collect();
-                xs.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+                xs.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
                 let median_x = xs[xs.len() / 2];
                 let cluster: Vec<usize> = markers
                     .iter()
@@ -4054,7 +4055,7 @@ impl PdfDocument {
         if multi_char * 2 <= labels.len() {
             return;
         }
-        labels.sort_by(|&a, &b| crate::utils::safe_float_cmp(spans[b].bbox.y, spans[a].bbox.y));
+        labels.sort_by_erased(|&a, &b| crate::utils::safe_float_cmp(spans[b].bbox.y, spans[a].bbox.y));
 
         // Labels that sit at near-identical Y values almost always
         // annotate the same logical row block (e.g. a test-name in the
@@ -4130,7 +4131,7 @@ impl PdfDocument {
         let all: Vec<usize> = (0..spans.len()).collect();
         let row_baseline = crate::utils::snap_baselines_to_rows(spans, &all);
         let mut order: Vec<usize> = all;
-        order.sort_by(|&a, &b| {
+        order.sort_by_erased(|&a, &b| {
             let ya = promoted.get(&a).copied().unwrap_or(row_baseline[a]);
             let yb = promoted.get(&b).copied().unwrap_or(row_baseline[b]);
             // Band and x come from the promoted key — that is what lifts a
@@ -6191,11 +6192,11 @@ impl PdfDocument {
         }
 
         // Deduplicate
-        xobj_refs.sort_unstable_by_key(|r| (r.id, r.gen));
+        xobj_refs.sort_by_key_erased(|r| (r.id, r.gen));
         xobj_refs.dedup();
 
         // Sort by xref offset for sequential I/O
-        xobj_refs.sort_by_key(|r| self.xref.get(r.id).map(|e| e.offset).unwrap_or(u64::MAX));
+        xobj_refs.sort_by_key_erased(|r| self.xref.get(r.id).map(|e| e.offset).unwrap_or(u64::MAX));
 
         log::debug!("Prefetching XObject subtypes for {} unique refs", xobj_refs.len());
 
@@ -6278,7 +6279,7 @@ impl PdfDocument {
             obj_nums.push(r.id);
         }
         obj_nums.extend(swept.iter().flat_map(|found| found.keys().copied()));
-        obj_nums.sort_unstable();
+        obj_nums.sort_erased();
         obj_nums.dedup();
 
         // First pass: look for objects with /Type /Page
@@ -7063,7 +7064,7 @@ impl PdfDocument {
         if widths.is_empty() {
             return None;
         }
-        widths.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+        widths.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
         let gw = widths[widths.len() / 2];
 
         // Discriminate vertical (tategaki) from horizontal CJK by each glyph's
@@ -7114,7 +7115,7 @@ impl PdfDocument {
         // descending (top-to-bottom) within the column.
         let band = (gw * 0.5).max(1.0);
         let mut ordered: Vec<&TextSpan> = spans.iter().collect();
-        ordered.sort_by(|a, b| {
+        ordered.sort_by_erased(|a, b| {
             let ca = (a.bbox.x / band).round() as i32;
             let cb = (b.bbox.x / band).round() as i32;
             cb.cmp(&ca)
@@ -7495,7 +7496,7 @@ impl PdfDocument {
                             .filter(|(k, n)| **n > 0 && !k.is_empty() && rest.starts_with(**k))
                             .map(|(k, _)| *k)
                             .collect();
-                        candidates.sort_by_key(|k| (std::cmp::Reverse(k.len()), *k));
+                        candidates.sort_by_key_erased(|k| (std::cmp::Reverse(k.len()), *k));
                         for cand in candidates {
                             if let Some(slot) = work.get_mut(cand) {
                                 *slot -= 1;
@@ -7954,7 +7955,7 @@ impl PdfDocument {
                 .collect();
             // Sort descending by top-Y so `pop()` returns the next table
             // to emit in reading order (larger Y first).
-            pending_tables.sort_by(|(a, _), (b, _)| crate::utils::safe_float_cmp(*b, *a));
+            pending_tables.sort_by_erased(|(a, _), (b, _)| crate::utils::safe_float_cmp(*b, *a));
 
             let flush_table =
                 |text: &mut String, table: &crate::structure::table_extractor::Table| {
@@ -9373,7 +9374,7 @@ impl PdfDocument {
             .map(|s| (s.bbox.x, s.bbox.x + s.bbox.width, s.font_size))
             .collect();
 
-        edges.sort_by(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
+        edges.sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
 
         for pair in edges.windows(2) {
             let prev = pair[0];
@@ -9412,7 +9413,7 @@ impl PdfDocument {
             .map(|s| (s.bbox.x, s.bbox.x + s.bbox.width, s.font_size))
             .collect();
 
-        edges.sort_by(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
+        edges.sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
 
         for pair in edges.windows(2) {
             let prev = pair[0];
@@ -9443,7 +9444,7 @@ impl PdfDocument {
             return false; // need ≥2 lines × ≥2 spans
         }
         let mut rows: Vec<(f32, f32)> = run.iter().map(|s| (s.bbox.y, s.font_size)).collect();
-        rows.sort_by(|a, b| crate::utils::safe_float_cmp(b.0, a.0));
+        rows.sort_by_erased(|a, b| crate::utils::safe_float_cmp(b.0, a.0));
 
         let mut multi_rows = 0usize;
         let mut anchor_y = f32::NAN;
@@ -12460,7 +12461,7 @@ impl PdfDocument {
             .collect();
         // Deterministic order: by id, then by scope, so two streams that both
         // number from 0 still append in a stable sequence.
-        unconsumed.sort_by(|a, b| {
+        unconsumed.sort_by_erased(|a, b| {
             a.0 .1
                 .cmp(&b.0 .1)
                 .then_with(|| format!("{:?}", a.0 .0).cmp(&format!("{:?}", b.0 .0)))
@@ -12534,7 +12535,7 @@ impl PdfDocument {
             .any(|s| s.text.chars().any(|c| c.is_ascii_alphabetic()));
         if !has_rtl {
             // LTR multi-span MCID: left-to-right row-aware reading order.
-            ordered.sort_by(|a, b| {
+            ordered.sort_by_erased(|a, b| {
                 crate::utils::row_aware_span_cmp(a.bbox.y, a.bbox.x, b.bbox.y, b.bbox.x)
             });
         } else if !has_latin {
@@ -12572,7 +12573,7 @@ impl PdfDocument {
         let mut by_y: Vec<&crate::layout::TextSpan> = spans.iter().collect();
         // Stable sort, Y descending (top of page first). Ties keep extraction
         // (content-stream) order; the X-descending pass below refines each line.
-        by_y.sort_by(|a, b| safe_float_cmp(b.bbox.y, a.bbox.y));
+        by_y.sort_by_erased(|a, b| safe_float_cmp(b.bbox.y, a.bbox.y));
 
         let mut out: Vec<&crate::layout::TextSpan> = Vec::with_capacity(spans.len());
         let mut line: Vec<&crate::layout::TextSpan> = Vec::new();
@@ -12588,7 +12589,7 @@ impl PdfDocument {
                 anchor_y.is_finite() && (!s.bbox.y.is_finite() || anchor_y - s.bbox.y > tol);
             if anchor_y.is_nan() || starts_new_line {
                 if !line.is_empty() {
-                    line.sort_by(|a, b| safe_float_cmp(b.bbox.x, a.bbox.x));
+                    line.sort_by_erased(|a, b| safe_float_cmp(b.bbox.x, a.bbox.x));
                     out.append(&mut line);
                 }
                 anchor_y = s.bbox.y;
@@ -12597,7 +12598,7 @@ impl PdfDocument {
             line.push(s);
         }
         if !line.is_empty() {
-            line.sort_by(|a, b| safe_float_cmp(b.bbox.x, a.bbox.x));
+            line.sort_by_erased(|a, b| safe_float_cmp(b.bbox.x, a.bbox.x));
             out.append(&mut line);
         }
         out
@@ -12628,7 +12629,7 @@ impl PdfDocument {
         // Group into visual lines by a font-relative Y tolerance (mirrors
         // order_pure_rtl_spans banding).
         let mut by_y: Vec<&crate::layout::TextSpan> = spans.iter().collect();
-        by_y.sort_by(|a, b| safe_float_cmp(b.bbox.y, a.bbox.y));
+        by_y.sort_by_erased(|a, b| safe_float_cmp(b.bbox.y, a.bbox.y));
         let mut lines: Vec<Vec<&crate::layout::TextSpan>> = Vec::new();
         // Roll the line-break reference forward to the PREVIOUS span's y rather
         // than pinning it to the band's first (topmost) span. RTL producers seat
@@ -12792,7 +12793,7 @@ impl PdfDocument {
         if bases.is_empty() {
             return (*line[0]).clone();
         }
-        bases.sort_by(|a, b| safe_float_cmp(a.0, b.0));
+        bases.sort_by_erased(|a, b| safe_float_cmp(a.0, b.0));
         // Attach each mark to the nearest base by x; build base→trailing-marks.
         let mut trailing: Vec<Vec<char>> = vec![Vec::new(); bases.len()];
         for (mx, mc) in &marks {
@@ -13669,7 +13670,7 @@ impl PdfDocument {
             .collect();
         // Deterministic order: by id, then by scope, so two streams that both
         // number from 0 still append in a stable sequence.
-        unconsumed.sort_by(|a, b| {
+        unconsumed.sort_by_erased(|a, b| {
             a.0 .1
                 .cmp(&b.0 .1)
                 .then_with(|| format!("{:?}", a.0 .0).cmp(&format!("{:?}", b.0 .0)))
@@ -14140,7 +14141,7 @@ impl PdfDocument {
         if body_sizes.is_empty() {
             return;
         }
-        body_sizes.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+        body_sizes.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
         let body_size = body_sizes[body_sizes.len() / 2];
 
         // Span indices sorted by left edge, and the widest font on the page, so
@@ -14152,7 +14153,7 @@ impl PdfDocument {
         // test below reproduces the original filter — so this is byte-identical.
         let order: Vec<usize> = {
             let mut o: Vec<usize> = (0..n).collect();
-            o.sort_by(|&a, &b| crate::utils::safe_float_cmp(spans[a].bbox.x, spans[b].bbox.x));
+            o.sort_by_erased(|&a, &b| crate::utils::safe_float_cmp(spans[a].bbox.x, spans[b].bbox.x));
             o
         };
         let max_fs = spans.iter().map(|s| s.font_size).fold(0.0_f32, f32::max);
@@ -14184,7 +14185,7 @@ impl PdfDocument {
             let lo = order.partition_point(|&k| spans[k].bbox.x < lo_x);
             let hi = order.partition_point(|&k| spans[k].bbox.x <= hi_x);
             let mut cands: Vec<usize> = order[lo..hi].to_vec();
-            cands.sort_unstable();
+            cands.sort_erased();
             let mut best: Option<usize> = None;
             let mut best_gap = f32::MAX;
             for &j in &cands {
@@ -14691,7 +14692,7 @@ impl PdfDocument {
         // over every glyph on the page (that scan made this pass
         // O(spans x chars) — the dominant per-page cost on long documents).
         let mut by_y: Vec<u32> = (0..accurate.len() as u32).collect();
-        by_y.sort_by(|&a, &b| {
+        by_y.sort_by_erased(|&a, &b| {
             crate::utils::safe_float_cmp(
                 accurate[a as usize].origin_y,
                 accurate[b as usize].origin_y,
@@ -14750,7 +14751,7 @@ impl PdfDocument {
                         (accurate[i as usize].origin_y - span.bbox.y).abs() <= baseline_tol
                     })
                     .collect();
-                idx.sort_by(|&a, &b| {
+                idx.sort_by_erased(|&a, &b| {
                     crate::utils::safe_float_cmp(
                         accurate[a as usize].origin_x,
                         accurate[b as usize].origin_x,
@@ -15042,7 +15043,7 @@ impl PdfDocument {
         // O(n log n) on thesis-style pages with thousands of spans.
         let mut sorted_by_y: Vec<usize> = (0..n).collect();
         sorted_by_y
-            .sort_by(|&a, &b| crate::utils::safe_float_cmp(spans[a].bbox.y, spans[b].bbox.y));
+            .sort_by_erased(|&a, &b| crate::utils::safe_float_cmp(spans[a].bbox.y, spans[b].bbox.y));
         let band_anchor = Self::compute_band_anchors(spans, &sorted_by_y, LINE_BAND_PT);
         // Spatial index: bucket spans by Y-band so `span_is_token_internal`
         // queries only nearby spans instead of all of them (its same-line
@@ -15469,7 +15470,7 @@ impl PdfDocument {
         if boxes.len() < 4 {
             return false;
         }
-        boxes.sort_by(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
+        boxes.sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
 
         // Grid-row guard. A two-column body has exactly one text run per column
         // on a line, so a row carries at most one wide internal gap (the
@@ -15491,7 +15492,7 @@ impl PdfDocument {
                 continue;
             }
             let mut s = cells.clone();
-            s.sort_by(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
+            s.sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
             let gaps = s
                 .windows(2)
                 .filter(|w| w[1].0 - w[0].1 >= MIN_GAP_PT)
@@ -15593,7 +15594,7 @@ impl PdfDocument {
         if boxes.len() < 8 {
             return None;
         }
-        boxes.sort_by(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
+        boxes.sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
         let mut cover = boxes[0].1;
         let (mut corridors, mut gutter_x) = (0usize, 0.0f32);
         for &(l, r) in &boxes[1..] {
@@ -15745,7 +15746,7 @@ impl PdfDocument {
         }
         let med_h = med_h.max(1.0);
         let mut ys: Vec<f32> = spans.iter().map(|s| s.bbox.bottom()).collect();
-        ys.sort_by(|p, q| crate::utils::safe_float_cmp(*p, *q));
+        ys.sort_by_erased(|p, q| crate::utils::safe_float_cmp(*p, *q));
         let mut lines = 1usize;
         for w in ys.windows(2) {
             if (w[1] - w[0]).abs() > med_h * 0.6 {
@@ -15786,7 +15787,7 @@ impl PdfDocument {
             if v.is_empty() {
                 return None;
             }
-            v.sort_by(|a, b| safe_float_cmp(*a, *b));
+            v.sort_by_erased(|a, b| safe_float_cmp(*a, *b));
             Some(v[v.len() / 2].max(1.0))
         };
         let med_fs = median(
@@ -15858,7 +15859,7 @@ impl PdfDocument {
 
             // Gate 7: at least 3 rail lines (a recurring rail, not a stray number).
             let mut ys: Vec<f32> = strip.iter().map(|&i| spans[i].bbox.bottom()).collect();
-            ys.sort_by(|p, q| safe_float_cmp(*p, *q));
+            ys.sort_by_erased(|p, q| safe_float_cmp(*p, *q));
             let lines = 1 + ys
                 .windows(2)
                 .filter(|w| (w[1] - w[0]).abs() > med_h * 0.6)
@@ -15968,7 +15969,7 @@ impl PdfDocument {
         if boxes.len() < 8 {
             return None;
         }
-        boxes.sort_by(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
+        boxes.sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
         let mut cover = boxes[0].1;
         let (mut corridors, mut gutter_x) = (0usize, 0.0f32);
         for &(l, r) in &boxes[1..] {
@@ -15991,7 +15992,7 @@ impl PdfDocument {
         // (single column, 3+ columns, N-up spread) is rejected.
         {
             let mut lefts: Vec<f32> = boxes.iter().map(|&(l, _)| l).collect();
-            lefts.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+            lefts.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
             let clust_gap = 0.08 * content_w;
             let mut counts: Vec<usize> = Vec::new();
             let mut run = 1usize;
@@ -16072,7 +16073,7 @@ impl PdfDocument {
                     && s.bbox.width.is_finite()
             })
             .collect();
-        ordered.sort_by(|a, b| crate::utils::safe_float_cmp(b.bbox.y, a.bbox.y));
+        ordered.sort_by_erased(|a, b| crate::utils::safe_float_cmp(b.bbox.y, a.bbox.y));
         let (mut total, mut spanning, mut short_r) = (0usize, 0usize, 0usize);
         let (mut lefts, mut rights): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
         let mut i = 0;
@@ -16106,7 +16107,7 @@ impl PdfDocument {
             return false;
         }
         let med = |v: &mut [usize]| -> f32 {
-            v.sort_unstable();
+            v.sort_erased();
             v[v.len() / 2] as f32
         };
         let (ml, mr) = (med(&mut lefts), med(&mut rights));
@@ -16208,8 +16209,8 @@ impl PdfDocument {
                 closes.push(c);
             }
         }
-        opens.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
-        closes.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+        opens.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
+        closes.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
         let straddle_at = |x: f32| -> usize {
             let started = opens.partition_point(|&o| o < x);
             let ended = closes.partition_point(|&c| c <= x);
@@ -16352,7 +16353,7 @@ impl PdfDocument {
 
         // Group original indices into visual lines by a font-relative Y band.
         let mut order: Vec<usize> = (0..spans.len()).filter(|&i| finite(&spans[i])).collect();
-        order.sort_by(|&a, &b| {
+        order.sort_by_erased(|&a, &b| {
             safe_float_cmp(spans[b].bbox.y, spans[a].bbox.y)
                 .then_with(|| safe_float_cmp(spans[a].bbox.x, spans[b].bbox.x))
         });
@@ -16600,7 +16601,7 @@ impl PdfDocument {
             // A full line-height, used to decide when a block sits clearly
             // *below* the opposite column rather than beside it.
             let mut heights: Vec<f32> = buf.iter().map(|s| s.bbox.height).collect();
-            heights.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+            heights.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
             let line_h = heights
                 .get(heights.len() / 2)
                 .copied()
@@ -16747,7 +16748,7 @@ impl PdfDocument {
         }
         let mut lefts: Vec<f32> = Vec::new();
         for band in by_band.values_mut() {
-            band.sort_by(|a, b| crate::utils::safe_float_cmp(a.bbox.x, b.bbox.x));
+            band.sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.bbox.x, b.bbox.x));
             let mut cover = f32::NEG_INFINITY;
             for s in band.iter() {
                 if s.bbox.x - cover > COLUMN_GAP_PT {
@@ -16759,7 +16760,7 @@ impl PdfDocument {
         if lefts.len() < 6 {
             return false;
         }
-        lefts.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+        lefts.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
         // Same 12pt (≈ one indent) clustering the sibling predicate uses, so a
         // hanging indent folds into its column's start rather than opening one.
         let mut clusters: Vec<usize> = Vec::new();
@@ -16854,7 +16855,7 @@ impl PdfDocument {
         if lefts.len() < 6 {
             return true;
         }
-        lefts.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+        lefts.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
         // Cluster left edges with a 12pt gap (≈ one indent); the largest cluster
         // is the body's left margin.
         let mut clusters: Vec<usize> = Vec::new();
@@ -16910,7 +16911,7 @@ impl PdfDocument {
             .iter()
             .map(|s| s.bbox.x + s.bbox.width * 0.5)
             .collect();
-        x_centers.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+        x_centers.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
 
         // Degenerate CTM guard: drop centers more than MAX_EXTENT from the
         // median so a rogue span ~1e16 doesn't explode the histogram.
@@ -17037,7 +17038,7 @@ impl PdfDocument {
             if total == 0 {
                 return 0.0;
             }
-            xs.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+            xs.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
             let mut best = 1usize;
             let mut current = 1usize;
             let mut last = xs[0];
@@ -17134,7 +17135,7 @@ impl PdfDocument {
                 continue;
             }
             let mut sorted = line_spans.clone();
-            sorted.sort_by(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
+            sorted.sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
             let line_left = sorted.first().map(|s| s.0).unwrap_or(0.0);
             let line_right = sorted.last().map(|s| s.1).unwrap_or(0.0);
             let mut largest_gap = 0.0_f32;
@@ -17171,7 +17172,7 @@ impl PdfDocument {
 
         // Cluster gap midpoints (10 pt radius); find the dominant corridor.
         const CLUSTER_RADIUS_PT: f32 = 10.0;
-        gap_positions.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+        gap_positions.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
         let mut best_size = 0usize;
         let mut best_center = 0.0_f32;
         let mut left = 0usize;
@@ -17289,7 +17290,7 @@ impl PdfDocument {
 
         // Cluster spans into baseline lines (top→bottom).
         let mut order: Vec<usize> = (0..spans.len()).collect();
-        order.sort_by(|&a, &b| {
+        order.sort_by_erased(|&a, &b| {
             safe_float_cmp(spans[b].bbox.bottom(), spans[a].bbox.bottom())
                 .then_with(|| safe_float_cmp(spans[a].bbox.left(), spans[b].bbox.left()))
         });
@@ -17394,7 +17395,7 @@ impl PdfDocument {
                 .iter()
                 .map(|&i| (spans[i].bbox.left(), spans[i].bbox.right()))
                 .collect();
-            xs.sort_by(|a, b| safe_float_cmp(a.0, b.0));
+            xs.sort_by_erased(|a, b| safe_float_cmp(a.0, b.0));
             let mut max_straddle_gap = 0.0f32;
             let mut prev_right = f32::NEG_INFINITY;
             for &(l, r) in &xs {
@@ -17436,7 +17437,7 @@ impl PdfDocument {
         // A real sidebar/body are each multi-line.
         let line_count = |v: &[usize]| -> usize {
             let mut ys: Vec<f32> = v.iter().map(|&i| spans[i].bbox.bottom()).collect();
-            ys.sort_by(|a, b| safe_float_cmp(*a, *b));
+            ys.sort_by_erased(|a, b| safe_float_cmp(*a, *b));
             ys.dedup_by(|a, b| (*a - *b).abs() <= 2.0);
             ys.len()
         };
@@ -17503,12 +17504,12 @@ impl PdfDocument {
             let s = &spans[*idx];
             (s.bbox.bottom(), s.bbox.left())
         };
-        main.sort_by(|a, b| {
+        main.sort_by_erased(|a, b| {
             let (ay, ax) = key(a);
             let (by, bx) = key(b);
             safe_float_cmp(by, ay).then_with(|| safe_float_cmp(ax, bx))
         });
-        sidebar.sort_by(|a, b| {
+        sidebar.sort_by_erased(|a, b| {
             let (ay, ax) = key(a);
             let (by, bx) = key(b);
             safe_float_cmp(by, ay).then_with(|| safe_float_cmp(ax, bx))
@@ -17548,7 +17549,7 @@ impl PdfDocument {
             if hs.is_empty() {
                 return None;
             }
-            hs.sort_by(|a, b| safe_float_cmp(*a, *b));
+            hs.sort_by_erased(|a, b| safe_float_cmp(*a, *b));
             hs[hs.len() / 2].max(1.0)
         };
 
@@ -17579,7 +17580,7 @@ impl PdfDocument {
         }
         // Index spans by reading order so each only tests a local window.
         let mut ord: Vec<usize> = (0..n).collect();
-        ord.sort_by(|&a, &b| {
+        ord.sort_by_erased(|&a, &b| {
             safe_float_cmp(hi(&spans[b]), hi(&spans[a]))
                 .then_with(|| safe_float_cmp(spans[a].bbox.left(), spans[b].bbox.left()))
         });
@@ -17727,7 +17728,7 @@ impl PdfDocument {
         // tables/TOCs/forms (which must read row-wise, NOT column-major).
         let char_density = |b: &Block| -> f32 {
             let mut ys: Vec<f32> = b.members.iter().map(|&i| hi(&spans[i])).collect();
-            ys.sort_by(|p, q| safe_float_cmp(*p, *q));
+            ys.sort_by_erased(|p, q| safe_float_cmp(*p, *q));
             let mut lines = 1usize;
             for w in ys.windows(2) {
                 if (w[1] - w[0]).abs() > med_h * 0.6 {
@@ -17744,7 +17745,7 @@ impl PdfDocument {
         // Number of baseline rows a block spans (same Y-clustering as char_density).
         let block_lines = |b: &Block| -> usize {
             let mut ys: Vec<f32> = b.members.iter().map(|&i| hi(&spans[i])).collect();
-            ys.sort_by(|p, q| safe_float_cmp(*p, *q));
+            ys.sort_by_erased(|p, q| safe_float_cmp(*p, *q));
             let mut lines = 1usize;
             for w in ys.windows(2) {
                 if (w[1] - w[0]).abs() > med_h * 0.6 {
@@ -17835,7 +17836,7 @@ impl PdfDocument {
         // Kept sorted in REVERSE reading order so pop() takes the
         // top-left-most ready block.
         let mut ready: Vec<usize> = (0..nb).filter(|&i| indegree[i] == 0).collect();
-        ready.sort_by(|&a, &b| seed_order(b, a));
+        ready.sort_by_erased(|&a, &b| seed_order(b, a));
         let mut emitted = vec![false; nb];
         while let Some(bi) = ready.pop() {
             // `ready` is kept sorted with the NEXT block last (reverse
@@ -17854,7 +17855,7 @@ impl PdfDocument {
                 }
             }
             if newly_ready {
-                ready.sort_by(|&a, &b| seed_order(b, a));
+                ready.sort_by_erased(|&a, &b| seed_order(b, a));
             }
         }
         // The `before` relation is acyclic by construction (edges strictly
@@ -17863,7 +17864,7 @@ impl PdfDocument {
         // append any remainder in reading order rather than dropping text.
         if result_blocks.len() < nb {
             let mut rest: Vec<usize> = (0..nb).filter(|&i| !emitted[i]).collect();
-            rest.sort_by(|&a, &b| seed_order(a, b));
+            rest.sort_by_erased(|&a, &b| seed_order(a, b));
             result_blocks.extend(rest);
         }
 
@@ -17871,7 +17872,7 @@ impl PdfDocument {
         let mut out: Vec<crate::layout::TextSpan> = Vec::with_capacity(n);
         for &bi in &result_blocks {
             let mut members = blocks[bi].members.clone();
-            members.sort_by(|&a, &b| {
+            members.sort_by_erased(|&a, &b| {
                 safe_float_cmp(hi(&spans[b]), hi(&spans[a]))
                     .then_with(|| safe_float_cmp(spans[a].bbox.left(), spans[b].bbox.left()))
             });
@@ -17912,7 +17913,7 @@ impl PdfDocument {
         let mut lines: Vec<(f32, f32)> = Vec::new(); // (y, line_x_min)
         // ── pdf_manipulator patch: only a span's y and x are read, so those are what is sorted, not a clone of every span ──
         let mut sorted: Vec<(f32, f32)> = spans.iter().map(|s| (s.bbox.y, s.bbox.x)).collect();
-        sorted.sort_by(|a, b| {
+        sorted.sort_by_erased(|a, b| {
             crate::utils::safe_float_cmp(b.0, a.0).then_with(|| crate::utils::safe_float_cmp(a.1, b.1))
         });
 
@@ -19493,7 +19494,7 @@ impl PdfDocument {
         let mut ink_names = Vec::new();
         extract_inks_from_color_space_dict(&resolved, Some(self), &mut ink_names);
 
-        ink_names.sort();
+        ink_names.sort_erased();
         ink_names.dedup();
         Ok(ink_names)
     }
@@ -19535,7 +19536,7 @@ impl PdfDocument {
             0,
         )?;
 
-        ink_names.sort();
+        ink_names.sort_erased();
         ink_names.dedup();
         Ok(ink_names)
     }
@@ -20584,9 +20585,9 @@ impl PdfDocument {
                 return vec![line];
             }
             if rot > 0.0 {
-                line.sort_by(|a, b| a.bbox.y.total_cmp(&b.bbox.y));
+                line.sort_by_erased(|a, b| a.bbox.y.total_cmp(&b.bbox.y));
             } else {
-                line.sort_by(|a, b| b.bbox.y.total_cmp(&a.bbox.y));
+                line.sort_by_erased(|a, b| b.bbox.y.total_cmp(&a.bbox.y));
             }
             // Runs are merged into one line by their offset ACROSS the writing
             // axis, with nothing said about their separation ALONG it — so two
@@ -20626,7 +20627,7 @@ impl PdfDocument {
         }));
         // Reading order: sort lines by the span sequence of their first word
         // (stable so intra-line order is preserved).
-        lines.sort_by_key(|line| line.first().map(|w| w.sequence).unwrap_or(usize::MAX));
+        lines.sort_by_key_erased(|line| line.first().map(|w| w.sequence).unwrap_or(usize::MAX));
 
         Ok(lines.into_iter().map(TextLine::new).collect())
     }
@@ -22796,7 +22797,7 @@ impl PdfDocument {
                 // Sort keys for deterministic ordering — HashMap iteration
                 // is randomized per process.
                 let mut keys: Vec<&str> = d.keys().map(|k| k.as_str()).collect();
-                keys.sort_unstable();
+                keys.sort_erased();
                 (keys.len() as u64).hash(hasher);
                 for k in keys {
                     k.hash(hasher);
@@ -22815,7 +22816,7 @@ impl PdfDocument {
             Object::Stream { dict, .. } => {
                 9u8.hash(hasher);
                 let mut keys: Vec<&str> = dict.keys().map(|k| k.as_str()).collect();
-                keys.sort_unstable();
+                keys.sort_erased();
                 (keys.len() as u64).hash(hasher);
                 for k in keys {
                     k.hash(hasher);
@@ -23200,7 +23201,7 @@ impl PdfDocument {
                 // non-deterministic text extraction when font CMap sharing depends
                 // on the order fonts are loaded.
                 let mut sorted_font_entries: Vec<(&String, &Object)> = font_dict.iter().collect();
-                sorted_font_entries.sort_by_key(|(name, _)| name.as_str());
+                sorted_font_entries.sort_by_key_erased(|(name, _)| name.as_str());
 
                 if let Some((cached_set, check_hash)) = cached_name_set {
                     // Verify the cached font set by computing a combined identity hash
@@ -26593,7 +26594,7 @@ impl PdfDocument {
         }
 
         let mut out: Vec<(String, Vec<u8>)> = by_name.into_iter().collect();
-        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out.sort_by_erased(|a, b| a.0.cmp(&b.0));
         Ok(out)
     }
 
@@ -26827,7 +26828,7 @@ impl PdfDocument {
             .into_iter()
             .map(|(name, (data, cmap, widths))| (name, data, cmap, widths))
             .collect();
-        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out.sort_by_erased(|a, b| a.0.cmp(&b.0));
         Ok(out)
     }
 }
@@ -27506,6 +27507,7 @@ fn find_substring(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
     use std::io::Cursor;
 
@@ -35197,7 +35199,7 @@ mod tests {
         }
 
         // Sort descending Y, X ascending (as extract_spans does before calling this)
-        spans.sort_by(|a, b| {
+        spans.sort_by_erased(|a, b| {
             crate::utils::row_aware_span_cmp(a.bbox.y, a.bbox.x, b.bbox.y, b.bbox.x)
         });
         let before: Vec<String> = spans.iter().map(|s| s.text.clone()).collect();
@@ -35272,7 +35274,7 @@ mod tests {
         }
 
         // Sort as extract_spans does before calling reorder_rowspan_labels.
-        spans.sort_by(|a, b| {
+        spans.sort_by_erased(|a, b| {
             crate::utils::row_aware_span_cmp(a.bbox.y, a.bbox.x, b.bbox.y, b.bbox.x)
         });
         let before: Vec<String> = spans.iter().map(|s| s.text.clone()).collect();
@@ -35913,6 +35915,7 @@ mod tests {
 
 #[cfg(test)]
 mod ink_dict_extractor_tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
     use std::collections::HashMap;
 
@@ -36073,6 +36076,7 @@ mod ink_dict_extractor_tests {
 }
 #[cfg(test)]
 mod soft_hyphen_scope_tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::PdfDocument;
 
     fn strip(s: &str) -> String {
@@ -36285,6 +36289,7 @@ mod soft_hyphen_scope_tests {
 
 #[cfg(test)]
 mod soft_hyphen_seam_tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     /// A span at a given baseline and left edge, with a width.

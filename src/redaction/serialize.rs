@@ -20,6 +20,7 @@
 //! `<…>`; printable strings keep the literal form (§7.3.4.2) with the
 //! three mandatory escapes so existing output is byte-for-byte unchanged.
 
+use crate::erased_sort::SortErased as _;
 use crate::content::operators::{Operator, TextElement};
 use crate::object::Object;
 
@@ -337,7 +338,7 @@ pub(crate) fn serialize_operator(output: &mut Vec<u8>, op: &Operator) {
             // carries several keys (/W /H /BPC /CS at minimum), so unsorted
             // emission randomizes the content stream's bytes every run.
             let mut keys: Vec<_> = dict.keys().collect();
-            keys.sort();
+            keys.sort_erased();
             for key in keys {
                 if let Some(value) = dict.get(key) {
                     // ── pdf_manipulator patch: a name is written through escape_name ──
@@ -399,7 +400,7 @@ pub(crate) fn serialize_object(output: &mut Vec<u8>, obj: &Object) {
             // keys reorders. Same fix as `writer::ObjectSerializer`, which
             // already sorts for this reason.
             let mut keys: Vec<_> = dict.keys().collect();
-            keys.sort();
+            keys.sort_erased();
             for key in keys {
                 if let Some(value) = dict.get(key) {
                     // ── pdf_manipulator patch: a name is written through escape_name ──
@@ -423,6 +424,7 @@ pub(crate) fn serialize_object(output: &mut Vec<u8>, obj: &Object) {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
     use crate::object::Object;
 

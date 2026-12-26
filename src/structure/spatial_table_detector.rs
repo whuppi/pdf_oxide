@@ -4,6 +4,7 @@
 //! Uses X and Y coordinate clustering to identify table structure in PDFs that lack explicit
 //! table markup in the structure tree.
 
+use crate::erased_sort::SortErased as _;
 use crate::layout::text_block::TextSpan;
 use crate::structure::table_extractor::{span_text_for_cell, Table, TableCell, TableRow};
 use std::collections::HashMap;
@@ -536,7 +537,7 @@ fn detect_page_columns(spans: &[TextSpan]) -> Vec<(f32, f32)> {
         .iter()
         .map(|s| s.bbox.x + s.bbox.width * 0.5)
         .collect();
-    x_centers.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+    x_centers.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
     let median_x = x_centers[x_centers.len() / 2];
 
     let mut page_x_min = f32::MAX;
@@ -1062,7 +1063,7 @@ fn filter_columns_by_row_coverage(
                 .iter()
                 .filter_map(|&s| span_row(s))
                 .collect();
-            seen.sort_unstable();
+            seen.sort_erased();
             seen.dedup();
             seen.len() >= min_cov
         })
@@ -1088,7 +1089,7 @@ fn detect_columns(
     // Sort span indices by X coordinate before clustering for deterministic results.
     let mut sorted_indices: Vec<usize> = (0..spans.len()).collect();
     sorted_indices
-        .sort_by(|&a, &b| crate::utils::safe_float_cmp(spans[a].bbox.left(), spans[b].bbox.left()));
+        .sort_by_erased(|&a, &b| crate::utils::safe_float_cmp(spans[a].bbox.left(), spans[b].bbox.left()));
 
     let mut columns: Vec<ColumnCluster> = Vec::new();
     for idx in sorted_indices {
@@ -1118,7 +1119,7 @@ fn detect_columns(
     }
 
     // Sort columns by center before merge pass.
-    columns.sort_by(|a, b| crate::utils::safe_float_cmp(a.x_center, b.x_center));
+    columns.sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.x_center, b.x_center));
 
     // `merge_threshold` is a fixed absolute-point gap; on its own it breaks
     // down as column count grows and the table's actual pitch shrinks (a
@@ -1189,7 +1190,7 @@ fn detect_columns(
         if gaps.is_empty() {
             merge_threshold
         } else {
-            gaps.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+            gaps.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
             let median_gap = gaps[gaps.len() / 2];
             merge_threshold.min(median_gap * 0.6)
         }
@@ -1219,7 +1220,7 @@ fn detect_columns(
     }
 
     // Final sort by x_center.
-    merged.sort_by(|a, b| crate::utils::safe_float_cmp(a.x_center, b.x_center));
+    merged.sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.x_center, b.x_center));
     merged
 }
 
@@ -1271,7 +1272,7 @@ fn gaps_are_on_pitch(gaps: &[f32]) -> bool {
         return false;
     }
     let mut sorted = gaps.to_vec();
-    sorted.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+    sorted.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
     let median = sorted[sorted.len() / 2];
     if median <= 0.0 {
         return false;
@@ -1294,7 +1295,7 @@ fn is_regular_lattice(cols: &[ColumnCluster]) -> bool {
         return false;
     }
     let mut centers: Vec<f32> = cols.iter().map(|c| c.x_center).collect();
-    centers.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+    centers.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
     let gaps: Vec<f32> = centers.windows(2).map(|w| w[1] - w[0]).collect();
     gaps_are_on_pitch(&gaps)
 }
@@ -1343,7 +1344,7 @@ fn detect_text_edge_columns(
         edge_obs.push((span.bbox.right(), row_ids[i]));
     }
     // Sort by X for deterministic clustering.
-    edge_obs.sort_by(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
+    edge_obs.sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
 
     // --- 3. Cluster X positions (snap within tolerance) ---------------
     struct XCluster {
@@ -1377,13 +1378,13 @@ fn detect_text_edge_columns(
     // --- 4. Filter: keep edges that appear in >= min_row_count distinct rows
     let mut edges: Vec<f32> = Vec::new();
     for cl in &mut x_clusters {
-        cl.rows.sort_unstable();
+        cl.rows.sort_erased();
         cl.rows.dedup();
         if cl.rows.len() >= min_row_count {
             edges.push(cl.x_center);
         }
     }
-    edges.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+    edges.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
 
     // Deduplicate edges that ended up very close after averaging.
     let mut deduped: Vec<f32> = Vec::new();
@@ -1433,14 +1434,14 @@ fn detect_text_edge_columns(
     columns.retain(|c| !c.span_indices.is_empty());
 
     // Final sort.
-    columns.sort_by(|a, b| crate::utils::safe_float_cmp(a.x_center, b.x_center));
+    columns.sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.x_center, b.x_center));
     columns
 }
 
 fn detect_rows(spans: &[TextSpan], row_tolerance: f32) -> Vec<RowCluster> {
     // Sort span indices by Y coordinate before clustering for deterministic results.
     let mut sorted_indices: Vec<usize> = (0..spans.len()).collect();
-    sorted_indices.sort_by(|&a, &b| {
+    sorted_indices.sort_by_erased(|&a, &b| {
         crate::utils::safe_float_cmp(spans[a].bbox.center().y, spans[b].bbox.center().y)
     });
 
@@ -1469,7 +1470,7 @@ fn detect_rows(spans: &[TextSpan], row_tolerance: f32) -> Vec<RowCluster> {
             });
         }
     }
-    rows.sort_by(|a, b| crate::utils::safe_float_cmp(b.y_center, a.y_center));
+    rows.sort_by_erased(|a, b| crate::utils::safe_float_cmp(b.y_center, a.y_center));
     rows
 }
 
@@ -1813,7 +1814,7 @@ fn group_lines_into_clusters_cancellable(
         }
 
         // Sort V-lines by their y_min and group into non-overlapping Y-range bands.
-        v_ranges.sort_by(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
+        v_ranges.sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
         let mut bands: Vec<(f32, f32)> = Vec::new();
         let (mut band_start, mut band_end) = v_ranges[0];
         for &(y_min, y_max) in &v_ranges[1..] {
@@ -1907,7 +1908,7 @@ fn detect_header_row_above(spans: &[TextSpan], row_ys: &[f32], col_xs: &[f32]) -
 
     // Median grid row height from consecutive H-ruling gaps.
     let mut gaps: Vec<f32> = row_ys.windows(2).map(|w| (w[0] - w[1]).abs()).collect();
-    gaps.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+    gaps.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
     let median_row_h = gaps[gaps.len() / 2];
     if median_row_h <= 0.0 {
         return None;
@@ -2027,8 +2028,8 @@ fn detect_tables_in_cluster(
     if row_ys.len() < 2 || col_xs.len() < 2 {
         return Vec::new();
     }
-    row_ys.sort_by(|a, b| crate::utils::safe_float_cmp(*b, *a));
-    col_xs.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+    row_ys.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*b, *a));
+    col_xs.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
     // (C) WS0.3b — include a header text row sitting just ABOVE the grid's top
     // ruling (boxed by page-top / unruled above the grid) when its cells align
     // to the already-detected columns. Adds ONE row boundary above the top and
@@ -2382,7 +2383,7 @@ struct RunsAt {
 
 impl RunsAt {
     fn new(mut runs: Vec<(f32, f32)>) -> Self {
-        runs.sort_by(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
+        runs.sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
         let mut top = f32::NEG_INFINITY;
         let reach = runs
             .iter()
@@ -2410,7 +2411,7 @@ impl RuledAt {
                 .filter(|l| l.kind == kind)
                 .map(|l| (l.coord, l.start, l.end))
                 .collect();
-            runs.sort_by(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
+            runs.sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
             runs
         };
         // The runs whose coordinate is within `tolerance` of `at`. The search
@@ -2526,7 +2527,7 @@ fn snap_edges(edges: &mut [Edge]) {
         return;
     }
     // Sort by coord so nearby lines are adjacent.
-    edges.sort_by(|a, b| crate::utils::safe_float_cmp(a.coord, b.coord));
+    edges.sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.coord, b.coord));
 
     let mut i = 0;
     while i < edges.len() {
@@ -2548,7 +2549,7 @@ fn join_collinear_edges(edges: &mut Vec<Edge>) {
     }
     // Sort by coord then start so a single sweep handles chains of touching
     // segments regardless of the order they were originally collected.
-    edges.sort_by(|a, b| {
+    edges.sort_by_erased(|a, b| {
         crate::utils::safe_float_cmp(a.coord, b.coord)
             .then_with(|| crate::utils::safe_float_cmp(a.start, b.start))
     });
@@ -2595,7 +2596,7 @@ fn reconstitute_dotted_lines(edges: &mut Vec<Edge>) {
     // downstream, table-cell/region order. Sorting the snapped-coordinate keys
     // makes it deterministic.
     let mut dotted_keys: Vec<i32> = dotted_groups.keys().copied().collect();
-    dotted_keys.sort_unstable();
+    dotted_keys.sort_erased();
     for key in dotted_keys {
         let segments = &dotted_groups[&key];
         if segments.len() >= DOTTED_MIN_SEGMENTS {
@@ -2657,7 +2658,7 @@ fn filter_edges_by_coverage(h_edges: &mut Vec<Edge>, v_edges: &mut Vec<Edge>) {
     // Keep H-edges that have at least one V-edge whose X coord falls within
     // [start - x_tol, end + x_tol].
     let mut v_coords: Vec<f32> = v_edges.iter().map(|v| v.coord).collect();
-    v_coords.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+    v_coords.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
     h_edges.retain(|h| {
         let from = v_coords.partition_point(|&c| c < h.start - x_tol);
         v_coords.get(from).is_some_and(|&c| c <= h.end + x_tol)
@@ -2669,7 +2670,7 @@ fn filter_edges_by_coverage(h_edges: &mut Vec<Edge>, v_edges: &mut Vec<Edge>) {
         .iter()
         .map(|h| (h.start - x_tol, h.end + x_tol))
         .collect();
-    reach.sort_by(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
+    reach.sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
     let mut furthest = f32::NEG_INFINITY;
     let furthest_to: Vec<f32> = reach
         .iter()
@@ -2699,7 +2700,7 @@ fn find_intersections(
     // span and tests only those, so a page of many small tables costs the
     // crossings and not every pair.
     let mut by_x: Vec<&Edge> = v_edges.iter().collect();
-    by_x.sort_by(|a, b| crate::utils::safe_float_cmp(a.coord, b.coord));
+    by_x.sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.coord, b.coord));
     let mut stride = crate::cancel::Stride::new(cancel);
     for h in h_edges {
         stride.tick()?;
@@ -2720,7 +2721,7 @@ fn find_intersections(
     }
     // ── end pdf_manipulator patch ──
     // Deduplicate (snap-level)
-    pts.sort_by(|a, b| {
+    pts.sort_by_erased(|a, b| {
         crate::utils::safe_float_cmp(a.x, b.x).then_with(|| crate::utils::safe_float_cmp(a.y, b.y))
     });
     pts.dedup_by(|a, b| (a.x - b.x).abs() <= SNAP_TOL && (a.y - b.y).abs() <= SNAP_TOL);
@@ -2743,9 +2744,9 @@ fn build_cells_from_intersections(
     // Collect unique sorted X and Y coordinates.
     let mut xs: Vec<f32> = pts.iter().map(|p| p.x).collect();
     let mut ys: Vec<f32> = pts.iter().map(|p| p.y).collect();
-    xs.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+    xs.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
     xs.dedup_by(|a, b| (*a - *b).abs() <= SNAP_TOL);
-    ys.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+    ys.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
     ys.dedup_by(|a, b| (*a - *b).abs() <= SNAP_TOL);
 
     // Build a fast lookup: quantize to (xi, yi) indices.
@@ -2815,12 +2816,12 @@ fn build_extended_grid_cells(
     // ── end pdf_manipulator patch ──
     // Collect unique Y positions from H edges (the row boundaries).
     let mut ys: Vec<f32> = h_edges.iter().map(|e| e.coord).collect();
-    ys.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+    ys.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
     ys.dedup_by(|a, b| (*a - *b).abs() <= SNAP_TOL);
 
     // Collect unique X positions from V edges (the column boundaries).
     let mut xs: Vec<f32> = v_edges.iter().map(|e| e.coord).collect();
-    xs.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+    xs.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
     xs.dedup_by(|a, b| (*a - *b).abs() <= SNAP_TOL);
 
     if xs.len() < 2 || ys.len() < 2 {
@@ -2877,7 +2878,7 @@ fn group_cells_into_tables(
     // order-independent, so the resulting partition is byte-identical to the
     // full O(n²) scan; only provably-non-adjacent pairs are skipped.
     let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| crate::utils::safe_float_cmp(cells[a].y1, cells[b].y1));
+    order.sort_by_erased(|&a, &b| crate::utils::safe_float_cmp(cells[a].y1, cells[b].y1));
     for a in 0..n {
         // ── pdf_manipulator patch: a cancel stops the grouping ──
         stride.tick()?;
@@ -2912,7 +2913,7 @@ fn group_cells_into_tables(
     // group's `Vec` is already ascending (built `for i in 0..n`); sort the outer
     // list by each group's first (smallest) cell index so table order is stable.
     let mut groups: Vec<Vec<usize>> = uf.groups().into_values().collect();
-    groups.sort_by_key(|g| g.first().copied().unwrap_or(usize::MAX));
+    groups.sort_by_key_erased(|g| g.first().copied().unwrap_or(usize::MAX));
     // ── pdf_manipulator patch: the result carries the cancelled error ──
     Ok(groups)
     // ── end pdf_manipulator patch ──
@@ -2952,7 +2953,7 @@ fn split_rows_by_text_positions(
         }
 
         // Cluster Y positions using the configured row_tolerance.
-        all_ys.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+        all_ys.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
         let mut y_clusters: Vec<f32> = Vec::new();
         for &y in &all_ys {
             let merged = y_clusters
@@ -2974,7 +2975,7 @@ fn split_rows_by_text_positions(
         }
 
         // Sort clusters descending (higher y = top of page in PDF coords, displayed first).
-        y_clusters.sort_by(|a, b| crate::utils::safe_float_cmp(*b, *a));
+        y_clusters.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*b, *a));
 
         let num_cols = row.cells.len();
 
@@ -3283,9 +3284,9 @@ fn build_grid_from_lines(
             ys.push(c.y1);
             ys.push(c.y2);
         }
-        xs.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+        xs.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
         xs.dedup_by(|a, b| (*a - *b).abs() <= SNAP_TOL);
-        ys.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+        ys.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
         ys.dedup_by(|a, b| (*a - *b).abs() <= SNAP_TOL);
 
         let num_cols = if xs.len() >= 2 {
@@ -3332,7 +3333,7 @@ impl RulingIndex {
     fn new(h_edges: &[Edge], v_edges: &[Edge]) -> Self {
         let by_coord = |edges: &[Edge]| {
             let mut sorted = edges.to_vec();
-            sorted.sort_by(|a, b| {
+            sorted.sort_by_erased(|a, b| {
                 crate::utils::safe_float_cmp(a.coord, b.coord)
                     .then_with(|| crate::utils::safe_float_cmp(a.start, b.start))
             });
@@ -3413,7 +3414,7 @@ fn assign_spans_to_intersection_grid(
     // Build rows sorted top-to-bottom for the table.
     // In PDF coordinates, higher y = higher on page, so sort rows descending by y.
     let mut row_order: Vec<usize> = (0..num_rows).collect();
-    row_order.sort_by(|&a, &b| crate::utils::safe_float_cmp(ys[b], ys[a]));
+    row_order.sort_by_erased(|&a, &b| crate::utils::safe_float_cmp(ys[b], ys[a]));
 
     let mut table_rows = Vec::new();
     // Track span indices per cell alongside table_rows for text-based row splitting.
@@ -3592,7 +3593,7 @@ fn split_tables_at_section_dividers(
     // ── pdf_manipulator patch: a table reads the edges near it, not the page's ──
     let by_coord = |edges: &[Edge]| {
         let mut sorted = edges.to_vec();
-        sorted.sort_by(|a, b| crate::utils::safe_float_cmp(a.coord, b.coord));
+        sorted.sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.coord, b.coord));
         sorted
     };
     let (h_sorted, v_sorted) = (by_coord(h_edges), by_coord(v_edges));
@@ -3692,7 +3693,7 @@ fn split_table_at_section_dividers(
         return vec![table];
     }
 
-    divider_ys.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+    divider_ys.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
     divider_ys.dedup_by(|a, b| (*a - *b).abs() <= SNAP_TOL);
 
     // Find which row indices the dividers fall between.
@@ -3756,7 +3757,7 @@ fn split_table_at_section_dividers(
             split_after.push(idx);
         }
     }
-    split_after.sort_unstable();
+    split_after.sort_erased();
     split_after.dedup();
 
     if split_after.is_empty() {
@@ -3848,7 +3849,7 @@ fn merge_vertically_adjacent_tables(tables: &mut Vec<Table>) {
     }
 
     // Sort tables by the top-Y of their bbox (highest Y first in PDF coords).
-    tables.sort_by(|a, b| {
+    tables.sort_by_erased(|a, b| {
         let ay = a.bbox.map_or(f32::NEG_INFINITY, |bb| bb.top());
         let by = b.bbox.map_or(f32::NEG_INFINITY, |bb| bb.top());
         crate::utils::safe_float_cmp(ay, by)
@@ -3959,7 +3960,7 @@ fn has_vertical_ruling_evidence(grid: &RulingGrid, h_edges: &[Edge]) -> bool {
     }
     // H edges by level, so a vertical line reads the ones within its span.
     let mut by_level: Vec<&Edge> = h_edges.iter().collect();
-    by_level.sort_by(|a, b| crate::utils::safe_float_cmp(a.coord, b.coord));
+    by_level.sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.coord, b.coord));
     grid.vertical_lines().any(|v| {
         // Count DISTINCT rule levels crossed, not raw edges: one dashed
         // rule is several collinear edges at the same y, and a border
@@ -4026,7 +4027,7 @@ fn x_coherent_rule_families<'a>(wide: &[&'a Edge]) -> Vec<Vec<&'a Edge>> {
         families.entry(uf.find(i)).or_default().push(e);
     }
     let mut families: Vec<(usize, Vec<&'a Edge>)> = families.into_iter().collect();
-    families.sort_by(|(root_a, a), (root_b, b)| {
+    families.sort_by_erased(|(root_a, a), (root_b, b)| {
         crate::utils::safe_float_cmp(a[0].coord, b[0].coord).then_with(|| root_a.cmp(root_b))
     });
     families.into_iter().map(|(_root, f)| f).collect()
@@ -4068,7 +4069,7 @@ fn detect_tables_from_horizontal_rules(
                 y_coords.push(e.coord);
             }
         }
-        y_coords.sort_by(|a, b| crate::utils::safe_float_cmp(*b, *a)); // descending (top first in PDF coords)
+        y_coords.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*b, *a)); // descending (top first in PDF coords)
 
         if y_coords.len() < 2 {
             continue;
@@ -4556,7 +4557,7 @@ fn extract_cell_text(cell_span_indices: &[usize], spans: &[TextSpan]) -> String 
     // Keying on the baseline was tried before the glyph-width fix and had to be
     // reverted; with widths taken from the measured offsets the geometry this
     // sees is no longer distorted.
-    span_entries.sort_by(|a, b| {
+    span_entries.sort_by_erased(|a, b| {
         crate::utils::row_aware_span_cmp(a.1.bbox.y, a.1.bbox.x, b.1.bbox.y, b.1.bbox.x)
     });
 
@@ -4713,7 +4714,7 @@ fn median_fragment_row_height(tables: &[Table]) -> f32 {
     if heights.is_empty() {
         return 0.0;
     }
-    heights.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+    heights.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
     heights[heights.len() / 2]
 }
 
@@ -4941,6 +4942,7 @@ fn detect_header_row(grid: &GridStructure, spans: &[TextSpan]) -> Option<usize> 
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
     use crate::geometry::Rect;
     use crate::layout::text_block::{Color, FontWeight};
@@ -6629,7 +6631,7 @@ mod tests {
 
         // The gate itself must reject the unaligned text.
         let mut row_ys = vec![560.0_f32, 530.0, 500.0];
-        row_ys.sort_by(|a, b| crate::utils::safe_float_cmp(*b, *a));
+        row_ys.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*b, *a));
         let col_xs = vec![100.0_f32, 200.0, 300.0, 400.0];
         assert!(
             detect_header_row_above(&spans, &row_ys, &col_xs).is_none(),

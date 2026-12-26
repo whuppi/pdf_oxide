@@ -26,6 +26,7 @@
 //! The first part contains N pairs of integers (object number, byte offset relative
 //! to /First). The second part contains the actual object data.
 
+use crate::erased_sort::SortErased as _;
 use crate::error::{Error, Result};
 use crate::object::Object;
 use crate::parser::parse_object;
@@ -332,7 +333,7 @@ pub fn decode_object_stream(stream_obj: &Object) -> Result<DecodedObjStm> {
     let pairs = parse_object_number_pairs(&table, n as usize)?;
     let offsets: HashMap<u32, usize> = pairs.iter().copied().collect();
     let mut starts: Vec<usize> = pairs.iter().map(|&(_, offset)| offset).collect();
-    starts.sort_unstable();
+    starts.sort_erased();
     starts.dedup();
     Ok(DecodedObjStm {
         first,
@@ -346,6 +347,7 @@ pub fn decode_object_stream(stream_obj: &Object) -> Result<DecodedObjStm> {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
     use bytes::Bytes;
     use std::collections::HashMap;

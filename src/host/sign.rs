@@ -3,6 +3,7 @@
 //! on page 0, and the form's AcroForm and the page's /Annots, so every
 //! other catalog entry and earlier signature survives the update.
 
+use crate::erased_sort::SortErased as _;
 #[cfg(feature = "signatures")]
 use crate::error::{Error, Result};
 
@@ -183,7 +184,7 @@ pub(crate) fn sign_pdf(
     }
 
     objects.push((sig_id, sig_dict.into_bytes()));
-    objects.sort_by_key(|(id, _)| *id);
+    objects.sort_by_key_erased(|(id, _)| *id);
     let i_sig = objects
         .iter()
         .position(|(id, _)| *id == sig_id)
@@ -587,6 +588,7 @@ fn hex_encode(data: &[u8]) -> String {
 
 #[cfg(all(test, feature = "signatures"))]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::pdf_literal;
 
     #[test]

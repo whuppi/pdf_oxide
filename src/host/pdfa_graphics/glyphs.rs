@@ -9,6 +9,7 @@
 //! the first time a code is shown and remembered, so a program is parsed per
 //! distinct code and never held beyond the budget of the font cache.
 
+use crate::erased_sort::SortErased as _;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Read;
@@ -251,7 +252,7 @@ impl Walk<'_> {
     /// or `CIDSet` of an embedded subset lists the glyphs the content shows.
     pub(super) fn part1_font_listings(&mut self) {
         let mut ids: Vec<u32> = self.rendered.keys().copied().collect();
-        ids.sort_unstable();
+        ids.sort_erased();
         for id in ids {
             let Some(rendered) = self.rendered.remove(&id) else {
                 continue;
@@ -456,7 +457,7 @@ impl Walk<'_> {
         let procedures = self.entry(node, "CharProcs")?;
         let mut declared = HashMap::new();
         let mut codes: Vec<(u8, String)> = info.diff_glyph_names.iter().map(|(c, n)| (*c, n.clone())).collect();
-        codes.sort();
+        codes.sort_erased();
         for (code, name) in codes {
             let Some(procedure) = self.entry(&procedures, &name) else {
                 continue;

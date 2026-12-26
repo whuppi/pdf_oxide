@@ -12,6 +12,7 @@
 //!   cargo run --release --bin export_to_markdown -- --output-dir custom/path
 
 // ── pdf_manipulator patch: operators are read through the streaming source ──
+use crate::erased_sort::SortErased as _;
 use pdf_oxide::content::Operator;
 use pdf_oxide::converters::{ConversionOptions, MarkdownConverter};
 use pdf_oxide::document::PdfDocument;
@@ -280,7 +281,7 @@ fn paths_to_markdown(paths: &[GraphicsPath], page_width: f32) -> String {
         .collect();
 
     // Sort by Y coordinate (top to bottom)
-    horizontal_lines.sort_by(|a, b| b.start_y.total_cmp(&a.start_y));
+    horizontal_lines.sort_by_erased(|a, b| b.start_y.total_cmp(&a.start_y));
 
     // Group lines that are close together (within 10 pixels)
     let mut last_y = f32::INFINITY;
@@ -543,7 +544,7 @@ fn chars_to_formatted_markdown(chars: &[TextChar]) -> String {
     // IMPORTANT: Sort characters by position (top-to-bottom, left-to-right)
     // PDF streams can return characters in arbitrary order
     let mut sorted_chars = chars.to_vec();
-    sorted_chars.sort_by(|a, b| {
+    sorted_chars.sort_by_erased(|a, b| {
         // First sort by Y (descending - top to bottom)
         let a_y = a.bbox.y.round() as i32;
         let b_y = b.bbox.y.round() as i32;
@@ -662,7 +663,7 @@ fn group_chars_into_blocks(chars: &[TextChar]) -> Vec<TextBlock> {
     let mut sorted_chars: Vec<TextChar> = chars.to_vec();
 
     // Sort by rounded Y coordinate (descending - higher Y values first, which is top of page)
-    sorted_chars.sort_by(|a, b| {
+    sorted_chars.sort_by_erased(|a, b| {
         let a_y_rounded = a.bbox.y.round() as i32;
         let b_y_rounded = b.bbox.y.round() as i32;
         b_y_rounded.cmp(&a_y_rounded) // Descending order
@@ -695,7 +696,7 @@ fn group_chars_into_blocks(chars: &[TextChar]) -> Vec<TextBlock> {
 
     for mut line in lines {
         // Sort by X coordinate (left to right) - also using rounding for stability
-        line.sort_by(|a, b| {
+        line.sort_by_erased(|a, b| {
             let a_x_rounded = a.bbox.x.round() as i32;
             let b_x_rounded = b.bbox.x.round() as i32;
             match a_x_rounded.cmp(&b_x_rounded) {

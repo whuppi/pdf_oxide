@@ -3,6 +3,7 @@
 //! Serializes PDF objects to their byte representation according to
 //! PDF specification ISO 32000-1:2008.
 
+use crate::erased_sort::SortErased as _;
 use crate::encryption::EncryptionWriteHandler;
 use crate::object::{Object, ObjectRef};
 // ── pdf_manipulator patch: stream bodies are StreamBody ──
@@ -148,7 +149,7 @@ impl ObjectSerializer {
         };
         let log = log.lock().unwrap_or_else(|e| e.into_inner());
         let mut all: Vec<(u32, u32)> = log.first_writer.iter().map(|(&t, &w)| (t, w)).collect();
-        all.sort_unstable();
+        all.sort_erased();
         all
     }
 
@@ -362,7 +363,7 @@ impl ObjectSerializer {
 
         // Sort keys for deterministic output
         let mut keys: Vec<_> = dict.keys().collect();
-        keys.sort();
+        keys.sort_erased();
 
         for key in keys {
             if let Some(value) = dict.get(key) {
@@ -524,7 +525,7 @@ impl ObjectSerializer {
 
         // Sort keys for deterministic output
         let mut keys: Vec<_> = dict.keys().collect();
-        keys.sort();
+        keys.sort_erased();
 
         for key in keys {
             if let Some(value) = dict.get(key) {
@@ -725,6 +726,7 @@ pub(crate) fn hoist_resource_forms(resources: &mut Object, next_id: &mut u32, ou
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     #[test]

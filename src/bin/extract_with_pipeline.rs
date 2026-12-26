@@ -14,6 +14,7 @@
 //!     --output-dir /path/to/output \
 //!     --verbose
 
+use crate::erased_sort::SortErased as _;
 use pdf_oxide::document::PdfDocument;
 use pdf_oxide::pipeline::config::{DocumentType, TextPipelineConfig};
 use std::fs::{self, File};
@@ -92,7 +93,7 @@ fn discover_pdfs(base_dir: &Path) -> Vec<(PathBuf, String)> {
     }
 
     walk_dir(base_dir, &mut pdfs);
-    pdfs.sort();
+    pdfs.sort_erased();
     pdfs
 }
 

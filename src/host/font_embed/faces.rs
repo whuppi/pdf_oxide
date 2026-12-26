@@ -15,6 +15,7 @@
 //! font needs it and dropped after its glyphs are cut out; the face database
 //! of an env decodes a face once for the process, on its first use.
 
+use crate::erased_sort::SortErased as _;
 use std::borrow::Cow;
 use std::io::Read;
 use std::sync::{Arc, OnceLock};
@@ -261,6 +262,7 @@ pub(crate) const BUNDLED: [(&str, &str); 13] = [
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
     use sha2::{Digest, Sha256};
 
@@ -278,7 +280,7 @@ mod tests {
             ttf_parser::Face::parse(&face, 0).unwrap();
             faces.push(face);
         }
-        faces.sort();
+        faces.sort_erased();
         faces.dedup();
         assert_eq!(faces.len(), 13, "each name has a face of its own");
     }
@@ -342,9 +344,9 @@ mod tests {
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .filter(|n| n.ends_with(".face"))
             .collect();
-        on_disk.sort();
+        on_disk.sort_erased();
         let mut listed: Vec<String> = CATALOGUE.iter().map(|f| f.file.to_string()).collect();
-        listed.sort();
+        listed.sort_erased();
         assert_eq!(on_disk, listed);
     }
 

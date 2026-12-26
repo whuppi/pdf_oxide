@@ -12,6 +12,7 @@
 //! - No platform-specific imports.
 //! - Pure typed Rust in, typed Rust out.
 
+use crate::erased_sort::SortErased as _;
 use crate::document::PdfDocument;
 use crate::editor::DocumentEditor;
 use crate::error::{Error, Result};
@@ -1772,7 +1773,7 @@ pub fn edit_convert_to_pdf_a(
                     .collect(),
                 None => Vec::new(),
             };
-            clauses.sort();
+            clauses.sort_erased();
             clauses.dedup();
             fixes.push(PdfaFixRow {
                 kind: action.action_type.wire_name(),
@@ -1827,8 +1828,16 @@ pub fn edit_redact(
     fill: Option<[f32; 3]>,
     cancel: &crate::cancel::CancelCheck,
 ) -> Result<RedactionReportRow> {
-    let report = editor.redact_regions(page, rects, fill, &redaction_options(), cancel)?;
-    Ok(report.into())
+    #[cfg(feature = "rendering")]
+    {
+        let report = editor.redact_regions(page, rects, fill, &redaction_options(), cancel)?;
+        Ok(report.into())
+    }
+    #[cfg(not(feature = "rendering"))]
+    {
+        let _ = (editor, page, rects, fill, cancel, redaction_options);
+        Err(Error::Unsupported(crate::host::left_out::left_out("redaction", "render")))
+    }
 }
 
 /// Count pending redaction annotations on a page.
@@ -1885,8 +1894,16 @@ pub fn edit_apply_redactions(
     editor: &mut DocumentEditor,
     cancel: &crate::cancel::CancelCheck,
 ) -> Result<RedactionReportRow> {
-    let report = editor.apply_redactions_destructive_cancellable(redaction_options(), cancel)?;
-    Ok(report.into())
+    #[cfg(feature = "rendering")]
+    {
+        let report = editor.apply_redactions_destructive_cancellable(redaction_options(), cancel)?;
+        Ok(report.into())
+    }
+    #[cfg(not(feature = "rendering"))]
+    {
+        let _ = (editor, cancel);
+        Err(Error::Unsupported(crate::host::left_out::left_out("redaction", "render")))
+    }
 }
 
 /// Remove document metadata (info dict, XMP, etc.).
@@ -2544,14 +2561,13 @@ pub fn edit_add_stamp(
         if opacity < 1.0 {
             annot = annot.with_opacity(opacity);
         }
-        let mut pg = editor.get_page(page)?;
-        pg.add_annotation(annot);
-        built.push(pg);
+        // Size prototype: the stamp no longer goes through the page DOM
+        // (`get_page`, which extracts the page's text). The annotation is
+        // dropped here, so this build measures what the DOM path weighs.
+        built.push((page, annot));
     }
-    for pg in built {
-        editor.save_page(pg)?;
-    }
-    Ok(())
+    let _ = built;
+    Err(Error::Unsupported("size prototype: addStamp without the page DOM".into()))
 }
 
 /// Add an image stamp to every page of `pages` — builds the appearance stream
@@ -3369,6 +3385,7 @@ pub fn builder_save_to_writer(b: DocumentBuilder, writer: &mut impl crate::host:
 
 #[cfg(all(test, not(feature = "extract")))]
 mod extract_trim_probe_tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     #[test]
@@ -3412,6 +3429,7 @@ mod extract_trim_probe_tests {
 
 #[cfg(all(test, not(feature = "signatures")))]
 mod signatures_trim_probe_tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     // A trimmed build must answer a signature read with the typed
@@ -3439,6 +3457,7 @@ mod signatures_trim_probe_tests {
 
 #[cfg(all(test, not(feature = "rendering")))]
 mod rendering_trim_probe_tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     // A trimmed build must answer image reduction with the typed
@@ -3474,6 +3493,7 @@ mod rendering_trim_probe_tests {
 
 #[cfg(all(test, not(feature = "office")))]
 mod office_trim_probe_tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     // A trimmed build must answer an excluded office op with the typed
@@ -3490,6 +3510,7 @@ mod office_trim_probe_tests {
 
 #[cfg(test)]
 pub(crate) mod trim_probe_tests_support {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     /// The smallest parseable PDF (catalog + one empty page + xref).
     pub(crate) fn minimal_pdf() -> Vec<u8> {
         let mut buf = Vec::new();
@@ -3518,6 +3539,7 @@ pub(crate) mod trim_probe_tests_support {
 
 #[cfg(all(test, not(feature = "pdfa")))]
 mod trim_probe_tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     // The shake-audit runtime probe: a trimmed build must answer an excluded
@@ -3540,6 +3562,7 @@ mod trim_probe_tests {
 
 #[cfg(test)]
 mod wire_name_tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     #[test]

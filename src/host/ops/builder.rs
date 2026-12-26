@@ -1,5 +1,6 @@
 // Builder-handle ops: create pages from scratch. Core — always built.
 
+use crate::erased_sort::SortErased as _;
 use crate::writer::{display_size, jpeg_header, png_orientation};
 use crate::host::binary_codec::{ErrorKind, FieldValue, Request, ResponseWriter};
 use crate::host::bridge_api::{BoxedReader, BoxedWriter};
@@ -783,6 +784,7 @@ fn refuse_unattached(builder: &DocumentBuilder, op: &dispatch::PageOp) -> Option
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use crate::host::dispatch::{apply_page_op, PageOp};
     use crate::host::image_embed::ImageBytes;
     use crate::writer::DocumentBuilder;
@@ -1072,7 +1074,7 @@ mod tests {
                 out.join(" ")
             })
             .collect();
-        masked.sort();
+        masked.sort_erased();
         masked
     }
 

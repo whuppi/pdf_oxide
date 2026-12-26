@@ -21,6 +21,7 @@
 //!     .with_mime_type("text/csv");
 //! ```
 
+use crate::erased_sort::SortErased as _;
 use crate::object::{Object, ObjectRef};
 use std::collections::HashMap;
 
@@ -324,7 +325,7 @@ impl EmbeddedFilesBuilder {
 
         // Sort by name for proper name tree ordering
         let mut sorted_refs: Vec<_> = filespec_refs.iter().collect();
-        sorted_refs.sort_by(|a, b| a.0.cmp(&b.0));
+        sorted_refs.sort_by_erased(|a, b| a.0.cmp(&b.0));
 
         for (name, ref_) in sorted_refs {
             names_array.push(Object::text_string(name));
@@ -363,6 +364,7 @@ fn md5_hash(data: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     #[test]

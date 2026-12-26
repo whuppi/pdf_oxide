@@ -4,6 +4,7 @@
 //! text bounding boxes through binarization, connected components analysis,
 //! and polygon extraction.
 
+use crate::erased_sort::SortErased as _;
 use ndarray::{Array2, ArrayView2};
 
 use super::error::{OcrError, OcrResult};
@@ -86,7 +87,7 @@ pub fn extract_boxes(
     }
 
     // Sort by confidence (highest first)
-    boxes.sort_by(|a, b| crate::utils::safe_float_cmp(b.confidence, a.confidence));
+    boxes.sort_by_erased(|a, b| crate::utils::safe_float_cmp(b.confidence, a.confidence));
 
     Ok(boxes)
 }
@@ -282,6 +283,7 @@ fn unclip_polygon(polygon: &[[f32; 2]; 4], ratio: f32) -> [[f32; 2]; 4] {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
     use ndarray::Array2;
 

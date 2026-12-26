@@ -26,6 +26,7 @@
 //! - `catalog_edits`: the same removals for entries held directly in the
 //!   catalog, applied by [`PagePrune::tidy_catalog`].
 
+use crate::erased_sort::SortErased as _;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -273,7 +274,7 @@ impl Planner<'_> {
         }
         let mut ranges: Vec<(usize, Dict)> = Vec::new();
         self.collect_number_tree(&labels, &mut ranges, &mut HashSet::new());
-        ranges.sort_by_key(|(start, _)| *start);
+        ranges.sort_by_key_erased(|(start, _)| *start);
 
         let mut nums = Vec::new();
         let mut prev: Option<(Option<usize>, usize)> = None;

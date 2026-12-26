@@ -4,6 +4,7 @@
 //! glyphs from one: a Macintosh Roman subtable that maps each code byte to a
 //! glyph id.
 
+use crate::erased_sort::SortErased as _;
 use crate::host::font_subset::truetype::{checksum, tables};
 
 const CHECKSUM_TARGET: u32 = 0xB1B0_AFBA;
@@ -32,7 +33,7 @@ pub(crate) fn with_cmap(font: &[u8], cmap: &[u8]) -> Option<Vec<u8>> {
         }
     }
     parts.push((*b"cmap", cmap.to_vec()));
-    parts.sort_by_key(|(tag, _)| *tag);
+    parts.sort_by_key_erased(|(tag, _)| *tag);
     let head_at = parts.iter().position(|(tag, _)| tag == b"head")?;
     if parts[head_at].1.len() < 12 {
         return None;
@@ -75,6 +76,7 @@ pub(crate) fn with_cmap(font: &[u8], cmap: &[u8]) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     fn subset_of_sans() -> Vec<u8> {
@@ -119,7 +121,7 @@ mod tests {
         let table_tags: Vec<_> = tables(&font).unwrap().iter().map(|t| t.tag).collect();
         assert_eq!(table_tags.iter().filter(|t| *t == b"cmap").count(), 1);
         let mut sorted = table_tags.clone();
-        sorted.sort();
+        sorted.sort_erased();
         assert_eq!(table_tags, sorted);
         // the face's own cmap, when it has one, is replaced
         let again = with_cmap(&font, &mac_cmap(&glyphs)).unwrap();

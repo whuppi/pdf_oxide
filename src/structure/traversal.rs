@@ -2,6 +2,7 @@
 //!
 //! Implements pre-order traversal of structure trees to determine correct reading order.
 
+use crate::erased_sort::SortErased as _;
 use super::types::{
     ActualTextIndex, McidScope, StructChild, StructElem, StructTreeRoot, StructType,
 };
@@ -384,7 +385,7 @@ fn traverse_element_all_pages(
 fn collect_pages(elem: &StructElem) -> Vec<u32> {
     let mut pages = Vec::new();
     collect_pages_recursive(elem, &mut pages);
-    pages.sort_unstable();
+    pages.sort_erased();
     pages.dedup();
     pages
 }
@@ -956,6 +957,7 @@ pub(crate) fn streamed_actualtext_index(
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
     use crate::structure::types::{StructChild, StructElem, StructType};
 

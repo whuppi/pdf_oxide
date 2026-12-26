@@ -2,6 +2,7 @@
 //!
 //! This module contains the validation logic for different aspects of PDF/A compliance.
 
+use crate::erased_sort::SortErased as _;
 use super::types::{
     ComplianceError, ComplianceWarning, ErrorCode, PdfALevel, ValidationResult, WarningCode,
 };
@@ -239,7 +240,7 @@ pub fn validate_fonts_cancellable(
         // The `seen` dedup below also makes WHICH duplicate reference is
         // checked first depend on iteration order.
         let mut font_names: Vec<&String> = fonts.keys().collect();
-        font_names.sort();
+        font_names.sort_erased();
         for font_name in font_names {
             let Some(font_obj) = fonts.get(font_name) else {
                 continue;
@@ -763,6 +764,7 @@ pub fn validate_actions_and_forms_cancellable(
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     #[test]

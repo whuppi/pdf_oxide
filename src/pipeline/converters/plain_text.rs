@@ -2,6 +2,7 @@
 //!
 //! Converts ordered text spans to plain text format.
 
+use crate::erased_sort::SortErased as _;
 use crate::error::Result;
 use crate::pipeline::{OrderedTextSpan, TextPipelineConfig};
 use crate::structure::table_extractor::Table;
@@ -79,7 +80,7 @@ impl PlainTextConverter {
     /// out of left-to-right order.
     fn run_has_distinct_rows(spans: &[&OrderedTextSpan]) -> bool {
         let mut ys: Vec<f32> = spans.iter().map(|s| s.span.bbox.y).collect();
-        ys.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+        ys.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
         let tol = spans
             .iter()
             .map(|s| s.span.font_size)
@@ -202,8 +203,8 @@ impl PlainTextConverter {
                 // PDF coords) and verify rows match within tolerance.
                 let mut prev_ys: Vec<f32> = prev_spans.iter().map(|s| s.span.bbox.y).collect();
                 let mut curr_ys: Vec<f32> = curr_spans.iter().map(|s| s.span.bbox.y).collect();
-                prev_ys.sort_by(|a, b| crate::utils::safe_float_cmp(*b, *a));
-                curr_ys.sort_by(|a, b| crate::utils::safe_float_cmp(*b, *a));
+                prev_ys.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*b, *a));
+                curr_ys.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*b, *a));
 
                 let font_size = prev_spans.first().map(|s| s.span.font_size).unwrap_or(12.0);
                 let y_tolerance = font_size * 1.5;
@@ -254,7 +255,7 @@ impl PlainTextConverter {
             for run_idx in run_start..run_end {
                 let run_len = runs[run_idx].2;
                 let mut col: Vec<&'a OrderedTextSpan> = sorted[cursor..cursor + run_len].to_vec();
-                col.sort_by(|a, b| crate::utils::safe_float_cmp(b.span.bbox.y, a.span.bbox.y));
+                col.sort_by_erased(|a, b| crate::utils::safe_float_cmp(b.span.bbox.y, a.span.bbox.y));
                 columns.push(col);
                 cursor += run_len;
             }
@@ -343,11 +344,11 @@ impl PlainTextConverter {
         }
 
         // Sort clusters top-to-bottom (highest Y first in PDF coords).
-        clusters.sort_by(|a, b| crate::utils::safe_float_cmp(b.0, a.0));
+        clusters.sort_by_erased(|a, b| crate::utils::safe_float_cmp(b.0, a.0));
 
         // Within each cluster, sort spans by X-position (left to right).
         for cluster in &mut clusters {
-            cluster.1.sort_by(|&a, &b| {
+            cluster.1.sort_by_erased(|&a, &b| {
                 crate::utils::safe_float_cmp(sorted[a].span.bbox.x, sorted[b].span.bbox.x)
             });
         }
@@ -393,7 +394,7 @@ impl PlainTextConverter {
         }
 
         let mut sorted: Vec<_> = spans.iter().collect();
-        sorted.sort_by_key(|s| s.reading_order);
+        sorted.sort_by_key_erased(|s| s.reading_order);
 
         // Detect and fix columnar groups that should read row-by-row.
         let columnar_indices = Self::reorder_columnar_groups(&mut sorted);
@@ -529,7 +530,7 @@ impl PlainTextConverter {
         if !all_orphans.is_empty() {
             // Sort orphans top-to-bottom (descending Y in PDF coordinates),
             // then left-to-right for spans on the same line.
-            all_orphans.sort_by(|a, b| {
+            all_orphans.sort_by_erased(|a, b| {
                 let ya = a.span.bbox.y;
                 let yb = b.span.bbox.y;
                 // Higher Y = higher on page = comes first in reading order
@@ -607,7 +608,7 @@ impl PlainTextConverter {
             // Apply insertions from back to front so byte offsets stay valid.
             // For the same byte position, insert lower-Y items first (they end
             // up after higher-Y items, preserving top-to-bottom reading order).
-            insertions.sort_by(|a, b| {
+            insertions.sort_by_erased(|a, b| {
                 b.0.cmp(&a.0)
                     .then_with(|| crate::utils::safe_float_cmp(a.1, b.1))
             });
@@ -659,6 +660,7 @@ impl PlainTextConverter {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
     use crate::geometry::Rect;
     use crate::layout::{Color, FontWeight, TextSpan};

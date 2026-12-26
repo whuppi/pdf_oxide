@@ -11,6 +11,7 @@
 //! - Font program data (FontFile2 for TrueType)
 //! - CIDFont for Unicode (Type 0 composite fonts with Identity-H encoding)
 
+use crate::erased_sort::SortErased as _;
 use std::collections::{BTreeSet, HashMap};
 use std::io::{self, Write};
 
@@ -208,7 +209,7 @@ impl<'a> TrueTypeFont<'a> {
     /// Get all Unicode codepoints supported by this font.
     pub fn supported_codepoints(&self) -> Vec<u32> {
         let mut codepoints: Vec<_> = self.unicode_to_glyph.keys().copied().collect();
-        codepoints.sort();
+        codepoints.sort_erased();
         codepoints
     }
 
@@ -265,7 +266,7 @@ impl<'a> TrueTypeFont<'a> {
 
         // Group consecutive glyphs
         let mut glyphs: Vec<_> = used_glyphs.iter().copied().collect();
-        glyphs.sort();
+        glyphs.sort_erased();
 
         let mut i = 0;
         while i < glyphs.len() {
@@ -323,7 +324,7 @@ impl<'a> TrueTypeFont<'a> {
             .iter()
             .map(|(&unicode, &gid)| (gid, unicode))
             .collect();
-        mappings.sort_by_key(|&(gid, _)| gid);
+        mappings.sort_by_key_erased(|&(gid, _)| gid);
 
         // Write bfchar entries (max 100 per section per PDF spec)
         let chunks: Vec<_> = mappings.chunks(100).collect();
@@ -440,6 +441,7 @@ impl FontMetrics {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     // Note: These tests require actual font data to run meaningfully.

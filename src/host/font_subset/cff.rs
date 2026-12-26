@@ -7,6 +7,7 @@
 //! again, in the fixed five-byte form that keeps a dictionary's size
 //! independent of the offsets it holds.
 
+use crate::erased_sort::SortErased as _;
 use std::collections::BTreeSet;
 
 const ENDCHAR: u8 = 14;
@@ -276,7 +277,7 @@ pub(crate) fn subset(data: &[u8], keep: &BTreeSet<u16>) -> Option<Vec<u8>> {
         let items: Vec<&[u8]> = probes.iter().map(|p| p.as_slice()).collect();
         blocks.push((*at, array.end, write_index(&items).len()));
     }
-    blocks.sort_unstable();
+    blocks.sort_erased();
     if blocks.windows(2).any(|w| w[0].1 > w[1].0) {
         return None;
     }

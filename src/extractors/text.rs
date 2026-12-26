@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::erased_sort::SortErased as _;
 use crate::color::cmyk_to_rgb;
 use crate::config::ExtractionProfile;
 use crate::content::graphics_state::{GraphicsStateStack, Matrix};
@@ -4189,7 +4190,7 @@ impl<'doc> TextExtractor<'doc> {
         let max_fs = snapshot.iter().map(|s| s.3).fold(0.0f32, f32::max);
         let max_half_em = max_fs * 0.5;
         let mut by_order: Vec<usize> = (0..n).collect();
-        by_order.sort_by(|&a, &b| crate::utils::safe_float_cmp(snapshot[a].1, snapshot[b].1));
+        by_order.sort_by_erased(|&a, &b| crate::utils::safe_float_cmp(snapshot[a].1, snapshot[b].1));
         let ys_sorted: Vec<f32> = by_order.iter().map(|&idx| snapshot[idx].1).collect();
 
         // ── pdf_manipulator patch: bases are found by cell, not by a scan of the baseline ──
@@ -4985,7 +4986,7 @@ impl<'doc> TextExtractor<'doc> {
             return None;
         }
         let mut sorted = gaps.to_vec();
-        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        sorted.sort_by_erased(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         // Return the LOWEST cluster border, not the widest jump: walking the
         // sorted gaps from the bottom, the first jump that leaves the intra-word
         // cluster for a real word gap. A qualifying border needs
@@ -5795,7 +5796,7 @@ impl<'doc> TextExtractor<'doc> {
             if crate::cancel::poll().is_err() {
                 return;
             }
-            run.sort_by(|&a, &b| Self::glyph_order(&glyphs[a as usize], &glyphs[b as usize]));
+            run.sort_by_erased(|&a, &b| Self::glyph_order(&glyphs[a as usize], &glyphs[b as usize]));
         }
         let mut merged: Vec<u32> = Vec::with_capacity(len);
         let mut width = STEP;
@@ -9891,6 +9892,7 @@ impl<'doc> Default for TextExtractor<'doc> {
 // See: PHASE10_PDF_SPEC_COMPLIANCE.md
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
     use crate::fonts::{Encoding, LazyCMap};
     use std::sync::Arc;
@@ -10300,7 +10302,7 @@ mod tests {
 
         let chars = extractor.extract(&cs).unwrap();
         let mut glyphs: Vec<char> = chars.iter().map(|c| c.char).collect();
-        glyphs.sort_unstable();
+        glyphs.sort_erased();
         assert_eq!(glyphs, vec!['H', 'e', 'l', 'l', 'o']);
         for c in &chars {
             assert!(
@@ -17576,6 +17578,7 @@ fn test_get_current_actual_text_returns_none_when_empty() {
 
 #[cfg(test)]
 mod profile_based_space_tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     /// Test that ACADEMIC profile uses aggressive thresholds

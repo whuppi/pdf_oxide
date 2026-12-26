@@ -11,6 +11,7 @@
 //! It is a child module of the editor (see `document_editor.rs`), so it reads
 //! the editor's private state: the redacted pages and the forms the pass opens.
 
+use crate::erased_sort::SortErased as _;
 use super::{
     AnnotationAppearance, DocForms, DocumentEditor, DroppedAnnotation, FlatPage, FlatSet, ScopeIds,
 };
@@ -1333,7 +1334,7 @@ impl DocumentEditor {
         let root = self.source.resolve_object(root)?;
         let Some(root) = root.as_dict() else { return Ok(HashMap::new()) };
         let mut pages: Vec<usize> = self.redacted_pages.keys().copied().collect();
-        pages.sort();
+        pages.sort_erased();
         let mut page_ids = HashSet::new();
         for src in &pages {
             crate::cancel::poll()?;
@@ -1471,8 +1472,13 @@ impl DocumentEditor {
     /// The pages are decided again on every save: the edit may have come after
     /// the redaction was applied, and what it drew under a box goes too.
     pub(super) fn prepare_flat_redactions(&mut self) -> Result<()> {
+        #[cfg(not(feature = "rendering"))]
+        #[allow(unreachable_code, unused_variables)]
+        {
+            return Ok(());
+        }
         let mut pages: Vec<usize> = self.redacted_pages.keys().copied().collect();
-        pages.sort();
+        pages.sort_erased();
         let acro_form = self.source().acro_form();
         let staged = !self.staged_objects().is_empty();
         for src in pages {
@@ -1584,8 +1590,13 @@ impl DocumentEditor {
     /// Decides the scrub of the redacted pages for one save, without writing
     /// or numbering anything.
     fn compute_scrub(&self) -> Result<Computed> {
+        #[cfg(not(feature = "rendering"))]
+        #[allow(unreachable_code, unused_variables)]
+        {
+            return Err(crate::error::Error::Unsupported(crate::host::left_out::left_out("redaction", "render")));
+        }
         let mut sources: Vec<usize> = self.redacted_pages.keys().copied().collect();
-        sources.sort();
+        sources.sort_erased();
         let mut forms: HashMap<usize, DocForms> = HashMap::new();
         for src in &sources {
             forms.insert(*src, self.forms_of(*src)?);
@@ -1650,6 +1661,11 @@ impl DocumentEditor {
     /// fonts counted in every user are rewritten where they are; the others
     /// are copied for the redacted pages.
     pub(super) fn plan_scrub(&mut self, prune: &mut PagePrune) -> Result<Scrub> {
+        #[cfg(not(feature = "rendering"))]
+        #[allow(unreachable_code, unused_variables)]
+        {
+            return Ok(Scrub::default());
+        }
         let mut scrub = Scrub::default();
         if self.redacted_pages.is_empty() {
             return Ok(scrub);

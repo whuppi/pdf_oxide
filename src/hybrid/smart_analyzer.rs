@@ -7,6 +7,7 @@
 //! NOTE: Heading detection has been removed (non-PDF-spec-compliant).
 //! This module now focuses on reading order optimization only.
 
+use crate::erased_sort::SortErased as _;
 use crate::error::Result;
 use crate::hybrid::complexity_estimator::{Complexity, ComplexityEstimator};
 use crate::layout::text_block::TextBlock;
@@ -174,7 +175,7 @@ impl SmartLayoutAnalyzer {
     fn classical_reading_order(&self, blocks: &[TextBlock]) -> Vec<usize> {
         let mut order: Vec<usize> = (0..blocks.len()).collect();
 
-        order.sort_by(|&a, &b| {
+        order.sort_by_erased(|&a, &b| {
             let block_a = &blocks[a];
             let block_b = &blocks[b];
 
@@ -229,6 +230,7 @@ impl AnalyzerCapabilities {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
     use crate::geometry::Rect;
     use crate::layout::text_block::{Color, FontWeight, TextBlock, TextChar};

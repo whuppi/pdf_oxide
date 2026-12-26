@@ -3,6 +3,7 @@
 //! The OcrEngine provides a high-level interface for performing OCR on images,
 //! coordinating the detection and recognition pipelines.
 
+use crate::erased_sort::SortErased as _;
 use std::path::Path;
 
 use image::DynamicImage;
@@ -158,7 +159,7 @@ impl OcrOutput {
     pub fn text_in_reading_order(&self) -> String {
         let mut spans: Vec<_> = self.spans.iter().collect();
 
-        spans.sort_by(|a, b| Self::reading_order_cmp(&a.polygon, &b.polygon));
+        spans.sort_by_erased(|a, b| Self::reading_order_cmp(&a.polygon, &b.polygon));
 
         spans
             .iter()
@@ -181,7 +182,7 @@ impl OcrOutput {
         let mut spans_with_pos: Vec<_> = self.spans.iter().enumerate().collect();
 
         // Sort by reading order (top to bottom, left to right) — total order.
-        spans_with_pos.sort_by(|(_, a), (_, b)| Self::reading_order_cmp(&a.polygon, &b.polygon));
+        spans_with_pos.sort_by_erased(|(_, a), (_, b)| Self::reading_order_cmp(&a.polygon, &b.polygon));
 
         // Convert to TextSpans with sequence numbers
         spans_with_pos
@@ -349,6 +350,7 @@ impl OcrEngine {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     #[test]
@@ -417,7 +419,7 @@ mod tests {
         }
         // The original symptom: sorting must not panic.
         let mut v = pts.to_vec();
-        v.sort_by(OcrOutput::reading_order_cmp);
+        v.sort_by_erased(OcrOutput::reading_order_cmp);
         assert_eq!(v.len(), pts.len());
     }
 

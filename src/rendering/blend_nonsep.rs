@@ -19,6 +19,7 @@
 //! §11.3.5.3 and implemented below.
 
 /// PDF non-separable blend modes per §11.3.5.3.
+use crate::erased_sort::SortErased as _;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NonSeparableBlend {
     Hue,
@@ -204,7 +205,7 @@ fn set_sat(c: (f32, f32, f32), s: f32) -> (f32, f32, f32) {
     let (r, g, b) = c;
     // Sort channels by value, tracking original positions.
     let mut chans = [(r, 0u8), (g, 1u8), (b, 2u8)];
-    chans.sort_by(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
+    chans.sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
 
     let (cmin, cmid, cmax) = (chans[0].0, chans[1].0, chans[2].0);
     let (imin, imid, imax) = (chans[0].1, chans[1].1, chans[2].1);
@@ -224,6 +225,7 @@ fn set_sat(c: (f32, f32, f32), s: f32) -> (f32, f32, f32) {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     fn approx(a: f32, b: f32) -> bool {

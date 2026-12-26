@@ -6,6 +6,7 @@
 //! Supports both traditional xref tables (PDF 1.0-1.4) and
 //! cross-reference streams (PDF 1.5+).
 
+use crate::erased_sort::SortErased as _;
 use crate::error::{Error, Result};
 use crate::object::Object;
 use crate::parser::parse_object;
@@ -1192,6 +1193,7 @@ fn split_lines(text: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
     use std::io::Cursor;
 
@@ -1691,7 +1693,7 @@ mod tests {
         table.add_entry(10, XRefEntry::uncompressed(300, 0));
 
         let mut nums: Vec<u32> = table.all_object_numbers().collect();
-        nums.sort();
+        nums.sort_erased();
         assert_eq!(nums, vec![1, 5, 10]);
     }
 

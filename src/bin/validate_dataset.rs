@@ -8,6 +8,7 @@
 //!   cargo run --bin validate_dataset -- --category forms
 //!   cargo run --bin validate_dataset -- --verbose
 
+use crate::erased_sort::SortErased as _;
 use pdf_oxide::document::PdfDocument;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -266,7 +267,7 @@ fn print_summary(summary: &ValidationSummary, verbose: bool) {
 
     println!("\nBreakdown by Category:");
     let mut categories: Vec<_> = summary.by_category.iter().collect();
-    categories.sort_by_key(|(name, _)| *name);
+    categories.sort_by_key_erased(|(name, _)| *name);
     for (category, stats) in categories {
         println!(
             "  {:15} : {:3} total, {:3} ok, {:3} failed ({:.1}%)",
@@ -276,7 +277,7 @@ fn print_summary(summary: &ValidationSummary, verbose: bool) {
 
     println!("\nBreakdown by PDF Version:");
     let mut versions: Vec<_> = summary.by_version.iter().collect();
-    versions.sort_by_key(|(version, _)| *version);
+    versions.sort_by_key_erased(|(version, _)| *version);
     for (version, count) in versions {
         println!("  PDF {}  : {} documents", version, count);
     }
@@ -353,7 +354,7 @@ fn generate_html_report(summary: &ValidationSummary, output_path: &Path) -> std:
         "<tr><th>Category</th><th>Total</th><th>Successful</th><th>Failed</th><th>Success Rate</th></tr>"
     )?;
     let mut categories: Vec<_> = summary.by_category.iter().collect();
-    categories.sort_by_key(|(name, _)| *name);
+    categories.sort_by_key_erased(|(name, _)| *name);
     for (category, stats) in categories {
         writeln!(
             file,
@@ -367,7 +368,7 @@ fn generate_html_report(summary: &ValidationSummary, output_path: &Path) -> std:
     writeln!(file, "<table>")?;
     writeln!(file, "<tr><th>PDF Version</th><th>Count</th></tr>")?;
     let mut versions: Vec<_> = summary.by_version.iter().collect();
-    versions.sort_by_key(|(version, _)| *version);
+    versions.sort_by_key_erased(|(version, _)| *version);
     for (version, count) in versions {
         writeln!(file, "<tr><td>PDF {}</td><td>{}</td></tr>", version, count)?;
     }

@@ -3,6 +3,7 @@
 //! Assembles complete PDF documents with proper structure:
 //! header, body, xref table, and trailer.
 
+use crate::erased_sort::SortErased as _;
 use super::acroform::AcroFormBuilder;
 use super::annotation_builder::{AnnotationBuilder, LinkAnnotation};
 use super::content_stream::{ContentStreamBuilder, StructElemRecord};
@@ -2051,7 +2052,7 @@ impl PdfWriter {
                 // table, track their IDs for the emission pass below,
                 // and advance the id counter past them.
                 outline_object_ids = result.objects.keys().copied().collect();
-                outline_object_ids.sort_unstable();
+                outline_object_ids.sort_erased();
                 for (id, obj) in result.objects {
                     self.objects.insert(id, obj);
                 }
@@ -2339,7 +2340,7 @@ impl PdfWriter {
         // Font objects (Base-14)
         // Id order: a HashMap's order differs per instance.
         let mut font_refs: Vec<&ObjectRef> = self.fonts.values().collect();
-        font_refs.sort_by_key(|r| r.id);
+        font_refs.sort_by_key_erased(|r| r.id);
         for font_ref in font_refs {
             if let Some(font_obj) = self.objects.get(&font_ref.id) {
                 xref_offsets.push((font_ref.id, output.position() as usize));
@@ -2464,7 +2465,7 @@ impl PdfWriter {
         writeln!(output, "0000000000 65535 f ")?;
 
         // Sort xref entries by object ID
-        xref_offsets.sort_by_key(|(id, _)| *id);
+        xref_offsets.sort_by_key_erased(|(id, _)| *id);
 
         for (_, offset) in &xref_offsets {
             writeln!(output, "{:010} 00000 n ", offset)?;
@@ -2628,6 +2629,7 @@ pub(crate) fn image_content_to_xobject_stream(
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     #[test]

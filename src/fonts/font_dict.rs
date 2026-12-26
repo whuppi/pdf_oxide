@@ -4,6 +4,7 @@
 //! Fonts in PDF can have various encodings, and the ToUnicode CMap provides the
 //! most accurate character-to-Unicode mapping.
 
+use crate::erased_sort::SortErased as _;
 use super::adobe_glyph_list::ADOBE_GLYPH_LIST;
 use crate::document::PdfDocument;
 use crate::error::{Error, Result};
@@ -5929,6 +5930,7 @@ fn lookup_adobe_korea1_to_unicode(cid: u16) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     #[test]
@@ -10157,7 +10159,7 @@ mod tests {
             let tag = std::str::from_utf8(&otf[offset..offset + 4]).unwrap_or("????");
             found_tables.push(tag.to_string());
         }
-        found_tables.sort();
+        found_tables.sort_erased();
         assert_eq!(found_tables, vec!["CFF ", "head", "hhea", "maxp"]);
     }
 

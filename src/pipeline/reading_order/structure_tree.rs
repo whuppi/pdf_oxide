@@ -3,6 +3,7 @@
 //! Uses PDF Tagged structure tree (ISO 32000-1:2008 Section 14.7) to determine
 //! the correct reading order for text spans based on their MCID values.
 
+use crate::erased_sort::SortErased as _;
 use crate::error::Result;
 use crate::layout::TextSpan;
 use crate::pipeline::{OrderedTextSpan, ReadingOrderInfo};
@@ -95,7 +96,7 @@ fn mcid_order_zigzags_columns(spans: &[TextSpan], mcid_order: &[McidKey], page: 
     // 1-D k-means-lite: detect if there are 2+ clusters of X positions
     // separated by a meaningful gap.
     let mut xs_sorted: Vec<f32> = ordered_x.clone();
-    xs_sorted.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+    xs_sorted.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
     let x_min = xs_sorted[0];
     let x_max = xs_sorted[xs_sorted.len() - 1];
     let x_extent = x_max - x_min;
@@ -267,6 +268,7 @@ impl ReadingOrderStrategy for StructureTreeStrategy {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
     use crate::geometry::Rect;
     use crate::layout::{Color, FontWeight};

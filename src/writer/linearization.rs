@@ -31,6 +31,7 @@
 //! - PDF Reference 1.7: Annex F "Linearized PDF"
 //! - ISO 32000-1:2008: Annex F
 
+use crate::erased_sort::SortErased as _;
 use crate::object::{Object, ObjectRef};
 use std::collections::{HashMap, HashSet};
 
@@ -441,14 +442,14 @@ impl LinearizationAnalyzer {
     /// Get the ordered list of objects for the first page.
     pub fn get_first_page_objects(&self) -> Vec<u32> {
         let mut objects: Vec<_> = self.first_page_objects.iter().copied().collect();
-        objects.sort();
+        objects.sort_erased();
         objects
     }
 
     /// Get shared objects.
     pub fn get_shared_objects(&self) -> Vec<u32> {
         let mut objects: Vec<_> = self.shared_objects.iter().copied().collect();
-        objects.sort();
+        objects.sort_erased();
         objects
     }
 
@@ -463,7 +464,7 @@ impl LinearizationAnalyzer {
             .filter(|id| !self.first_page_objects.contains(id) && !self.shared_objects.contains(id))
             .copied()
             .collect();
-        objects.sort();
+        objects.sort_erased();
         objects
     }
 }
@@ -565,6 +566,7 @@ pub fn calculate_delta_encoding(values: &[u32]) -> (u32, u8) {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     #[test]

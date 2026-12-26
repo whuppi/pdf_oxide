@@ -5,6 +5,7 @@
 //! answer for every id. The composite glyphs of a kept glyph keep their
 //! components.
 
+use crate::erased_sort::SortErased as _;
 use std::collections::BTreeSet;
 
 fn be16(data: &[u8], at: usize) -> Option<u16> {
@@ -159,7 +160,7 @@ pub(crate) fn subset(data: &[u8], keep: &BTreeSet<u16>) -> Option<Vec<u8>> {
 
     // Tables keep the order they have in the file; the directory keeps its own.
     let mut order: Vec<usize> = (0..all.len()).collect();
-    order.sort_by_key(|&i| all[i].offset);
+    order.sort_by_key_erased(|&i| all[i].offset);
     let header = 12 + 16 * all.len();
     let mut out = data[..12].to_vec();
     out.resize(header, 0);

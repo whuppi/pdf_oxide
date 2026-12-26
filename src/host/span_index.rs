@@ -6,6 +6,7 @@
 //! the two, which a page of ten thousand small ruled boxes and its text turns
 //! into minutes.
 
+use crate::erased_sort::SortErased as _;
 use crate::geometry::Rect;
 use crate::layout::TextSpan;
 use std::collections::HashMap;
@@ -74,7 +75,7 @@ impl<'a> SpanIndex<'a> {
                 }
             }
         }
-        found.sort_unstable();
+        found.sort_erased();
         found.dedup();
         found
             .into_iter()
@@ -87,6 +88,7 @@ impl<'a> SpanIndex<'a> {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     fn span_at(x: f32, y: f32, w: f32) -> TextSpan {

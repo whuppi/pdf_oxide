@@ -26,6 +26,7 @@
 //!   Unicode BMP entry (per OpenType spec), which all modern
 //!   parsers honour.
 
+use crate::erased_sort::SortErased as _;
 use std::collections::HashMap;
 
 const SFNT_TRUETYPE: u32 = 0x00010000;
@@ -111,7 +112,7 @@ pub fn inject_unicode_cmap(
 
     // Tables in the directory are sorted by tag (per OpenType spec).
     // Sort by tag so the writer emits them in canonical order.
-    tables.sort_by_key(|t| t.tag);
+    tables.sort_by_key_erased(|t| t.tag);
 
     // Compute new offsets. Each table is padded to 4-byte alignment.
     let new_num_tables = tables.len();
@@ -282,7 +283,7 @@ pub fn inject_hmtx(font_bytes: &[u8], widths_by_gid: &HashMap<u16, u16>) -> Opti
     tables[hhea_idx].length = new_hhea.len() as u32;
     tables[hhea_idx].data = new_hhea;
 
-    tables.sort_by_key(|t| t.tag);
+    tables.sort_by_key_erased(|t| t.tag);
 
     let new_num_tables = tables.len();
     let header_size = 12 + new_num_tables * 16;
@@ -346,7 +347,7 @@ fn build_format4_cmap(unicode_to_gid: &HashMap<u32, u16>) -> Option<Vec<u8>> {
     if pairs.is_empty() {
         return None;
     }
-    pairs.sort_by_key(|(cp, _)| *cp);
+    pairs.sort_by_key_erased(|(cp, _)| *cp);
     pairs.dedup_by_key(|(cp, _)| *cp);
 
     // Coalesce consecutive (cp, gid) pairs into segments where
@@ -517,6 +518,7 @@ fn sum_u32_padded(data: &[u8]) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     fn minimal_otf() -> Vec<u8> {

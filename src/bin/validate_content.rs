@@ -4,6 +4,7 @@
 //! text content, counting characters, pages, fonts, and measuring parse time.
 //! Results are saved to `test_datasets/validation_results.json`.
 
+use crate::erased_sort::SortErased as _;
 use pdf_oxide::PdfDocument;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -55,7 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut pdf_files = collect_pdf_files(&pdf_dir)?;
-    pdf_files.sort();
+    pdf_files.sort_erased();
 
     println!("Found {} PDF files to validate\n", pdf_files.len());
 

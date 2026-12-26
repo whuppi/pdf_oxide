@@ -11,6 +11,7 @@
 //! `build_segments` — are independently unit-tested without any PDF
 //! fixture (SRP / testability).
 
+use crate::erased_sort::SortErased as _;
 use std::collections::HashMap;
 
 use crate::error::{Error, Result};
@@ -167,7 +168,7 @@ pub fn collect_split_points(
 
     // Stable sort by page keeps document order for equal pages, so
     // the first-seen title wins the dedupe below.
-    points.sort_by_key(|(page, _)| *page);
+    points.sort_by_key_erased(|(page, _)| *page);
     let mut seen = std::collections::HashSet::new();
     points.retain(|(page, _)| seen.insert(*page));
     points
@@ -332,6 +333,7 @@ pub fn split_by_bookmarks_to_dir(
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     fn item(title: &str, page: Option<usize>, children: Vec<OutlineItem>) -> OutlineItem {

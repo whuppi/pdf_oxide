@@ -22,6 +22,7 @@
 //! Typical newspaper page: ~100 spans, < 5ms processing time
 //! Recursive depth: O(log n) for balanced columns
 
+use crate::erased_sort::SortErased as _;
 use super::{ReadingOrderContext, ReadingOrderStrategy};
 use crate::error::Result;
 use crate::geometry::Rect;
@@ -281,10 +282,10 @@ impl XYCutStrategy {
             if sizes.is_empty() {
                 return Vec::new();
             }
-            sizes.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+            sizes.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
             sizes[sizes.len() / 2]
         } else {
-            non_bold_sizes.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+            non_bold_sizes.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
             non_bold_sizes[non_bold_sizes.len() / 2]
         };
         let heading_size_floor = median_body * 1.15;
@@ -297,7 +298,7 @@ impl XYCutStrategy {
         // line ~885 — so larger Y = higher on page in PDF coords;
         // we want DESCENDING Y here).
         let mut order: Vec<usize> = (0..spans.len()).collect();
-        order.sort_by(|&a, &b| {
+        order.sort_by_erased(|&a, &b| {
             let y_cmp = crate::utils::safe_float_cmp(spans[b].bbox.top(), spans[a].bbox.top());
             if y_cmp != std::cmp::Ordering::Equal {
                 return y_cmp;
@@ -550,7 +551,7 @@ impl XYCutStrategy {
                 .is_some()
             {
                 let mut stream_order: Vec<usize> = indices.to_vec();
-                stream_order.sort_by_key(|&i| all_spans[i].sequence);
+                stream_order.sort_by_key_erased(|&i| all_spans[i].sequence);
                 return vec![stream_order];
             }
             return vec![self.sort_indices(all_spans, indices)];
@@ -873,7 +874,7 @@ impl XYCutStrategy {
                 continue;
             }
             let mut sorted = line_spans.clone();
-            sorted.sort_by(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
+            sorted.sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
             let mut largest_gap = 0.0_f32;
             let mut largest_mid = 0.0_f32;
             for w in sorted.windows(2) {
@@ -894,7 +895,7 @@ impl XYCutStrategy {
         // Cluster gap positions (10 pt radius) → dominant corridor.
         const CLUSTER_RADIUS_PT: f32 = 10.0;
         let mut sorted_gaps = gap_positions.clone();
-        sorted_gaps.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+        sorted_gaps.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
         let mut best_size = 0usize;
         let mut best_center = 0.0_f32;
         for &pivot in &sorted_gaps {
@@ -1070,7 +1071,7 @@ impl XYCutStrategy {
         let mut narrow_line_count = 0usize;
         for line_spans in lines_spans.values() {
             let mut sorted = line_spans.clone();
-            sorted.sort_by(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
+            sorted.sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
             // Detect largest within-line gap.
             let mut largest_gap = 0.0_f32;
             let mut split_idx: Option<usize> = None;
@@ -1135,7 +1136,7 @@ impl XYCutStrategy {
             return None;
         }
         // Sort by x.
-        clusters.sort_by(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
+        clusters.sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
         let (c1_x, c1_n) = clusters[0];
         let (c2_x, c2_n) = clusters[1];
 
@@ -1246,7 +1247,7 @@ impl XYCutStrategy {
                 continue;
             }
             let mut sorted = line_spans.clone();
-            sorted.sort_by(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
+            sorted.sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
             let mut largest_gap = 0.0_f32;
             let mut largest_mid = 0.0_f32;
             for w in sorted.windows(2) {
@@ -1276,7 +1277,7 @@ impl XYCutStrategy {
         // visibly in that nested loop).
         const CLUSTER_RADIUS_PT: f32 = 10.0;
         let mut sorted_gaps = gap_positions.clone();
-        sorted_gaps.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+        sorted_gaps.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
         // Prefix sums let us read window-sum in O(1) given (left, right).
         let mut prefix: Vec<f32> = Vec::with_capacity(sorted_gaps.len() + 1);
         prefix.push(0.0);
@@ -1405,7 +1406,7 @@ impl XYCutStrategy {
         let mut gap_positions: Vec<f32> = Vec::new();
         for line_spans in lines.values() {
             let mut sorted = line_spans.clone();
-            sorted.sort_by(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
+            sorted.sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
             for w in sorted.windows(2) {
                 let bbox_gap = w[1].0 - w[0].1;
                 let (effective_gap, gap_end_left) = if bbox_gap < 0.0 {
@@ -1459,7 +1460,7 @@ impl XYCutStrategy {
                 // identical to the pairwise version.
                 let largest = {
                     let mut sorted = mins.clone();
-                    sorted.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+                    sorted.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
                     sorted
                         .iter()
                         .map(|&a| {
@@ -1501,7 +1502,7 @@ impl XYCutStrategy {
             // O(k^2) all-pairs scan. Returns false iff some gap's window holds
             // >= min_cluster gaps — identical to the pairwise version.
             let mut sorted_gaps = gap_positions.clone();
-            sorted_gaps.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+            sorted_gaps.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
             for &pos in &sorted_gaps {
                 let lo = sorted_gaps.partition_point(|&p| p < pos - cluster_radius);
                 let hi = sorted_gaps.partition_point(|&p| p <= pos + cluster_radius);
@@ -1518,7 +1519,7 @@ impl XYCutStrategy {
         let mut wide_dense_lines = 0usize;
         for line_spans in lines.values() {
             let mut sorted = line_spans.clone();
-            sorted.sort_by(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
+            sorted.sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
             let extent_left = sorted.first().unwrap().0;
             let extent_right = sorted.iter().map(|(_, r, _)| *r).fold(f32::MIN, f32::max);
             let extent = extent_right - extent_left;
@@ -2378,7 +2379,7 @@ impl XYCutStrategy {
     fn sort_spans<'a>(&self, spans: &'a [TextSpan]) -> Vec<&'a TextSpan> {
         let mut sorted: Vec<_> = spans.iter().collect();
 
-        sorted.sort_by(|a, b| {
+        sorted.sort_by_erased(|a, b| {
             // Sort by Y (top) first, descending (top of page first)
             let y_cmp = crate::utils::safe_float_cmp(b.bbox.top(), a.bbox.top());
             if y_cmp != std::cmp::Ordering::Equal {
@@ -2414,7 +2415,7 @@ impl XYCutStrategy {
         // Sort positions within `indices`, because `row_baseline` is parallel
         // to `indices` rather than to `all_spans`.
         let mut order: Vec<usize> = (0..indices.len()).collect();
-        order.sort_by(|&a, &b| {
+        order.sort_by_erased(|&a, &b| {
             // Band and x from the row key; the last word goes to the baseline
             // the page draws. Two spans sharing a row key compare equal on any
             // tiebreak taken from that key, which would leave their order to
@@ -2524,6 +2525,7 @@ impl ReadingOrderStrategy for XYCutStrategy {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
     use crate::geometry::Rect;
 

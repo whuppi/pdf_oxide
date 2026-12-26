@@ -2,6 +2,7 @@
 //! and glyph procedures that content draws with, and the appearance streams
 //! of its annotations.
 
+use crate::erased_sort::SortErased as _;
 use super::dicts::Cs;
 use super::{dictionary_of, Devices, Edit, IssueKind, Key, Loc, Node, Patch, Walk};
 use crate::content::operators::Operator;
@@ -148,7 +149,7 @@ impl Walk<'_> {
                 continue;
             }
             let mut names: Vec<String> = dict.keys().cloned().collect();
-            names.sort();
+            names.sort_erased();
             for name in names {
                 let Some(entry) = self.entry(&table, &name) else {
                     continue;
@@ -510,7 +511,7 @@ impl Walk<'_> {
             return Ok(());
         };
         let mut names: Vec<String> = dict.keys().cloned().collect();
-        names.sort();
+        names.sort_erased();
         for glyph in names {
             let Some(procedure) = self.entry(&procedures, &glyph) else {
                 continue;
@@ -654,7 +655,7 @@ impl Walk<'_> {
                     Object::Stream { .. } => vec![value.clone()],
                     Object::Dictionary(states) => {
                         let mut keys: Vec<String> = states.keys().cloned().collect();
-                        keys.sort();
+                        keys.sort_erased();
                         keys.into_iter().filter_map(|state| self.entry(&value, &state)).collect()
                     },
                     _ => Vec::new(),

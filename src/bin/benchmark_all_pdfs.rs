@@ -1,3 +1,4 @@
+use crate::erased_sort::SortErased as _;
 #!/usr/bin/env cargo
 
 //! Benchmark all PDFs in test_datasets/pdfs/
@@ -71,11 +72,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    pdf_paths.sort_by(|a, b| a.1.cmp(&b.1));
+    pdf_paths.sort_by_erased(|a, b| a.1.cmp(&b.1));
 
     println!("Found {} PDFs across {} categories", pdf_paths.len(), {
         let mut categories: Vec<String> = pdf_paths.iter().map(|(cat, _)| cat.clone()).collect();
-        categories.sort();
+        categories.sort_erased();
         categories.dedup();
         categories.len()
     });
@@ -207,7 +208,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Show slowest PDFs
     let mut sorted_results = summary.results.clone();
-    sorted_results.sort_by(|a, b| b.duration_ms.total_cmp(&a.duration_ms));
+    sorted_results.sort_by_erased(|a, b| b.duration_ms.total_cmp(&a.duration_ms));
 
     println!("{}", "=".repeat(80));
     println!("TOP 10 SLOWEST PDFs");

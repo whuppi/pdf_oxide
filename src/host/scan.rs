@@ -10,6 +10,7 @@
 //! What a scan holds is one window plus whatever its caller keeps per match;
 //! no scan holds the file.
 
+use crate::erased_sort::SortErased as _;
 use crate::error::{Error, Result};
 use crate::object::Object;
 use crate::lexer::{token, Token};
@@ -28,6 +29,7 @@ pub(crate) const OVERLAP: usize = 16;
 
 /// The patterns the scans look for.
 pub(crate) mod pat {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     pub(crate) const OBJ: &[u8] = b"obj";
     pub(crate) const TRAILER: &[u8] = b"trailer";
     pub(crate) const STARTXREF: &[u8] = b"startxref";
@@ -150,7 +152,7 @@ impl<'p> Matcher<'p> {
                 }
             }
         }
-        found.sort_unstable();
+        found.sort_erased();
         for (at, pattern) in found {
             let hit = Hit {
                 pattern,

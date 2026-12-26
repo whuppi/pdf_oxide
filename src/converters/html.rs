@@ -4,6 +4,7 @@
 //! - **Semantic**: Clean HTML with proper tags (h1, h2, h3, p)
 //! - **Layout-preserved**: HTML with absolute positioning to match PDF layout
 
+use crate::erased_sort::SortErased as _;
 use crate::converters::{ConversionOptions, ReadingOrderMode};
 use crate::error::Result;
 use crate::layout::clustering::{cluster_chars_into_words, cluster_words_into_lines};
@@ -509,7 +510,7 @@ impl HtmlConverter {
         }
 
         let mut font_sizes: Vec<f32> = chars.iter().map(|c| c.font_size).collect();
-        font_sizes.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+        font_sizes.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
 
         let mid = font_sizes.len() / 2;
         if font_sizes.len().is_multiple_of(2) {
@@ -529,7 +530,7 @@ impl HtmlConverter {
                 // Sort by Y (top to bottom), then by X (left to right)
                 // Note: For StructureTreeFirst, this is a simplified fallback in HTML converter
                 // Full structure tree support should be implemented similarly to markdown converter
-                indices.sort_by(|&a, &b| {
+                indices.sort_by_erased(|&a, &b| {
                     let block_a = &blocks[a];
                     let block_b = &blocks[b];
 
@@ -628,6 +629,7 @@ pub fn linkify_urls_and_emails(text: &str) -> String {
 #[cfg(test)]
 #[allow(deprecated)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
     use crate::geometry::Rect;
     use crate::layout::{Color, FontWeight};

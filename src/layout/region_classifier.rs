@@ -33,6 +33,7 @@
 //! misclassification degrades gracefully to the pre-existing geometric behaviour
 //! rather than corrupting output.
 
+use crate::erased_sort::SortErased as _;
 use crate::layout::TextSpan;
 
 /// Coarse structural class of a contiguous block of text spans.
@@ -191,14 +192,14 @@ fn median_height(spans: &[TextSpan], indices: &[usize]) -> f32 {
     if hs.is_empty() {
         return 1.0;
     }
-    hs.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+    hs.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
     hs[hs.len() / 2]
 }
 
 /// Cluster spans into baseline lines (top→bottom), tolerant of small Y jitter.
 fn cluster_lines(spans: &[TextSpan], indices: &[usize], med_h: f32) -> Vec<LineStat> {
     let mut order: Vec<usize> = indices.to_vec();
-    order.sort_by(|&a, &b| {
+    order.sort_by_erased(|&a, &b| {
         crate::utils::safe_float_cmp(spans[a].bbox.top(), spans[b].bbox.top())
             .then_with(|| crate::utils::safe_float_cmp(spans[a].bbox.left(), spans[b].bbox.left()))
     });
@@ -239,7 +240,7 @@ fn cluster_lines(spans: &[TextSpan], indices: &[usize], med_h: f32) -> Vec<LineS
             .copied()
             .zip(l.span_rights.iter().copied())
             .collect();
-        paired.sort_by(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
+        paired.sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
         l.span_lefts = paired.iter().map(|p| p.0).collect();
         l.span_rights = paired.iter().map(|p| p.1).collect();
     }
@@ -314,6 +315,7 @@ fn has_hanging_indent(left_edges: &[f32], med_h: f32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
     use crate::geometry::Rect;
 

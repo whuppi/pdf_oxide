@@ -2,6 +2,7 @@
 //!
 //! Provides the DocumentEditor type for modifying PDF documents.
 
+use crate::erased_sort::SortErased as _;
 use crate::document::PdfDocument;
 use crate::editor::edit_state::{EditState, FlattenReading, FlattenedAnnotations, Seen};
 use crate::editor::form_fields::FormFieldWrapper;
@@ -2764,7 +2765,7 @@ impl DocumentEditor {
             inherited: HashMap::new(),
         };
         let mut source_pages: Vec<u32> = page_refs.iter().map(|r| r.id).collect();
-        source_pages.sort_unstable();
+        source_pages.sort_erased();
         // Every imported page gets its id first, so a destination or /P
         // naming an imported page lands on the merged copy.
         let first_free_id = self.next_object_id;
@@ -3001,7 +3002,7 @@ impl DocumentEditor {
     /// walks a dictionary walks this instead.
     fn sorted_entries(dict: &HashMap<String, Object>) -> Vec<(&String, &Object)> {
         let mut entries: Vec<_> = dict.iter().collect();
-        entries.sort_by(|a, b| a.0.cmp(b.0));
+        entries.sort_by_erased(|a, b| a.0.cmp(b.0));
         entries
     }
 
@@ -3139,7 +3140,7 @@ impl DocumentEditor {
                     .filter(|(out, _)| !merged_left_out.contains(out))
                     .map(|&(_, src)| src),
             );
-            writers.sort_unstable();
+            writers.sort_erased();
             writers.dedup();
             let page_object = |id: u32| Self::merged_page_object(source, ObjectRef::new(id, 0)).ok();
             plan(
@@ -3391,7 +3392,7 @@ impl DocumentEditor {
         if !self.modified_page_props.is_empty() {
             let refs = self.source.all_page_refs_cancellable(cancel)?;
             let mut props: Vec<_> = self.modified_page_props.iter().collect();
-            props.sort_by_key(|(i, _)| **i);
+            props.sort_by_key_erased(|(i, _)| **i);
             for (&index, p) in props {
                 cancel.check()?;
                 let r = *refs.get(index).ok_or_else(|| {
@@ -3463,7 +3464,7 @@ impl DocumentEditor {
             return Vec::new();
         }
         let mut states: Vec<String> = normal.keys().filter(|k| *k != "Off").cloned().collect();
-        states.sort();
+        states.sort_erased();
         states
     }
 
@@ -3548,7 +3549,7 @@ impl DocumentEditor {
                 }
             }
         }
-        all.sort();
+        all.sort_erased();
         all.dedup();
         all
     }
@@ -3609,7 +3610,7 @@ impl DocumentEditor {
             let mut result = Vec::new();
             // name order, two fields on one widget object resolve the same way every save
             let mut by_name: Vec<_> = self.modified_form_fields.iter().collect();
-            by_name.sort_by(|a, b| a.0.cmp(b.0));
+            by_name.sort_by_erased(|a, b| a.0.cmp(b.0));
             for (_, wrapper) in by_name {
                 if !wrapper.is_modified() || wrapper.is_new() {
                     continue;
@@ -4307,7 +4308,7 @@ impl DocumentEditor {
                 .copied()
                 .filter(|(out, _)| !merged_left_out.contains(out))
                 .collect();
-            objects.sort_unstable();
+            objects.sort_erased();
             objects.dedup();
             origins.push(Origin { doc: &source.doc, objects, staged: None });
         }
@@ -4841,7 +4842,7 @@ impl DocumentEditor {
     ) -> HashMap<String, ImageModification> {
         let mut out = mods.clone();
         let mut names: Vec<&String> = mods.keys().collect();
-        names.sort();
+        names.sort_erased();
         for placement in &scope.placements {
             let named = names
                 .iter()
@@ -4923,6 +4924,11 @@ impl DocumentEditor {
         marked_plan: Option<&std::collections::BTreeSet<u32>>,
         mut out: &mut dyn Write,
     ) -> Result<crate::redaction::transform::PassOutcome> {
+        #[cfg(not(feature = "rendering"))]
+        #[allow(unreachable_code, unused_variables)]
+        {
+            return Err(crate::error::Error::Unsupported(crate::host::left_out::left_out("redaction", "render")));
+        }
         let mut pass =
             crate::redaction::transform::RedactPass::new(regions, opts, fonts, images).with_forms(forms);
         if let Some(plan) = marked_plan {
@@ -5485,6 +5491,11 @@ impl DocumentEditor {
         page: &RedactedPage,
         copies: &ScopeIds,
     ) -> Result<Object> {
+        #[cfg(not(feature = "rendering"))]
+        #[allow(unreachable_code, unused_variables)]
+        {
+            return Err(crate::error::Error::Unsupported(crate::host::left_out::left_out("redaction", "render")));
+        }
         let _staged = self.staged_view();
         let resources = Self::inherited_resources(&self.source, page_index)?;
         let forms = DocForms {
@@ -5808,6 +5819,11 @@ impl DocumentEditor {
         deflate: Option<u32>,
         xref_entries: &mut XrefEntries,
     ) -> Result<()> {
+        #[cfg(not(feature = "rendering"))]
+        #[allow(unreachable_code, unused_variables)]
+        {
+            return Err(crate::error::Error::Unsupported(crate::host::left_out::left_out("redaction", "render")));
+        }
         use crate::redaction::transform::FormLoader;
         let mut dict = forms.load(form.source)?.as_dict().cloned().unwrap_or_default();
         for key in ["Length", "Filter", "DecodeParms", "DL", "F", "FFilter", "FDecodeParms"] {
@@ -6363,7 +6379,7 @@ impl DocumentEditor {
 
             // Sort: parent-only fields first, then terminal fields
             // This ensures parents get IDs before children that reference them
-            all_wrappers.sort_by(|a, b| {
+            all_wrappers.sort_by_erased(|a, b| {
                 let a_parent = a.is_parent_only();
                 let b_parent = b.is_parent_only();
                 // Parents first, then by name for deterministic ordering
@@ -6606,7 +6622,7 @@ impl DocumentEditor {
                 let mut names_array = Vec::new();
                 // Sort by name for proper name tree ordering
                 let mut sorted_refs = embedded_file_refs.clone();
-                sorted_refs.sort_by(|a, b| a.0.cmp(&b.0));
+                sorted_refs.sort_by_erased(|a, b| a.0.cmp(&b.0));
                 for (name, ref_) in sorted_refs {
                     // ── pdf_manipulator patch: a name-tree key is a text string ──
                     names_array.push(Object::text_string(&name));
@@ -7057,7 +7073,7 @@ impl DocumentEditor {
                                             _ => None,
                                         })
                                         .collect();
-                                    needed.sort();
+                                    needed.sort_erased();
                                     needed.dedup();
                                     for name in needed {
                                         overlay_font_ids.insert(name, self.allocate_object_id());
@@ -8943,7 +8959,7 @@ impl DocumentEditor {
                 .map(|(&id, obj)| (id, obj.clone()))
                 .collect();
             // ── pdf_manipulator patch: id order, a HashMap's order differs per instance ──
-            new_objs.sort_by_key(|(id, _)| *id);
+            new_objs.sort_by_key_erased(|(id, _)| *id);
             // ── end pdf_manipulator patch ──
             for (obj_id, obj) in new_objs {
                 // ── pdf_manipulator patch: a cancel stops the write before the next object ──
@@ -9026,7 +9042,7 @@ impl DocumentEditor {
         // ── end pdf_manipulator patch ──
 
         // Sort xref entries by object ID
-        xref_entries.sort_by_key(|(id, _, _, _)| *id);
+        xref_entries.sort_by_key_erased(|(id, _, _, _)| *id);
 
         // ── pdf_manipulator patch: the cross-reference section is a stream (ISO 32000-1 §7.5.8) ──
         // Objects in an object stream are type 2 rows; the stream itself is
@@ -11781,7 +11797,7 @@ impl DocumentEditor {
             None if forms => self.edit.form_marks().iter().copied().collect(),
             None => self.edit.annotation_marks().keys().copied().collect(),
         };
-        pages.sort_unstable();
+        pages.sort_erased();
         pages.dedup();
         let form = self.source.acro_form();
         let warnings = self.flatten_warnings.len();
@@ -12707,6 +12723,11 @@ impl DocumentEditor {
         rect: [f32; 4],
         fill: Option<[f32; 3]>,
     ) -> Result<()> {
+        #[cfg(not(feature = "rendering"))]
+        #[allow(unreachable_code, unused_variables)]
+        {
+            return Err(crate::error::Error::Unsupported(crate::host::left_out::left_out("redaction", "render")));
+        }
         if page >= self.current_page_count() {
             return Err(Error::InvalidPdf(format!("Page index {} out of range", page)));
         }
@@ -12761,6 +12782,11 @@ impl DocumentEditor {
     // ── pdf_manipulator patch: the annotations a redaction drops ──
     /// Every annotation id the queued redactions drop, across the redacted pages.
     fn redacted_annotation_ids(&self) -> Result<std::collections::HashSet<u32>> {
+        #[cfg(not(feature = "rendering"))]
+        #[allow(unreachable_code, unused_variables)]
+        {
+            return Ok(Default::default());
+        }
         let mut dropped: std::collections::HashSet<u32> = self
             .redacted_pages
             .values()
@@ -13065,6 +13091,11 @@ impl DocumentEditor {
         opts: crate::redaction::RedactionOptions,
         cancel: &crate::cancel::CancelCheck,
     ) -> Result<crate::redaction::RedactionReport> {
+        #[cfg(not(feature = "rendering"))]
+        #[allow(unreachable_code, unused_variables)]
+        {
+            return Err(crate::error::Error::Unsupported(crate::host::left_out::left_out("redaction", "render")));
+        }
         // ── end pdf_manipulator patch ──
         // ── pdf_manipulator patch: every page with a queued mark or a /Redact annotation ──
         // Every page with a queued mark or a /Redact annotation is applied.
@@ -13127,6 +13158,11 @@ impl DocumentEditor {
         extra: &[crate::redaction::RedactionRegion],
         // ── end pdf_manipulator patch ──
     ) -> Result<crate::redaction::RedactionReport> {
+        #[cfg(not(feature = "rendering"))]
+        #[allow(unreachable_code, unused_variables)]
+        {
+            return Err(crate::error::Error::Unsupported(crate::host::left_out::left_out("redaction", "render")));
+        }
         // ── pdf_manipulator patch: delegate to the shared per-page core ──
         let rs = self.page_redaction_regions(src, extra)?;
         let rep = self.destroy_regions_on_page(src, &rs, opts)?;
@@ -13336,6 +13372,11 @@ impl DocumentEditor {
         opts: &crate::redaction::RedactionOptions,
         cancel: &crate::cancel::CancelCheck,
     ) -> Result<crate::redaction::RedactionReport> {
+        #[cfg(not(feature = "rendering"))]
+        #[allow(unreachable_code, unused_variables)]
+        {
+            return Err(crate::error::Error::Unsupported(crate::host::left_out::left_out("redaction", "render")));
+        }
         use crate::redaction::{RedactionRegion, RegionSet};
 
         if page >= self.current_page_count() {
@@ -13637,7 +13678,7 @@ impl DocumentEditor {
         .unwrap_or(catalog_object);
         let mut ids = self.source.all_object_ids();
         ids.extend(self.modified_objects.keys().copied());
-        ids.sort_unstable();
+        ids.sort_erased();
         ids.dedup();
         let mut staged: Vec<(u32, Object)> = Vec::new();
         cancel.each(
@@ -14499,6 +14540,7 @@ impl DocumentEditor {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     #[test]

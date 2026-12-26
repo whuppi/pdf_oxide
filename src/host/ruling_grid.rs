@@ -25,6 +25,7 @@
 //! decides only along y.) Clusters are components of the occupied cells
 //! under that relation, found on runs, not on a bitmap of the page.
 
+use crate::erased_sort::SortErased as _;
 use crate::elements::PathContent;
 use crate::geometry::Rect;
 use std::collections::BTreeMap;
@@ -446,7 +447,7 @@ impl RulingGrid {
         }
         let mut roots: Vec<usize> = extent.keys().copied().collect();
         // Top of the page first (the larger y), then left to right.
-        roots.sort_by(|a, b| {
+        roots.sort_by_erased(|a, b| {
             let (ea, eb) = (extent[a], extent[b]);
             eb.1.cmp(&ea.1).then(ea.2.cmp(&eb.2))
         });
@@ -500,6 +501,7 @@ impl RulingGrid {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     fn h(x: f32, y: f32, w: f32) -> PathContent {

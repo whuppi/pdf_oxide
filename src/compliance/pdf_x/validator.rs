@@ -2,6 +2,7 @@
 //!
 //! This module provides the main validator that coordinates all PDF/X compliance checks.
 
+use crate::erased_sort::SortErased as _;
 use super::types::{PdfXLevel, XComplianceError, XErrorCode, XValidationResult};
 use crate::document::PdfDocument;
 use crate::error::{Error, Result};
@@ -573,7 +574,7 @@ impl PdfXValidator {
                 // Sorted by ExtGState name so the emitted error order is
                 // stable; see the ColorSpace sweep in validate_colors.
                 let mut gs_names: Vec<&String> = ext_gstate.keys().collect();
-                gs_names.sort();
+                gs_names.sort_erased();
                 for gs_name in gs_names {
                     let Some(gs_obj) = ext_gstate.get(gs_name) else {
                         continue;
@@ -700,7 +701,7 @@ impl PdfXValidator {
                             // errors, so unsorted iteration randomizes a
                             // compliance report's contents between runs.
                             let mut cs_names: Vec<&String> = colorspaces.keys().collect();
-                            cs_names.sort();
+                            cs_names.sort_erased();
                             for name in cs_names {
                                 let Some(cs) = colorspaces.get(name) else {
                                     continue;
@@ -756,7 +757,7 @@ impl PdfXValidator {
                     // Sorted by resource name so the emitted error order is
                     // stable; see the ColorSpace sweep above.
                     let mut sorted_cs: Vec<&String> = colorspaces.keys().collect();
-                    sorted_cs.sort();
+                    sorted_cs.sort_erased();
                     for cs_name in sorted_cs {
                         let Some(cs_obj) = colorspaces.get(cs_name) else {
                             continue;
@@ -809,7 +810,7 @@ impl PdfXValidator {
                         // Sorted by resource name so the emitted error order is
                         // stable; see the ColorSpace sweep above.
                         let mut font_names: Vec<&String> = fonts.keys().collect();
-                        font_names.sort();
+                        font_names.sort_erased();
                         for name in font_names {
                             let Some(font_ref) = fonts.get(name) else {
                                 continue;
@@ -1362,6 +1363,7 @@ pub fn validate_pdf_x(document: &mut PdfDocument, level: PdfXLevel) -> Result<XV
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
     use crate::compliance::pdf_x::XValidationStats;
 

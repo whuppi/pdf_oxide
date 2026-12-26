@@ -33,6 +33,7 @@
 //! - ISO 19005-2:2011 (PDF/A-2)
 //! - ISO 19005-3:2012 (PDF/A-3)
 
+use crate::erased_sort::SortErased as _;
 use super::types::{ComplianceError, ErrorCode, PdfALevel, ValidationResult};
 use super::PdfAValidator;
 use crate::document::PdfDocument;
@@ -2261,7 +2262,7 @@ fn collect_font_objects(
         };
         // In name order, so that the ids a conversion takes are the same every time.
         let mut names: Vec<&String> = fonts.keys().collect();
-        names.sort_unstable();
+        names.sort_erased();
         for name in names {
             let entry = &fonts[name];
             let found_font = match entry.as_reference() {
@@ -2732,6 +2733,7 @@ fn is_known_unembeddable_font(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     #[test]

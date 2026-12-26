@@ -19,6 +19,7 @@
 //! let line_h  = stats.dominant_line_height;  // baseline-to-baseline distance
 //! ```
 
+use crate::erased_sort::SortErased as _;
 use super::TextSpan;
 
 /// Per-page font statistics. Computed in O(n) over the spans.
@@ -184,7 +185,7 @@ fn compute_line_height(spans: &[TextSpan], body_font: &str, dominant_em: f32) ->
     }
 
     // Sort descending (highest y = top of page first in PDF coords).
-    ys.sort_by(|a, b| crate::utils::safe_float_cmp(*b, *a));
+    ys.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*b, *a));
 
     // Deduplicate baselines within 0.5 pt: multiple spans on the same
     // text line (bold run, mixed font) would otherwise inject zero-gaps.
@@ -204,12 +205,13 @@ fn compute_line_height(spans: &[TextSpan], body_font: &str, dominant_em: f32) ->
     if gaps.is_empty() {
         return None;
     }
-    gaps.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+    gaps.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
     Some(gaps[gaps.len() / 2])
 }
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
     use crate::geometry::Rect;
 

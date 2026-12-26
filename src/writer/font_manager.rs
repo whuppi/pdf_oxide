@@ -12,6 +12,7 @@
 //! - ToUnicode CMap for text extraction
 //! - Font subsetting for reduced file size
 
+use crate::erased_sort::SortErased as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -1203,7 +1204,7 @@ impl EmbeddedFont {
                 (subset_gid, self.glyph_width(orig))
             })
             .collect();
-        pairs.sort_by_key(|&(gid, _)| gid);
+        pairs.sort_by_key_erased(|&(gid, _)| gid);
         pairs.dedup_by_key(|&mut (gid, _)| gid);
 
         let mut result = String::from("[");
@@ -1277,7 +1278,7 @@ impl EmbeddedFont {
                 (key, unicode)
             })
             .collect();
-        mappings.sort_by_key(|&(gid, _)| gid);
+        mappings.sort_by_key_erased(|&(gid, _)| gid);
 
         // Write bfchar entries (max 100 per section per PDF spec)
         let chunks: Vec<_> = mappings.chunks(100).collect();
@@ -1398,6 +1399,7 @@ impl EmbeddedFontManager {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     #[test]

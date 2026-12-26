@@ -56,6 +56,7 @@
 //! resource dictionary only they reach is never cut. A content that some
 //! name reaches is read once for both.
 
+use crate::erased_sort::SortErased as _;
 use crate::cancel::CancelCheck;
 use crate::content::operators::Operator;
 use crate::document::PdfDocument;
@@ -1113,7 +1114,7 @@ impl Pruner<'_, '_> {
             let Object::Dictionary(procs) = &*procs else { continue };
             let mut ids: Vec<u32> =
                 procs.values().filter_map(|v| v.as_reference()).map(|r| r.id).collect();
-            ids.sort_unstable();
+            ids.sort_erased();
             for id in ids {
                 self.enter(id, Target::Ready(child.clone()), Some(ctx.clone()), chain, need);
             }
@@ -1403,7 +1404,7 @@ impl Pruner<'_, '_> {
             return Vec::new();
         };
         let mut names: Vec<&String> = sub.dict.keys().collect();
-        names.sort();
+        names.sort_erased();
         names.into_iter().filter_map(|name| sub.dict.get(name).cloned()).collect()
     }
 
@@ -1458,7 +1459,7 @@ impl Pruner<'_, '_> {
             let Object::Dictionary(procs) = &*procs else { continue };
             let mut ids: Vec<u32> =
                 procs.values().filter_map(|v| v.as_reference()).map(|r| r.id).collect();
-            ids.sort_unstable();
+            ids.sort_erased();
             if poison {
                 self.poison_ctx(&child);
             }
@@ -1493,7 +1494,7 @@ impl Pruner<'_, '_> {
                 let mut ids: Vec<u32> = self.doc.all_object_ids();
                 ids.extend(self.staged.keys().copied());
                 ids.extend(self.overrides.keys().copied());
-                ids.sort_unstable();
+                ids.sort_erased();
                 ids.dedup();
                 if !scanning {
                     ids.retain(|&id| self.is_written(id));
@@ -1566,7 +1567,7 @@ impl Pruner<'_, '_> {
                 self.cuts.entry(holder.owner).or_default().push(Cut::Remove { path });
             }
         } else {
-            keep.sort_unstable();
+            keep.sort_erased();
             let keep: Box<[Box<str>]> = keep.into_iter().map(String::into_boxed_str).collect();
             self.cuts.entry(slot.owner).or_default().push(Cut::Keep { path: slot.path, keep });
         }

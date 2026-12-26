@@ -20,6 +20,7 @@
 //! the MCID order would zigzag horizontally across columns — both
 //! defenses against producer bugs that this helper inherits transparently.
 
+use crate::erased_sort::SortErased as _;
 use crate::document::PdfDocument;
 use crate::error::Result;
 use crate::geometry::Rect;
@@ -259,7 +260,7 @@ fn page_article_bead_rects(
 
     // 3. Multi-column: sweep bead x-extents; require ≥2 disjoint bands.
     let mut xs: Vec<(f32, f32)> = beads.iter().map(|r| (r.x, r.x + r.width)).collect();
-    xs.sort_by(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
+    xs.sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
     let mut bands = 1usize;
     let mut cover_right = xs[0].1;
     for &(l, r) in &xs[1..] {
@@ -274,7 +275,7 @@ fn page_article_bead_rects(
 
     // 4. Order-divergence vs naive geometric (top-to-bottom, left-to-right).
     let mut geom: Vec<Rect> = beads.clone();
-    geom.sort_by(|a, b| {
+    geom.sort_by_erased(|a, b| {
         let y = crate::utils::safe_float_cmp(b.y, a.y); // larger y = higher on page
         if y != std::cmp::Ordering::Equal {
             return y;
@@ -339,6 +340,7 @@ pub(crate) fn build_context(doc: &PdfDocument, page_index: usize) -> ReadingOrde
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
     use std::path::PathBuf;
 

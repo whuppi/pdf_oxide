@@ -20,6 +20,7 @@
 //! two streams whose digests agree are compared the same way, piece by
 //! piece, before one is replaced by the other.
 
+use crate::erased_sort::SortErased as _;
 use crate::cancel::CancelCheck;
 use crate::document::{PdfDocument, StreamHead};
 use crate::error::{Error, Result};
@@ -224,7 +225,7 @@ fn shared_plain(origins: &[Origin<'_>], plain: Vec<Plain>, cancel: &CancelCheck)
     }
     let mut keep: Vec<usize> =
         by_data.into_values().filter(|group| group.len() > 1).flatten().collect();
-    keep.sort_unstable();
+    keep.sort_erased();
     let mut plain: Vec<Option<Plain>> = plain.into_iter().map(Some).collect();
     Ok(keep.into_iter().filter_map(|index| plain[index].take()).collect())
 }
@@ -403,7 +404,7 @@ impl Hashing<'_, '_> {
     ) -> Result<bool> {
         let mut keys: Vec<&String> =
             dict.keys().filter(|key| !(stream && key.as_str() == "Length")).collect();
-        keys.sort_unstable();
+        keys.sort_erased();
         hasher.update([b'd']);
         hasher.update((keys.len() as u64).to_le_bytes());
         for key in keys {
@@ -554,7 +555,7 @@ pub(crate) fn find(origins: &[Origin<'_>], cancel: &CancelCheck) -> Result<HashM
     };
     let mut aliases: HashMap<u32, u32> = HashMap::new();
     let mut groups: Vec<Vec<usize>> = groups.into_values().filter(|g| g.len() > 1).collect();
-    groups.sort_unstable();
+    groups.sort_erased();
     for group in groups {
         // The digest of each kept stream, with the candidate that holds it.
         let mut kept: HashMap<Digest32, (u32, usize)> = HashMap::new();
@@ -566,7 +567,7 @@ pub(crate) fn find(origins: &[Origin<'_>], cancel: &CancelCheck) -> Result<HashM
                 members.push((c.out, digest, index));
             }
         }
-        members.sort_unstable();
+        members.sort_erased();
         for (out, digest, index) in members {
             cancel.check()?;
             match kept.get(&digest) {

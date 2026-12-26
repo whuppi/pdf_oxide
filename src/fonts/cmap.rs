@@ -21,11 +21,11 @@
 //!   - Support for 100k+ entry CMaps
 //!   - 20-40% faster parsing performance
 
+use crate::erased_sort::SortErased as _;
 use crate::cache::MutexExt;
 // ── pdf_manipulator patch: a CMap that cannot grow is a typed error ──
 use crate::error::{Error, Result};
 // ── end pdf_manipulator patch ──
-use regex::Regex;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -162,7 +162,7 @@ impl CMap {
         if singles.len() < MIN_RUN {
             return;
         }
-        singles.sort_unstable_by_key(|&(c, _)| c);
+        singles.sort_by_key_erased(|&(c, _)| c);
 
         let mut i = 0;
         while i < singles.len() {
@@ -185,7 +185,7 @@ impl CMap {
             }
             i = j + 1;
         }
-        self.ranges.sort_unstable_by_key(|r| r.start);
+        self.ranges.sort_by_key_erased(|r| r.start);
     }
 
     // ── pdf_manipulator patch: the mappings of a CMap, for the redaction font scrub ──
@@ -201,7 +201,7 @@ impl CMap {
                 }
             }
         }
-        out.sort_by_key(|(code, _)| *code);
+        out.sort_by_key_erased(|(code, _)| *code);
         out
     }
 
@@ -742,8 +742,6 @@ pub(crate) fn parse_wmode_directive_public(content: &str) -> Option<u8> {
 }
 
 fn parse_wmode_directive(content: &str) -> Option<u8> {
-    static RE: std::sync::LazyLock<Regex> =
-        std::sync::LazyLock::new(|| Regex::new(r"/WMode\s+([0-9]+)\s+def").unwrap());
     // PostScript comments run from `%` to end-of-line (Adobe PostScript
     // Language Reference §3.3.1). Strip them so a commented-out directive
     // like `% /WMode 1 def` does not flip the writing mode. Keep newlines
@@ -759,8 +757,7 @@ fn parse_wmode_directive(content: &str) -> Option<u8> {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let caps = RE.captures(&cleaned)?;
-    let value: u32 = caps[1].parse().ok()?;
+    let value: u32 = scan::wmode(&cleaned)?.parse().ok()?;
     match value {
         0 => Some(0),
         1 => Some(1),
@@ -788,11 +785,9 @@ fn parse_wmode_directive(content: &str) -> Option<u8> {
 /// Returns 1 if the line does not contain a valid codespace pair, or 2 if at
 /// least one 2-byte (4-hex-digit) entry is found.
 fn parse_codespacerange_line_width(line: &str) -> u8 {
-    static RE: std::sync::LazyLock<Regex> =
-        std::sync::LazyLock::new(|| Regex::new(r"<([^>]*)>\s*<([^>]*)>").unwrap());
 
     let mut max_width: u8 = 1;
-    for caps in RE.captures_iter(line) {
+    for caps in scan::pairs(line) {
         let lo_hex = caps[1].trim().replace(char::is_whitespace, "");
         let hi_hex = caps[2].trim().replace(char::is_whitespace, "");
         // 4 or more hex digits mean ≥2-byte codes.
@@ -812,12 +807,10 @@ fn parse_codespacerange_line_width(line: &str) -> u8 {
 /// Supports multiple pairs per line, hex code points, ligatures, escape sequences,
 /// and flexible whitespace inside angle brackets.
 fn parse_bfchar_line(line: &str) -> Vec<(u32, String)> {
-    static RE: std::sync::LazyLock<Regex> =
-        std::sync::LazyLock::new(|| Regex::new(r"<([^>]*)>\s*<([^>]*)>").unwrap());
 
     let mut results = Vec::new();
 
-    for caps in RE.captures_iter(line) {
+    for caps in scan::pairs(line) {
         let parsed = (|| -> Option<(u32, String)> {
             let src_str = caps[1].trim().replace(char::is_whitespace, "");
             let src = u32::from_str_radix(&src_str, 16).ok()?;
@@ -899,10 +892,7 @@ fn parse_bfchar_line(line: &str) -> Vec<(u32, String)> {
 /// several, and a producer may end lines with a bare CR, which `str::lines`
 /// does not split on.
 fn range_entries(section: &str) -> impl Iterator<Item = &str> {
-    static RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        Regex::new(r"<[^>]*>\s*<[^>]*>\s*(?:\[(?:\s*<[^>]*>\s*)*\]|<[^>]*>)").unwrap()
-    });
-    RE.find_iter(section).map(|m| m.as_str())
+    scan::range_entries(section).into_iter()
 }
 // ── end pdf_manipulator patch ──
 
@@ -916,35 +906,23 @@ fn range_entries(section: &str) -> impl Iterator<Item = &str> {
 ///
 /// This function supports both formats and flexible whitespace within angle brackets.
 fn parse_bfrange_line(line: &str) -> Option<Vec<(u32, String)>> {
-    static RE_SEQ: std::sync::LazyLock<Regex> =
-        std::sync::LazyLock::new(|| Regex::new(r"<([^>]*)>\s*<([^>]*)>\s*<([^>]*)>").unwrap());
-    static RE_ARRAY: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        Regex::new(r"<([^>]*)>\s*<([^>]*)>\s*\[((?:\s*<[^>]+>\s*)+)\]").unwrap()
-    });
 
     // Try format 2 first (array format)
     // Example: <005F> <0061> [<00660066> <00660069> <00660066006C>]
     // Maps codes 0x5F, 0x60, 0x61 to "ff", "fi", "ffl" respectively
-    if let Some(caps) = RE_ARRAY.captures(line) {
+    if let Some(caps) = scan::pair_array(line) {
         let start_str = caps[1].trim().replace(char::is_whitespace, "");
         let end_str = caps[2].trim().replace(char::is_whitespace, "");
         let start = u32::from_str_radix(&start_str, 16).ok()?;
         let end = u32::from_str_radix(&end_str, 16).ok()?;
-        let array_str = &caps[3];
+        let array_str = caps[3];
 
         // Extract all destination hex strings from array
         // Each can be a single Unicode code point OR multiple code points (for ligatures)
-        static RE_HEX: std::sync::LazyLock<Regex> =
-            std::sync::LazyLock::new(|| Regex::new(r"<([^>]*)>").unwrap());
-        let dst_hexes: Vec<String> = RE_HEX
-            .captures_iter(array_str)
-            .filter_map(|cap| {
-                let s = cap
-                    .get(1)
-                    .unwrap()
-                    .as_str()
-                    .trim()
-                    .replace(char::is_whitespace, "");
+        let dst_hexes: Vec<String> = scan::insides(array_str)
+            .into_iter()
+            .filter_map(|inside| {
+                let s = inside.trim().replace(char::is_whitespace, "");
                 if !s.is_empty() {
                     Some(s)
                 } else {
@@ -1047,7 +1025,7 @@ fn parse_bfrange_line(line: &str) -> Option<Vec<(u32, String)>> {
     }
 
     // Try format 1 (sequential format)
-    if let Some(caps) = RE_SEQ.captures(line) {
+    if let Some(caps) = scan::triple(line) {
         let start_str = caps[1].trim().replace(char::is_whitespace, "");
         let end_str = caps[2].trim().replace(char::is_whitespace, "");
         let dst_start_str = caps[3].trim().replace(char::is_whitespace, "");
@@ -1100,6 +1078,7 @@ pub fn parse_cid_to_unicode(data: &[u8]) -> Result<CMap> {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     #[test]
@@ -1524,5 +1503,158 @@ endcmap
             cmap.wmode, 0,
             "/WMode 2 def is non-standard; parser must fall back to horizontal"
         );
+    }
+}
+
+/// Hand-written scanners for the fixed token shapes of a CMap, in place of a
+/// regex engine.
+mod scan {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
+    /// One `<...>` token: where it starts, where it ends (after `>`), its inside.
+    #[derive(Clone, Copy)]
+    struct Tok<'a> {
+        start: usize,
+        end: usize,
+        inner: &'a str,
+    }
+
+    fn tokens(s: &str) -> Vec<Tok<'_>> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        while let Some(open) = s[at..].find('<') {
+            let start = at + open;
+            let Some(close) = s[start..].find('>') else { break };
+            let end = start + close + 1;
+            out.push(Tok { start, end, inner: &s[start + 1..end - 1] });
+            at = end;
+        }
+        out
+    }
+
+    fn blank(s: &str, from: usize, to: usize) -> bool {
+        s[from..to].chars().all(char::is_whitespace)
+    }
+
+    /// Every `<a> <b>`, in order, none overlapping: whole, a, b.
+    pub(super) fn pairs(s: &str) -> Vec<[&str; 3]> {
+        let toks = tokens(s);
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i + 1 < toks.len() {
+            let (a, b) = (toks[i], toks[i + 1]);
+            if blank(s, a.end, b.start) {
+                out.push([&s[a.start..b.end], a.inner, b.inner]);
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    /// The first `<a> <b> <c>`: whole, a, b, c.
+    pub(super) fn triple(s: &str) -> Option<[&str; 4]> {
+        let toks = tokens(s);
+        toks.windows(3).find_map(|w| {
+            (blank(s, w[0].end, w[1].start) && blank(s, w[1].end, w[2].start))
+                .then(|| [&s[w[0].start..w[2].end], w[0].inner, w[1].inner, w[2].inner])
+        })
+    }
+
+    /// Where the array that opens at `open` (a `[`) closes, when it holds only
+    /// `<...>` tokens and blanks: the position after `]`, and how many tokens.
+    fn array_end(s: &str, open: usize) -> Option<(usize, usize)> {
+        let mut at = open + 1;
+        let mut count = 0;
+        loop {
+            let rest = &s[at..];
+            let trimmed = rest.trim_start();
+            at += rest.len() - trimmed.len();
+            match trimmed.as_bytes().first()? {
+                b']' => return Some((at + 1, count)),
+                b'<' => {
+                    at += trimmed.find('>')? + 1;
+                    count += 1;
+                },
+                _ => return None,
+            }
+        }
+    }
+
+    /// `<a> <b>` followed by an array at token `i`: the position after `]`
+    /// and the array's inside.
+    fn pair_then_array<'a>(s: &'a str, toks: &[Tok<'a>], i: usize) -> Option<(usize, &'a str, usize)> {
+        let (a, b) = (toks.get(i)?, toks.get(i + 1)?);
+        if !blank(s, a.end, b.start) {
+            return None;
+        }
+        let rest = &s[b.end..];
+        let open = b.end + (rest.len() - rest.trim_start().len());
+        if s.as_bytes().get(open) != Some(&b'[') {
+            return None;
+        }
+        let (end, count) = array_end(s, open)?;
+        Some((end, &s[open + 1..end - 1], count))
+    }
+
+    /// The first `<a> <b> [<x> ...]` with at least one non-empty token in the
+    /// array: whole, a, b, the array's inside.
+    pub(super) fn pair_array(s: &str) -> Option<[&str; 4]> {
+        let toks = tokens(s);
+        (0..toks.len()).find_map(|i| {
+            let (end, inside, count) = pair_then_array(s, &toks, i)?;
+            (count > 0 && !inside.contains("<>"))
+                .then(|| [&s[toks[i].start..end], toks[i].inner, toks[i + 1].inner, inside])
+        })
+    }
+
+    /// Every range entry, `<a> <b> <c>` or `<a> <b> [...]`, in order.
+    pub(super) fn range_entries(s: &str) -> Vec<&str> {
+        let toks = tokens(s);
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i + 1 < toks.len() {
+            if let Some((end, _, _)) = pair_then_array(s, &toks, i) {
+                out.push(&s[toks[i].start..end]);
+                while i < toks.len() && toks[i].start < end {
+                    i += 1;
+                }
+            } else if i + 2 < toks.len()
+                && blank(s, toks[i].end, toks[i + 1].start)
+                && blank(s, toks[i + 1].end, toks[i + 2].start)
+            {
+                out.push(&s[toks[i].start..toks[i + 2].end]);
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    /// The inside of every `<...>`.
+    pub(super) fn insides(s: &str) -> Vec<&str> {
+        tokens(s).into_iter().map(|t| t.inner).collect()
+    }
+
+    /// The digits of the first `/WMode <digits> def`.
+    pub(super) fn wmode(s: &str) -> Option<&str> {
+        let mut at = 0;
+        while let Some(found) = s[at..].find("/WMode") {
+            let after = at + found + "/WMode".len();
+            at = after;
+            let rest = &s[after..];
+            let value = rest.trim_start();
+            if value.len() == rest.len() {
+                continue;
+            }
+            let digits = value.len() - value.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            let tail = &value[digits..];
+            let def = tail.trim_start();
+            if digits > 0 && def.len() < tail.len() && def.starts_with("def") {
+                return Some(&value[..digits]);
+            }
+        }
+        None
     }
 }

@@ -44,6 +44,7 @@
 //! font maps a walk reached, and one font program at a time: a content is
 //! never held.
 
+use crate::erased_sort::SortErased as _;
 pub(crate) mod cff;
 pub(crate) mod truetype;
 
@@ -447,7 +448,7 @@ impl<'a> Collector<'a> {
         let source_ids: HashSet<u32> = ids.iter().copied().collect();
         ids.extend(self.staged.keys().copied().filter(|id| !source_ids.contains(id)));
         ids.extend(self.overrides.keys().copied().filter(|id| !source_ids.contains(id)));
-        ids.sort_unstable();
+        ids.sort_erased();
         ids.dedup();
         for id in ids {
             self.cancel.check()?;
@@ -560,7 +561,7 @@ impl<'a> Collector<'a> {
 
         let mut out = HashMap::new();
         let mut ids: Vec<u32> = sets.keys().copied().collect();
-        ids.sort_unstable();
+        ids.sort_erased();
         for id in ids {
             if self.cancel.check().is_err() {
                 break;

@@ -19,6 +19,7 @@
 //! does, which is the right trade-off for visual fidelity when fonts
 //! substitute.
 
+use crate::erased_sort::SortErased as _;
 use crate::layout::text_block::TextSpan;
 
 /// A horizontal line of text spans extracted from a PDF page.
@@ -154,7 +155,7 @@ pub(crate) fn group_spans_into_lines(spans: Vec<TextSpan>) -> Vec<Line> {
     // earlier-x span if Y tolerance bridged two lines).
     for line in &mut lines {
         line.spans
-            .sort_by(|a, b| crate::utils::safe_float_cmp(a.bbox.x, b.bbox.x));
+            .sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.bbox.x, b.bbox.x));
     }
 
     lines

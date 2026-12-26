@@ -11,6 +11,7 @@
 //! too, whose rows the engine's readers keep, and the geometry of the two
 //! cannot tell them apart.
 
+use crate::erased_sort::SortErased as _;
 use crate::layout::TextSpan;
 
 /// The sequence number the first field value of a page carries: the spans an
@@ -59,11 +60,11 @@ pub(crate) fn order(spans: &[TextSpan]) -> Option<Vec<TextSpan>> {
     if heights.is_empty() {
         return None;
     }
-    heights.sort_by(|a, b| a.total_cmp(b));
+    heights.sort_by_erased(|a, b| a.total_cmp(b));
     let line = heights[heights.len() / 2].max(1.0);
 
     let mut reading: Vec<usize> = (0..n).collect();
-    reading.sort_by(|&a, &b| {
+    reading.sort_by_erased(|&a, &b| {
         hi(&spans[b])
             .total_cmp(&hi(&spans[a]))
             .then_with(|| spans[a].bbox.left().total_cmp(&spans[b].bbox.left()))
@@ -208,7 +209,7 @@ pub(crate) fn order(spans: &[TextSpan]) -> Option<Vec<TextSpan>> {
     let mut out = Vec::with_capacity(n);
     for bi in result {
         let mut members = blocks[bi].members.clone();
-        members.sort_by(|&a, &b| {
+        members.sort_by_erased(|&a, &b| {
             hi(&spans[b])
                 .total_cmp(&hi(&spans[a]))
                 .then_with(|| spans[a].bbox.left().total_cmp(&spans[b].bbox.left()))
@@ -220,6 +221,7 @@ pub(crate) fn order(spans: &[TextSpan]) -> Option<Vec<TextSpan>> {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
     use crate::geometry::Rect;
 

@@ -40,6 +40,7 @@
 //!
 //! Phase 5.1
 
+use crate::erased_sort::SortErased as _;
 use crate::layout::TextSpan;
 use log::debug;
 
@@ -435,7 +436,7 @@ pub fn calculate_statistics(mut gaps: Vec<f32>) -> Option<GapStatistics> {
     let std_dev = variance.sqrt();
 
     // Sort for percentile calculations
-    gaps.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+    gaps.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
 
     // Calculate percentiles using linear interpolation
     let p10 = percentile(&gaps, 0.10);
@@ -562,7 +563,7 @@ fn detect_word_boundary_threshold(spans: &[TextSpan]) -> Option<f32> {
     }
 
     // Sort gaps
-    gaps.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+    gaps.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*a, *b));
 
     // Compute 75th percentile using linear interpolation
     let p75 = percentile(&gaps, 0.75);
@@ -792,6 +793,7 @@ fn percentile(sorted_values: &[f32], percentile: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     #[test]

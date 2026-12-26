@@ -17,6 +17,7 @@
 //!
 //! Single process, release speed — no Python, no per-doc subprocess.
 
+use crate::erased_sort::SortErased as _;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -26,7 +27,7 @@ use pdf_oxide::document::PdfDocument;
 fn collect_pdfs(dir: &Path, out: &mut Vec<PathBuf>) {
     if let Ok(entries) = std::fs::read_dir(dir) {
         let mut entries: Vec<_> = entries.flatten().map(|e| e.path()).collect();
-        entries.sort();
+        entries.sort_erased();
         for p in entries {
             if p.is_dir() {
                 collect_pdfs(&p, out);

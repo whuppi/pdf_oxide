@@ -6,6 +6,7 @@
 //!
 //! This is a fallback mechanism used only when standard xref parsing fails.
 
+use crate::erased_sort::SortErased as _;
 use crate::error::{Error, Result};
 use crate::object::{Object, ObjectRef};
 use crate::xref::{CrossRefTable, XRefEntry};
@@ -478,7 +479,7 @@ fn synthesize_catalog_from_pages<R: Read + Seek>(
             "Could not find catalog or any page in reconstructed xref".to_string(),
         ));
     }
-    page_objs.sort_unstable();
+    page_objs.sort_erased();
     log::info!("Recovery: synthesizing flat /Pages over {} orphan pages", page_objs.len());
     let Some(pages_num) = max_obj.checked_add(2) else {
         return Err(Error::InvalidPdf(
@@ -571,7 +572,7 @@ fn recover_from_objstms<R: Read + Seek>(
         // the sibling non-object-stream path already uses
         // (`smallest_object_numbers`), so use it here too.
         let mut contained: Vec<(u32, Object)> = contained.into_iter().collect();
-        contained.sort_by_key(|(num, _)| *num);
+        contained.sort_by_key_erased(|(num, _)| *num);
         for (num, obj) in contained {
             match obj
                 .as_dict()
@@ -621,7 +622,7 @@ fn recover_from_objstms<R: Read + Seek>(
     if page_objs.is_empty() {
         return None;
     }
-    page_objs.sort_unstable();
+    page_objs.sort_erased();
     log::info!("Recovery: flat /Pages over {} ObjStm-packed pages", page_objs.len());
     let synth_catalog = free_base;
     let pages_num = free_base + 1;
@@ -693,14 +694,16 @@ pub fn search_nearby_for_object<R: Read + Seek>(
     let buffer = &buffer[..bytes_read];
 
     // Look for "N G obj" marker
-    let pattern = format!(r"{} \d+ obj", obj_id);
-    let re = match regex::bytes::Regex::new(&pattern) {
-        Ok(r) => r,
-        Err(_) => return Err(Error::ObjectNotFound(obj_id, 0)),
-    };
+    // Look for "N G obj": the id, one space, digits, one space, `obj`.
+    let id = format!("{} ", obj_id);
+    let found = (0..buffer.len()).find(|&at| {
+        let Some(rest) = buffer[at..].strip_prefix(id.as_bytes()) else { return false };
+        let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+        digits > 0 && rest[digits..].starts_with(b" obj")
+    });
 
-    if let Some(mat) = re.find(buffer) {
-        let obj_offset = start + mat.start() as u64;
+    if let Some(at) = found {
+        let obj_offset = start + at as u64;
         log::debug!(
             "Found object {} at offset {} (expected {})",
             obj_id,
@@ -716,6 +719,7 @@ pub fn search_nearby_for_object<R: Read + Seek>(
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
     use std::io::Cursor;
 

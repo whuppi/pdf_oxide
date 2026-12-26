@@ -12,6 +12,7 @@
 //! A glyph is written per code, so two codes of one glyph may take two widths,
 //! and a composite glyph is written as its contours, scaled with them.
 
+use crate::erased_sort::SortErased as _;
 use super::sfnt::{mac_cmap, with_cmap};
 use crate::host::font_subset::truetype::tables;
 
@@ -205,7 +206,7 @@ pub(crate) fn scaled(face_bytes: &[u8], glyphs_of: &[(u8, u16, f32)]) -> Option<
         post[..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
         parts.push((*b"post", post));
     }
-    parts.sort_by_key(|(tag, _)| *tag);
+    parts.sort_by_key_erased(|(tag, _)| *tag);
 
     // A table directory with the offsets left for `with_cmap`, which lays the
     // tables out and sets every checksum.

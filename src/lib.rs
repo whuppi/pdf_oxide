@@ -140,6 +140,7 @@
 // `fips` and `legacy-crypto` are mutually exclusive: FIPS 140-3 forbids MD5
 // and RC4, which `legacy-crypto` pulls in. Build FIPS without legacy crypto:
 //   cargo build --no-default-features --features fips,icc
+use crate::erased_sort::SortErased as _;
 #[cfg(all(feature = "fips", feature = "legacy-crypto"))]
 compile_error!(
     "Features `fips` and `legacy-crypto` are mutually exclusive. \
@@ -163,6 +164,7 @@ pub mod error;
 
 // General-purpose caching utilities
 pub(crate) mod cache;
+pub(crate) mod erased_sort;
 
 // Core PDF parsing
 pub mod document;
@@ -371,6 +373,7 @@ pub use parallel::{extract_all_markdown_parallel, extract_all_text_parallel, Par
 // Internal utilities
 pub(crate) mod utils {
     //! Internal utility functions for the library.
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
 
     use std::cmp::Ordering;
 
@@ -636,7 +639,7 @@ pub(crate) mod utils {
         }
 
         let mut widths: Vec<f32> = items.iter().map(|it| get_bbox(it).width.max(1.0)).collect();
-        widths.sort_by(|a, b| safe_float_cmp(*a, *b));
+        widths.sort_by_erased(|a, b| safe_float_cmp(*a, *b));
         let tol = widths[widths.len() / 2].max(1.0);
 
         let centers: Vec<f32> = items
@@ -651,7 +654,7 @@ pub(crate) mod utils {
         // Right-to-left pass assigning column ids. Stable sort keeps ties
         // in input order, so clustering is deterministic.
         let mut order: Vec<usize> = (0..items.len()).collect();
-        order.sort_by(|&a, &b| safe_float_cmp(centers[b], centers[a]));
+        order.sort_by_erased(|&a, &b| safe_float_cmp(centers[b], centers[a]));
 
         let mut column = vec![0u32; items.len()];
         let mut current = 0u32;
@@ -670,7 +673,7 @@ pub(crate) mod utils {
 
         // Column ascending (columns were numbered right-to-left above),
         // then top-to-bottom within a column. Both keys are total orders.
-        order.sort_by(|&a, &b| {
+        order.sort_by_erased(|&a, &b| {
             column[a]
                 .cmp(&column[b])
                 .then_with(|| safe_float_cmp(ys[b], ys[a]))
@@ -733,7 +736,7 @@ pub(crate) mod utils {
             .iter()
             .all(|it| get_y(it).is_finite() && get_x(it).is_finite());
         if !all_finite {
-            items.sort_by(|a, b| row_aware_span_cmp(get_y(a), get_x(a), get_y(b), get_x(b)));
+            items.sort_by_erased(|a, b| row_aware_span_cmp(get_y(a), get_x(a), get_y(b), get_x(b)));
             return;
         }
         // Cached-key stable sort. `total_cmp` matches `safe_float_cmp` for the
@@ -850,7 +853,7 @@ pub(crate) mod utils {
         // Positions within `indices`, topmost baseline first, so a row is
         // always seeded by its upper edge.
         let mut order: Vec<usize> = (0..indices.len()).collect();
-        order.sort_by(|&a, &b| {
+        order.sort_by_erased(|&a, &b| {
             safe_float_cmp(all_spans[indices[b]].bbox.y, all_spans[indices[a]].bbox.y)
         });
 
@@ -967,7 +970,7 @@ pub(crate) mod utils {
                 let mut candidates = near(&rows_by_baseline, base_i);
                 candidates.extend(near(&rows_by_top, top_i));
                 // Row order, so a tie still resolves to the row seeded first.
-                candidates.sort_unstable();
+                candidates.sort_erased();
                 candidates.dedup();
                 let best = candidates
                     .into_iter()
@@ -1047,6 +1050,7 @@ pub(crate) mod utils {
 
     #[cfg(test)]
     mod tests {
+        #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
         use super::*;
 
         /// Build a span at an explicit baseline/height for the row-snapping
@@ -1127,7 +1131,7 @@ pub(crate) mod utils {
             let mut a = raw.clone();
             let mut b = raw.clone();
             sort_by_row_band(&mut a, |t| t.0, |t| t.1);
-            b.sort_by(|p, q| row_aware_span_cmp(p.0, p.1, q.0, q.1));
+            b.sort_by_erased(|p, q| row_aware_span_cmp(p.0, p.1, q.0, q.1));
             assert_eq!(a, b, "cached-key sort must match the comparator permutation");
         }
 
@@ -1224,7 +1228,7 @@ pub(crate) mod utils {
             items[23].1.x = f32::INFINITY;
             let sorted = sort_vertical_tategaki(items, |it| &it.1);
             let mut ids: Vec<usize> = sorted.iter().map(|it| it.0).collect();
-            ids.sort_unstable();
+            ids.sort_erased();
             assert_eq!(ids, (0..32).collect::<Vec<_>>());
         }
 
@@ -1241,7 +1245,7 @@ pub(crate) mod utils {
         #[test]
         fn test_sort_with_nan_does_not_panic() {
             let mut values = [3.0_f32, f32::NAN, 1.0, f32::NAN, 2.0, f32::NAN, 0.5];
-            values.sort_by(|a, b| safe_float_cmp(*a, *b));
+            values.sort_by_erased(|a, b| safe_float_cmp(*a, *b));
             // NaN values should sort to the end (NaN > all numbers)
             assert!(values[0..4].iter().all(|v| !v.is_nan()));
             assert!(values[4..].iter().all(|v| v.is_nan()));
@@ -1311,7 +1315,7 @@ pub(crate) mod utils {
                     id: "r2-c3",
                 },
             ];
-            cells.sort_by(|a, b| row_aware_span_cmp(a.y, a.x, b.y, b.x));
+            cells.sort_by_erased(|a, b| row_aware_span_cmp(a.y, a.x, b.y, b.x));
             let order: Vec<&str> = cells.iter().map(|c| c.id).collect();
             assert_eq!(
                 order,
@@ -1329,7 +1333,7 @@ pub(crate) mod utils {
                 (50.0, 0.0, "middle"),
                 (10.0, 0.0, "bottom"),
             ];
-            rows.sort_by(|a, b| row_aware_span_cmp(a.0, a.1, b.0, b.1));
+            rows.sort_by_erased(|a, b| row_aware_span_cmp(a.0, a.1, b.0, b.1));
             assert_eq!(rows[0].2, "top");
             assert_eq!(rows[1].2, "middle");
             assert_eq!(rows[2].2, "bottom");
@@ -1343,7 +1347,7 @@ pub(crate) mod utils {
             let mut v: Vec<(f32, f32)> = (0..200)
                 .map(|i| ((i as f32) * 0.73, ((i * 17) % 500) as f32))
                 .collect();
-            v.sort_by(|a, b| row_aware_span_cmp(a.0, a.1, b.0, b.1));
+            v.sort_by_erased(|a, b| row_aware_span_cmp(a.0, a.1, b.0, b.1));
         }
 
         /// #656/#657: the RTL variant keeps rows top-to-bottom but orders
@@ -1445,7 +1449,7 @@ pub(crate) mod utils {
             let mut by_key = data.to_vec();
             sort_by_row_band(&mut by_key, |it| it.0, |it| it.1);
             let mut by_cmp = data.to_vec();
-            by_cmp.sort_by(|a, b| row_aware_span_cmp(a.0, a.1, b.0, b.1));
+            by_cmp.sort_by_erased(|a, b| row_aware_span_cmp(a.0, a.1, b.0, b.1));
             assert_eq!(by_key, by_cmp);
         }
 
@@ -1457,7 +1461,7 @@ pub(crate) mod utils {
                 (100.0, 50.0, "mid"),
                 (100.0, 90.0, "rightmost"),
             ];
-            row.sort_by(|a, b| row_aware_span_cmp_rtl(a.0, a.1, b.0, b.1));
+            row.sort_by_erased(|a, b| row_aware_span_cmp_rtl(a.0, a.1, b.0, b.1));
             // Rightmost (highest X) reads first in RTL.
             assert_eq!(["rightmost", "mid", "leftmost"], [row[0].2, row[1].2, row[2].2]);
         }
@@ -1470,7 +1474,7 @@ pub(crate) mod utils {
                 (100.0, 0.0, "top"),
                 (50.0, 0.0, "middle"),
             ];
-            rows.sort_by(|a, b| row_aware_span_cmp_rtl(a.0, a.1, b.0, b.1));
+            rows.sort_by_erased(|a, b| row_aware_span_cmp_rtl(a.0, a.1, b.0, b.1));
             assert_eq!(["top", "middle", "bottom"], [rows[0].2, rows[1].2, rows[2].2]);
         }
 
@@ -1480,7 +1484,7 @@ pub(crate) mod utils {
             let mut v: Vec<(f32, f32)> = (0..200)
                 .map(|i| ((i as f32) * 0.73, ((i * 17) % 500) as f32))
                 .collect();
-            v.sort_by(|a, b| row_aware_span_cmp_rtl(a.0, a.1, b.0, b.1));
+            v.sort_by_erased(|a, b| row_aware_span_cmp_rtl(a.0, a.1, b.0, b.1));
         }
 
         /// Sort a large array with mixed NaN/normal values to stress-test.
@@ -1492,7 +1496,7 @@ pub(crate) mod utils {
                 values[i] = f32::NAN;
             }
             // Must not panic
-            values.sort_by(|a, b| safe_float_cmp(*a, *b));
+            values.sort_by_erased(|a, b| safe_float_cmp(*a, *b));
         }
 
         #[test]
@@ -1537,6 +1541,7 @@ pub const NAME: &str = env!("CARGO_PKG_NAME");
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     #[test]

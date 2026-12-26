@@ -8,6 +8,7 @@
 //!   cargo run --release --bin validate_structured -- --output report.html
 //!   cargo run --release --bin validate_structured -- --verbose
 
+use crate::erased_sort::SortErased as _;
 use pdf_oxide::document::PdfDocument;
 use pdf_oxide::extractors::{DocumentElement, StructuredDocument, StructuredExtractor};
 use serde::{Deserialize, Serialize};
@@ -423,7 +424,7 @@ fn print_summary(summary: &ValidationSummary, verbose: bool) {
 
     println!("\nBreakdown by Category:");
     let mut categories: Vec<_> = summary.by_category.iter().collect();
-    categories.sort_by_key(|(name, _)| *name);
+    categories.sort_by_key_erased(|(name, _)| *name);
     for (category, stats) in categories {
         println!(
             "  {:15} : {:3} total, {:3} ok, {:3} failed ({:.1}%), avg {:.1} elements",
@@ -453,7 +454,7 @@ fn print_summary(summary: &ValidationSummary, verbose: bool) {
     if verbose {
         println!("\nTop 10 PDFs by Element Count:");
         let mut sorted_results = summary.results.clone();
-        sorted_results.sort_by_key(|r| std::cmp::Reverse(r.total_elements));
+        sorted_results.sort_by_key_erased(|r| std::cmp::Reverse(r.total_elements));
         for (i, result) in sorted_results.iter().take(10).enumerate() {
             println!(
                 "  {}. {}/{} - {} elements ({} headers, {} paragraphs, {} lists)",
@@ -529,7 +530,7 @@ fn generate_html_report(summary: &ValidationSummary, output_path: &Path) -> std:
         "<tr><th>Category</th><th>Total</th><th>Successful</th><th>Failed</th><th>Success Rate</th><th>Avg Elements</th></tr>"
     )?;
     let mut categories: Vec<_> = summary.by_category.iter().collect();
-    categories.sort_by_key(|(name, _)| *name);
+    categories.sort_by_key_erased(|(name, _)| *name);
     for (category, stats) in categories {
         writeln!(
             file,

@@ -11,6 +11,7 @@
 //! only for non-tagged pages whose beads cover ≥80% of the page text. With no
 //! bead rects the geometric path runs unchanged (fails closed).
 
+use crate::erased_sort::SortErased as _;
 use crate::error::Result;
 use crate::geometry::{Point, Rect};
 use crate::layout::TextSpan;
@@ -50,7 +51,7 @@ fn span_center(span: &TextSpan) -> Point {
 /// Sort indices into `spans` top-to-bottom (Y descending), then left-to-right
 /// (X ascending) — matching `SimpleStrategy`'s convention for a single region.
 fn sort_reading_within_region(indices: &mut [usize], spans: &[TextSpan]) {
-    indices.sort_by(|&a, &b| {
+    indices.sort_by_erased(|&a, &b| {
         let y = crate::utils::safe_float_cmp(spans[b].bbox.y, spans[a].bbox.y);
         if y != std::cmp::Ordering::Equal {
             return y;
@@ -135,6 +136,7 @@ impl ReadingOrderStrategy for ArticleThreadStrategy {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
     use crate::geometry::Rect;
     use crate::layout::TextSpan;

@@ -6,6 +6,7 @@
 //! - **Style Preservation**: Font weight, italics, and color attributes
 //! - **Proper Escaping**: XSS-safe HTML output
 
+use crate::erased_sort::SortErased as _;
 use crate::error::Result;
 use crate::layout::FontWeight;
 use crate::pipeline::{OrderedTextSpan, StructRole, TextPipelineConfig};
@@ -362,7 +363,7 @@ impl HtmlOutputConverter {
 
         // Sort by reading order
         let mut sorted: Vec<_> = spans.iter().collect();
-        sorted.sort_by_key(|s| s.reading_order);
+        sorted.sort_by_key_erased(|s| s.reading_order);
 
         let mut result = String::new();
 
@@ -410,7 +411,7 @@ impl HtmlOutputConverter {
 
         // Sort by reading order
         let mut sorted: Vec<_> = spans.iter().collect();
-        sorted.sort_by_key(|s| s.reading_order);
+        sorted.sort_by_key_erased(|s| s.reading_order);
 
         // Calculate base font size for heading detection (shared with markdown).
         let base_font_size = super::base_heading_font_size(&sorted, config.output.detect_headings);
@@ -813,7 +814,7 @@ impl HtmlOutputConverter {
             }
             // Reading order, not arrival order: a recovered span belongs where
             // it was read, not appended wherever the loop happened to end.
-            orphans.sort_by_key(|s| s.reading_order);
+            orphans.sort_by_key_erased(|s| s.reading_order);
             let mut recovered = String::new();
             for orphan in orphans {
                 if !recovered.is_empty() {
@@ -1008,6 +1009,7 @@ impl HtmlOutputConverter {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     /// The HTML converter gates heading promotion through its own predicate,
     /// so the sentence-fragment rule has to be asserted there too — the two
     /// formats must agree on what is a heading.

@@ -7,6 +7,7 @@
 //! this module checks structure tree first. For non-tagged PDFs, uses geometric
 //! pattern detection (dot leaders, right-aligned page numbers).
 
+use crate::erased_sort::SortErased as _;
 use crate::layout::TextSpan;
 use std::ops::Range;
 
@@ -111,7 +112,7 @@ impl TocDetector {
 
         // Sort spans by Y-coordinate (descending, since PDF coords are top-down)
         let mut sorted = spans.iter().collect::<Vec<_>>();
-        sorted.sort_by(|a, b| crate::utils::safe_float_cmp(b.bbox.bottom(), a.bbox.bottom()));
+        sorted.sort_by_erased(|a, b| crate::utils::safe_float_cmp(b.bbox.bottom(), a.bbox.bottom()));
 
         // Group consecutive spans within vertical tolerance
         let mut lines = Vec::new();
@@ -125,14 +126,14 @@ impl TocDetector {
             } else {
                 // Sort line left-to-right
                 current_line
-                    .sort_by(|a, b| crate::utils::safe_float_cmp(a.bbox.left(), b.bbox.left()));
+                    .sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.bbox.left(), b.bbox.left()));
                 lines.push(current_line);
                 current_line = vec![span];
             }
         }
 
         if !current_line.is_empty() {
-            current_line.sort_by(|a, b| crate::utils::safe_float_cmp(a.bbox.left(), b.bbox.left()));
+            current_line.sort_by_erased(|a, b| crate::utils::safe_float_cmp(a.bbox.left(), b.bbox.left()));
             lines.push(current_line);
         }
 
@@ -243,6 +244,7 @@ impl TocDetector {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     #[test]

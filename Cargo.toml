@@ -171,7 +171,7 @@ ttf-parser = { path = "../ttf_parser" } # TrueType/OpenType parsing: embedded-fo
 read-fonts = { version = "0.43.3", default-features = false, features = ["std"] } # Type 1 outlines (MIT OR Apache-2.0)
 # ── end pdf_manipulator patch ──
 # Unmaintained (RUSTSEC-2026-0192); fontations (skrifa) migration is upstream-gated — rationale in osv-scanner.toml.
-subsetter = "0.2" # Binary TrueType/OpenType subsetting (Typst's; MIT/Apache). Used by writer-side
+subsetter = { version = "0.2", default-features = false } # Binary TrueType/OpenType subsetting (Typst's; MIT/Apache). Used by writer-side
 # EmbeddedFont to shrink embedded fonts to only the glyphs actually used.
 taffy = { version = "0.14", default-features = false, features = [
     "std",

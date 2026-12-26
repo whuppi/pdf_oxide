@@ -12,6 +12,7 @@
 //! stream-only file. The source is copied through a read-buffer-sized
 //! chunk, so memory stays bounded whatever its size.
 
+use crate::erased_sort::SortErased as _;
 use std::collections::HashMap;
 
 use crate::document::PdfDocument;
@@ -293,7 +294,7 @@ fn xref_table(entries: &[(u32, u64, u16)]) -> String {
 /// type 1, a `wide`-byte offset, a two-byte generation.
 fn xref_stream_rows(entries: &[(u32, u64, u16)], wide: usize) -> (Vec<i64>, Vec<u8>) {
     let mut sorted = entries.to_vec();
-    sorted.sort_by_key(|e| e.0);
+    sorted.sort_by_key_erased(|e| e.0);
     let mut index = Vec::new();
     let mut data = Vec::with_capacity(sorted.len() * (3 + wide));
     let mut i = 0;
@@ -394,6 +395,7 @@ fn check_doc_mdp(editor: &DocumentEditor) -> std::result::Result<(), Incremental
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     #[test]
@@ -428,7 +430,7 @@ mod tests {
             ("ID".to_string(), Object::Integer(2)),
         ]));
         let mut keys: Vec<String> = carried_trailer(&src, false).into_keys().collect();
-        keys.sort();
+        keys.sort_erased();
         assert_eq!(keys, vec!["ID", "Root"]);
         assert!(carried_trailer(&src, true).contains_key("W"));
     }

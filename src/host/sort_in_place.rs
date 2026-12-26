@@ -13,6 +13,7 @@
 //! the order `slice::sort_by` gives. [`apply_order`] moves the items into the
 //! places of an order it is given, the same way.
 
+use crate::erased_sort::SortErased as _;
 use std::cmp::Ordering;
 
 /// A slice that takes fewer bytes than this is sorted by `slice::sort_by`, which
@@ -41,7 +42,7 @@ const fn forced_places() -> bool {
 /// second copy of the items.
 pub(crate) fn sort_by<T>(items: &mut [T], compare: impl FnMut(&T, &T) -> Ordering) {
     if std::mem::size_of_val(items) < STD_SORT_BYTES && !forced_places() {
-        items.sort_by(compare);
+        items.sort_by_erased(compare);
     } else {
         sort_by_places(items, compare);
     }
@@ -59,7 +60,7 @@ pub(crate) fn sort_by_places<T>(items: &mut [T], mut compare: impl FnMut(&T, &T)
         return;
     }
     if len > u32::MAX as usize {
-        items.sort_by(compare);
+        items.sort_by_erased(compare);
         return;
     }
     // `order[p]` is the place of the item that belongs at place `p`. The places
@@ -67,7 +68,7 @@ pub(crate) fn sort_by_places<T>(items: &mut [T], mut compare: impl FnMut(&T, &T)
     // sort, so a tie keeps its order as it does in `slice::sort_by`, and the
     // comparison the sort sees is the caller's, unchanged.
     let mut order: Vec<u32> = (0..len as u32).collect();
-    order.sort_by(|&a, &b| compare(&items[a as usize], &items[b as usize]));
+    order.sort_by_erased(|&a, &b| compare(&items[a as usize], &items[b as usize]));
     permute(items, |p| order[p] as usize);
 }
 

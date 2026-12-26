@@ -30,6 +30,7 @@
 //! CMS/B-LT conformance is gated by the EU-DSS validator (feature plan
 //! §5.5); the *append integrity* proven here is independent of it.
 
+use crate::erased_sort::SortErased as _;
 use super::RevocationMaterial;
 use crate::document::PdfDocument;
 use crate::error::{Error, Result};
@@ -202,7 +203,7 @@ pub fn append_dss(
     written.push((root_ref.id, root_ref.gen, off));
 
     // ── xref (subsections: contiguous id runs) ───────────────────────
-    written.sort_by_key(|(id, _, _)| *id);
+    written.sort_by_key_erased(|(id, _, _)| *id);
     let xref_offset = out.len();
     out.extend_from_slice(b"xref\n");
     let mut i = 0;
@@ -232,6 +233,7 @@ pub fn append_dss(
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
 
     /// A minimal valid single-page PDF (catalog→pages→page) the

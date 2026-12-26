@@ -34,6 +34,7 @@
 //! let layout = xy_cut_adaptive(page_bbox, blocks, &params);
 //! ```
 
+use crate::erased_sort::SortErased as _;
 use crate::geometry::Rect;
 use crate::layout::TextChar;
 
@@ -194,7 +195,7 @@ impl DocumentProperties {
 
         // Extract line Y-coordinates (center of each bin)
         let mut line_ys: Vec<f32> = y_bins.keys().map(|&k| k as f32 * 5.0).collect();
-        line_ys.sort_by(|a, b| crate::utils::safe_float_cmp(*b, *a)); // Top to bottom
+        line_ys.sort_by_erased(|a, b| crate::utils::safe_float_cmp(*b, *a)); // Top to bottom
 
         // Compute line spacing (gaps between consecutive lines)
         let mut spacings = Vec::new();
@@ -432,6 +433,7 @@ impl AdaptiveLayoutParams {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
     use crate::layout::{Color, FontWeight};
 

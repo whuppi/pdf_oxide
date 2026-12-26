@@ -6,6 +6,7 @@
 //! Note: This module is currently feature-gated but linfa-clustering API has changed.
 //! For Phase 8 MVP, we use simplified distance-based clustering instead.
 
+use crate::erased_sort::SortErased as _;
 use crate::layout::text_block::{TextBlock, TextChar};
 
 /// Cluster characters into words using DBSCAN.
@@ -82,7 +83,7 @@ pub fn cluster_chars_into_words(chars: &[TextChar], epsilon: f32) -> Vec<Vec<usi
     // Sort characters by Y then X, group into lines, then cluster by X-proximity.
 
     let mut indices: Vec<usize> = (0..chars.len()).collect();
-    indices.sort_by(|&a, &b| {
+    indices.sort_by_erased(|&a, &b| {
         let y_cmp =
             crate::utils::safe_float_cmp(chars[b].bbox.center().y, chars[a].bbox.center().y);
         if y_cmp != std::cmp::Ordering::Equal {
@@ -125,7 +126,7 @@ pub fn cluster_chars_into_words(chars: &[TextChar], epsilon: f32) -> Vec<Vec<usi
             if x_gap <= epsilon {
                 cluster.push(idx);
             } else {
-                cluster.sort_by(|&a, &b| {
+                cluster.sort_by_erased(|&a, &b| {
                     crate::utils::safe_float_cmp(chars[a].bbox.x, chars[b].bbox.x)
                 });
                 clusters.push(std::mem::take(&mut cluster));
@@ -133,7 +134,7 @@ pub fn cluster_chars_into_words(chars: &[TextChar], epsilon: f32) -> Vec<Vec<usi
             }
         }
 
-        cluster.sort_by(|&a, &b| crate::utils::safe_float_cmp(chars[a].bbox.x, chars[b].bbox.x));
+        cluster.sort_by_erased(|&a, &b| crate::utils::safe_float_cmp(chars[a].bbox.x, chars[b].bbox.x));
         clusters.push(cluster);
     }
 
@@ -223,7 +224,7 @@ pub fn cluster_words_into_lines(words: &[TextBlock], epsilon_y: f32) -> Vec<Vec<
     // Sort words by Y, then group consecutive words within epsilon_y.
 
     let mut indices: Vec<usize> = (0..words.len()).collect();
-    indices.sort_by(|&a, &b| {
+    indices.sort_by_erased(|&a, &b| {
         let y_cmp = crate::utils::safe_float_cmp(words[b].bbox.y, words[a].bbox.y);
         if y_cmp != std::cmp::Ordering::Equal {
             return y_cmp;
@@ -240,7 +241,7 @@ pub fn cluster_words_into_lines(words: &[TextBlock], epsilon_y: f32) -> Vec<Vec<
             current_cluster.push(idx);
         } else {
             current_cluster
-                .sort_by(|&a, &b| crate::utils::safe_float_cmp(words[a].bbox.x, words[b].bbox.x));
+                .sort_by_erased(|&a, &b| crate::utils::safe_float_cmp(words[a].bbox.x, words[b].bbox.x));
             clusters.push(std::mem::take(&mut current_cluster));
             current_cluster.push(idx);
             cluster_y = words[idx].bbox.y;
@@ -249,7 +250,7 @@ pub fn cluster_words_into_lines(words: &[TextBlock], epsilon_y: f32) -> Vec<Vec<
 
     if !current_cluster.is_empty() {
         current_cluster
-            .sort_by(|&a, &b| crate::utils::safe_float_cmp(words[a].bbox.x, words[b].bbox.x));
+            .sort_by_erased(|&a, &b| crate::utils::safe_float_cmp(words[a].bbox.x, words[b].bbox.x));
         clusters.push(current_cluster);
     }
 
@@ -280,7 +281,7 @@ pub fn cluster_chars_into_words(chars: &[TextChar], epsilon: f32) -> Vec<Vec<usi
 
     // Create indices sorted by Y (line grouping), then X (reading order)
     let mut indices: Vec<usize> = (0..chars.len()).collect();
-    indices.sort_by(|&a, &b| {
+    indices.sort_by_erased(|&a, &b| {
         let y_cmp =
             crate::utils::safe_float_cmp(chars[b].bbox.center().y, chars[a].bbox.center().y);
         if y_cmp != std::cmp::Ordering::Equal {
@@ -326,7 +327,7 @@ pub fn cluster_chars_into_words(chars: &[TextChar], epsilon: f32) -> Vec<Vec<usi
                 cluster.push(idx);
             } else {
                 // Sort cluster by X position (left-to-right)
-                cluster.sort_by(|&a, &b| {
+                cluster.sort_by_erased(|&a, &b| {
                     crate::utils::safe_float_cmp(chars[a].bbox.x, chars[b].bbox.x)
                 });
                 clusters.push(std::mem::take(&mut cluster));
@@ -335,7 +336,7 @@ pub fn cluster_chars_into_words(chars: &[TextChar], epsilon: f32) -> Vec<Vec<usi
         }
 
         // Don't forget the last cluster
-        cluster.sort_by(|&a, &b| crate::utils::safe_float_cmp(chars[a].bbox.x, chars[b].bbox.x));
+        cluster.sort_by_erased(|&a, &b| crate::utils::safe_float_cmp(chars[a].bbox.x, chars[b].bbox.x));
         clusters.push(cluster);
     }
 
@@ -359,7 +360,7 @@ pub fn cluster_words_into_lines(words: &[TextBlock], epsilon_y: f32) -> Vec<Vec<
 
     // Sort indices by Y coordinate
     let mut indices: Vec<usize> = (0..words.len()).collect();
-    indices.sort_by(|&a, &b| {
+    indices.sort_by_erased(|&a, &b| {
         let y_cmp = crate::utils::safe_float_cmp(words[b].bbox.y, words[a].bbox.y);
         if y_cmp != std::cmp::Ordering::Equal {
             return y_cmp;
@@ -390,7 +391,7 @@ pub fn cluster_words_into_lines(words: &[TextBlock], epsilon_y: f32) -> Vec<Vec<
 
     for band in &mut y_bands {
         // Sort by X within band
-        band.sort_by(|&a, &b| crate::utils::safe_float_cmp(words[a].bbox.x, words[b].bbox.x));
+        band.sort_by_erased(|&a, &b| crate::utils::safe_float_cmp(words[a].bbox.x, words[b].bbox.x));
 
         let mut cluster = vec![band[0]];
 
@@ -428,6 +429,7 @@ pub fn cluster_words_into_lines(words: &[TextBlock], epsilon_y: f32) -> Vec<Vec<
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)] use crate::erased_sort::SortErased as _;
     use super::*;
     use crate::geometry::Rect;
     use crate::layout::{Color, FontWeight};
