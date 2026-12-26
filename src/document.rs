@@ -13656,7 +13656,12 @@ impl PdfDocument {
             spans.extend(self.extract_widget_spans(page_index));
         }
         // ── end pdf_manipulator patch ──
-        let index = std::sync::Arc::new(crate::search::SearchPageIndex::from_spans(&spans));
+        // ── pdf_manipulator patch: a hit is boxed where the page draws it ──
+        let place = self.get_page_media_box(page_index).ok().map(|(x, y, right, top)| {
+            (self.get_page_rotation(page_index).unwrap_or(0), x, y, right - x, top - y)
+        });
+        let index = std::sync::Arc::new(crate::search::SearchPageIndex::from_spans(&spans, place));
+        // ── end pdf_manipulator patch ──
         self.search_index
             .lock_or_recover()
             // ── pdf_manipulator patch: the cache is bounded by bytes, so the entry is charged ──

@@ -361,6 +361,29 @@ impl Default for TextSpan {
 }
 
 impl TextSpan {
+    // ── pdf_manipulator patch: a hit is boxed where the page draws it ──
+    /// The box of the run in the page's own space, whatever turn the extraction
+    /// put on [`Self::bbox`]. `page` is the turn of the page and its origin and
+    /// size (`rotation`, `x`, `y`, `width`, `height`).
+    pub(crate) fn drawn_bbox(&self, page: Option<(i32, f32, f32, f32, f32)>) -> Rect {
+        let mut run = self.clone();
+        let applied = self.page_rotation_applied.rem_euclid(360);
+        if let (Some((_, x, y, width, height)), true) = (page, applied != 0) {
+            let turned = Rect::new(run.bbox.x - x, run.bbox.y - y, run.bbox.width, run.bbox.height);
+            let (width, height) = if applied == 180 { (width, height) } else { (height, width) };
+            let back = crate::document::PdfDocument::rotate_span_bbox(
+                turned,
+                360 - applied,
+                width,
+                height,
+            );
+            run.bbox = Rect::new(back.x + x, back.y + y, back.width, back.height);
+            run.page_rotation_applied = 0;
+        }
+        run.page_bbox()
+    }
+    // ── end pdf_manipulator patch ──
+
     /// Where the run physically sits on the page.
     ///
     /// [`Self::bbox`] carries the run's own extents: `width` is the advance

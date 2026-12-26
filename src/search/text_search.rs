@@ -111,9 +111,18 @@ impl SearchPageIndex {
     }
     // ── end pdf_manipulator patch ──
 
-    pub(crate) fn from_spans(spans: &[TextSpan]) -> Self {
+    // ── pdf_manipulator patch: a hit is boxed where the page draws it ──
+    /// The index of `spans`, whose boxes are put in the page's own space: the
+    /// extraction turns those of a page with a `/Rotate` as it is shown, and
+    /// writes the box of text drawn sideways as if it ran level. `page` is that
+    /// turn and the page's origin and size, `None` for a page without one.
+    pub(crate) fn from_spans(
+        spans: &[TextSpan],
+        page: Option<(i32, f32, f32, f32, f32)>,
+    ) -> Self {
         let (full_text, span_positions) = TextSearcher::build_text_with_positions(spans);
-        let span_boxes = spans.iter().map(|s| s.bbox).collect();
+        let span_boxes = spans.iter().map(|span| span.drawn_bbox(page)).collect();
+        // ── end pdf_manipulator patch ──
         Self {
             full_text,
             span_positions,

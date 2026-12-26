@@ -401,3 +401,31 @@ fn the_marks_applied_are_those_the_session_left() {
     editor.apply_redactions_destructive(Default::default()).unwrap();
     assert!(!contains(&save(&mut editor, true), b"QXZ"));
 }
+
+/// A page turned by `/Rotate` and one whose crop box starts away from the
+/// origin: the box of a search hit, given back as it came, takes the hit.
+#[test]
+fn the_box_of_a_search_hit_takes_the_hit_on_a_turned_or_cropped_page() {
+    let options = crate::search::SearchOptions::default();
+    for keys in ["/Rotate 90", "/Rotate 180", "/Rotate 270", "/CropBox [10 40 290 290]", "/Rotate 90 /CropBox [10 40 290 290]"] {
+        let keys = format!("/Resources << /Font << /F1 5 0 R >> >> {keys}");
+        let source = pages("", "", &[(&keys, TEXT)], vec![]);
+        let doc = PdfDocument::from_bytes(source.clone()).unwrap();
+        let hits = crate::search::TextSearcher::search(&doc, "QXZ", &options).unwrap();
+        assert_eq!(hits.len(), 1, "{keys}");
+        let b = hits[0].bbox;
+        let out = redact(&source, [b.x, b.y, b.x + b.width, b.y + b.height]).unwrap();
+        assert!(!contains(&out, b"QXZ") && contains(&out, b"PUBLIC"), "{keys}");
+    }
+    // A landscape page drawn sideways and turned upright, as most are written.
+    for (turn, matrix) in [(90, "0 1 -1 0 150 20"), (270, "0 -1 1 0 150 280"), (180, "-1 0 0 -1 280 150")] {
+        let content = format!("BT /F1 12 Tf {matrix} Tm (QXZ) Tj 1 0 0 1 20 60 Tm (PUBLIC) Tj ET");
+        let keys = format!("/Resources << /Font << /F1 5 0 R >> >> /Rotate {turn}");
+        let source = pages("", "", &[(&keys, &content)], vec![]);
+        let doc = PdfDocument::from_bytes(source.clone()).unwrap();
+        let hits = crate::search::TextSearcher::search(&doc, "QXZ", &options).unwrap();
+        let b = hits[0].bbox;
+        let out = redact(&source, [b.x, b.y, b.x + b.width, b.y + b.height]).unwrap();
+        assert!(!contains(&out, b"QXZ") && contains(&out, b"PUBLIC"), "drawn sideways, turned {turn}");
+    }
+}
