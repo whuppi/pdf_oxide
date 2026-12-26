@@ -12524,7 +12524,7 @@ impl DocumentEditor {
         rs: &crate::redaction::RegionSet,
         opts: &crate::redaction::RedactionOptions,
     ) -> Vec<usize> {
-        let drawn = self.flatten_annotations_pages.get(&src).map_or(0, |flat| flat.pending);
+        let drawn = self.edit.annotation_marks().get(&src).map_or(0, |flat| flat.pending);
         self.modified_annotations
             .get(&src)
             .into_iter()
