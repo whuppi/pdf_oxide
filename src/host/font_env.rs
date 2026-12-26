@@ -507,11 +507,10 @@ mod database {
             }
             let entries = match named {
                 Some(entries) => entries,
-                None => match family.as_str() {
-                    "arial" | "helvetica" | "arialmt" => &self.sans,
-                    "timesnewroman" | "times" | "timesnewromanps" | "timesnewromanpsmt" => &self.serif,
-                    "couriernew" | "courier" | "couriernewps" | "couriernewpsmt" => &self.mono,
-                    _ => return None,
+                None => match crate::fonts::font_dict::metric_family(name)? {
+                    "Helvetica" => &self.sans,
+                    "Times" => &self.serif,
+                    _ => &self.mono,
                 },
             };
             let bold = lower.contains("bold");

@@ -3185,6 +3185,12 @@ impl FontInfo {
     /// Classify `base_font` against the Standard-14 set (ISO 32000-1 Annex D).
     /// `None` when the font is not one of the width-bearing standard families.
     fn classify_std14(&self) -> Option<Std14Flags> {
+        // ── pdf_manipulator patch: backport of upstream 0.3.81: a Type 3 or composite font's name says nothing of its widths ──
+        // (9.7.4.3: a composite font's widths are /W and /DW.)
+        if matches!(self.subtype.as_str(), "Type3" | "Type0") {
+            return None;
+        }
+        // ── end pdf_manipulator patch ──
         // F13 fix: use exact match against the canonical 14 standard PDF font names
         // after stripping any SUBSET+ prefix (e.g. "ABCDEF+Helvetica" → "Helvetica").
         // `contains` would incorrectly match "HelveticaCorp-Custom" as Helvetica.
@@ -3221,12 +3227,15 @@ impl FontInfo {
             "Symbol",
             "ZapfDingbats",
         ];
-        if !STANDARD_14.contains(&name) {
+        // ── pdf_manipulator patch: backport of upstream 0.3.81: the Windows core faces have the metrics of the standard ones ──
+        let family = metric_family(name).or_else(|| (name == "HelveticaOblique").then_some("Helvetica"));
+        if family.is_none() && !STANDARD_14.contains(&name) {
             return None;
         }
-        let is_times = name.starts_with("Times");
-        let is_helvetica = name.starts_with("Helvetica");
-        let is_courier = name.starts_with("Courier");
+        let is_times = family == Some("Times");
+        let is_helvetica = family == Some("Helvetica");
+        let is_courier = family == Some("Courier");
+        // ── end pdf_manipulator patch ──
 
         // ZapfDingbats has widths of its own, but it is classified here too, so
         // that asking whether a font is it costs one comparison a font.
@@ -3863,6 +3872,19 @@ impl FontInfo {
                 _ => 250.0,
             };
         }
+        // ── pdf_manipulator patch: backport of upstream 0.3.81: a core face's subset with no space has no standard one ──
+        // A core TrueType font that gives widths and none for its space has no
+        // space glyph; only a font without /Widths is measured as its standard
+        // counterpart.
+        let lower = self.base_font.to_ascii_lowercase();
+        let core = ["arial", "timesnewroman", "couriernew"].iter().any(|face| lower.contains(face));
+        let covered = self.widths.as_ref().zip(self.first_char).is_some_and(|(widths, first)| {
+            0x20u32.checked_sub(first).and_then(|i| usize::try_from(i).ok()).is_some_and(|i| i < widths.len())
+        });
+        if core && self.widths.is_some() && !covered && self.get_standard_font_width(0x20).is_some() {
+            return 250.0;
+        }
+        // ── end pdf_manipulator patch ──
         // Space character is always code 0x20 (32) in a simple font.
         let w = self.get_glyph_width(0x20);
         // Many simple subset fonts (notably shaped Arabic from Chrome /
@@ -5924,6 +5946,34 @@ fn symbol_encoding_lookup(code: u8) -> Option<char> {
 thread_local! {
     pub(crate) static ZAPF_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+
+// ── pdf_manipulator patch: backport of upstream 0.3.81: the Windows core faces have the metrics of the standard ones ──
+/// The standard family whose metrics the font named `name` (without a subset
+/// tag) has: a face of Helvetica, Times or Courier, or of the Windows core
+/// family drawn to its widths (Arial, Times New Roman, Courier New), in the
+/// spellings producers write (`ArialMT`, `Arial,Bold`,
+/// `TimesNewRomanPS-BoldItalicMT`). The whole name must be one of these:
+/// `ArialNarrow` and `Arial-Black` have other widths.
+///
+/// Both the widths of a font without `/Widths` and the face that may stand in
+/// for it in a PDF/A file are decided by this.
+pub(crate) fn metric_family(name: &str) -> Option<&'static str> {
+    let name: String = name.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
+    let (family, style) = name.split_once([',', '-']).unwrap_or((&name, ""));
+    let style = style.strip_suffix("mt").unwrap_or(style);
+    if !matches!(style, "" | "regular" | "roman" | "bold" | "italic" | "oblique" | "bolditalic" | "boldoblique") {
+        return None;
+    }
+    let family = family.strip_suffix("mt").unwrap_or(family);
+    let family = family.strip_suffix("ps").unwrap_or(family);
+    match family {
+        "helvetica" | "arial" => Some("Helvetica"),
+        "times" | "timesnewroman" => Some("Times"),
+        "courier" | "couriernew" => Some("Courier"),
+        _ => None,
+    }
+}
+// ── end pdf_manipulator patch ──
 
 /// Whether `base_font` names ZapfDingbats (a subset tag, six capital letters and
 /// `+`, is ignored).
