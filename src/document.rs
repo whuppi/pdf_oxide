@@ -3891,131 +3891,48 @@ impl PdfDocument {
         facts: &mut N::Facts,
     ) -> Result<Object> {
         // ── end pdf_manipulator patch ──
-        // ── pdf_manipulator patch: the object is read through a growing window, never line by line ──
-        // --- Phase 1: the object header, from a window that grows from the offset ---
-        // Each growth is one seek and one read of the source, so a concurrent
-        // thread can never re-seek the shared reader between the two (#398
-        // Race A); the cold-load lock keeps another load off the source.
+        // ── pdf_manipulator patch: backport of upstream 0.3.81: an object header is PDF tokens over the file's bytes ──
+        // Each growth is one seek and one read of the source. White space and
+        // comments separate the tokens (ISO 32000-1 7.2.3), so a header may
+        // run over lines, and `obj` in a comment is not the keyword.
         let mut window = Window::new(&self.source, offset);
-        // (start of the header's last line, end of it, the header text)
-        let (last_line_start, last_line_end, full_header) = {
-            // Read bytes for object header (e.g., "1 0 obj")
-            let first_end = window.line_end(0)?;
-
-            if first_end == 0 {
-                let msg = format!("Unexpected EOF while reading object {} header", obj_ref.id);
-                log::warn!("{}", msg);
-                // also push into structured sink so
-                // callers can retrieve as data via flatten_warnings.
-                self.push_structured_warning(crate::extractors::warnings::Warning {
-                    category: crate::extractors::warnings::WarningCategory::EofPremature,
-                    page: None,
-                    message: msg,
-                    spec_section: Some("7.5"),
-                });
-                return Err(Error::UnexpectedEof);
+        let header = loop {
+            match scan_object_header(&window.buf) {
+                HeaderScan::Short if window.grow()? => {},
+                HeaderScan::Short => break None,
+                HeaderScan::Found { number, generation, body_at } => break Some((number, generation, body_at)),
+                HeaderScan::NotOne => break None,
             }
-
-            // Issue #45: Handle multi-line object headers
-            let mut full_header = String::from_utf8_lossy(&window.buf[..first_end]).to_string();
-            let max_header_lines = 5;
-            let mut lines_read = 1;
-            let (mut line_start, mut line_end) = (0, first_end);
-
-            while !has_standalone_obj_keyword(&full_header) && lines_read < max_header_lines {
-                let next_end = window.line_end(line_end)?;
-                if next_end == line_end {
-                    break;
-                }
-                full_header.push(' ');
-                full_header.push_str(&String::from_utf8_lossy(&window.buf[line_end..next_end]));
-                (line_start, line_end) = (line_end, next_end);
-                lines_read += 1;
-            }
-            (line_start, line_end, full_header)
         };
         // ── end pdf_manipulator patch ──
 
-        // Verify object header format
-        // Split by whitespace to handle various formats (single-line or multi-line)
-        let parts: Vec<&str> = full_header.split_whitespace().collect();
-
-        // Find standalone "obj" keyword (not "endobj")
-        let obj_pos = parts
-            .iter()
-            .position(|&p| p == "obj" || (p.starts_with("obj") && !p.starts_with("endobj")));
-
-        // Validate object header has proper format: <id> <gen> obj
-        let obj_pos = match obj_pos {
-            Some(pos) if pos >= 2 => pos,
-            _ => {
-                // Only try backwards search once to prevent infinite recursion
-                if !already_corrected {
-                    // xref offset might be incorrect (pointing to object body instead of header)
-                    // Try searching backwards for the object header
-                    log::debug!(
-                        "No object header at offset {}, searching backwards for object {} {} obj",
-                        offset,
-                        obj_ref.id,
-                        obj_ref.gen
-                    );
-
-                    if let Ok(corrected_offset) = self.find_object_header_backwards(obj_ref, offset)
-                    {
-                        log::info!(
-                            "Found object header at offset {} (xref said {})",
-                            corrected_offset,
-                            offset
-                        );
-                        // ── pdf_manipulator patch: a load may carry the facts of the object's bytes out ──
-                        return self.load_uncompressed_object_impl::<N>(obj_ref, corrected_offset, true, facts);
-                        // ── end pdf_manipulator patch ──
-                    }
+        // A header that cannot be read: the offset may point into the object's
+        // body or past its start, so the header before it is tried, then the
+        // one a scan of the file finds. No header anywhere is no object, which
+        // is the null object (7.3.10).
+        let parsed = header.and_then(|(number, generation, body_at)| Some((number?, generation?, body_at)));
+        let Some((obj_num, gen_num, content_start)) = parsed else {
+            if !already_corrected {
+                log::debug!("No object header at offset {}, looking for object {} {}", offset, obj_ref.id, obj_ref.gen);
+                if let Ok(found) = self.find_object_header_backwards(obj_ref, offset) {
+                    return self.load_uncompressed_object_impl::<N>(obj_ref, found, true, facts);
                 }
-
-                log::warn!("Malformed object header at offset {}: {}", offset, full_header.trim());
-                return Err(Error::ParseError {
-                    offset: offset as usize,
-                    reason: format!("Expected object header, found: {}", full_header.trim()),
-                });
-            },
-        };
-
-        let _obj_pos = obj_pos;
-
-        // Parse the object number and generation from header. If either
-        // fails to parse as a number, the xref-reported offset is pointing
-        // into the middle of a previous object's tail (e.g. xref says 12345
-        // but the real `N G obj` header starts at 12348 because three bytes
-        // of CR/LF/terminator got mis-accounted for by the producer — a
-        // pattern seen in the wild). Fall back to the whole-file scan
-        // cache: if scan recorded a different offset for this id, retry
-        // from there before giving up.
-        let obj_num_parsed = parts[0].parse::<u32>();
-        let gen_num_parsed = parts[1].parse::<u16>();
-        if !already_corrected && (obj_num_parsed.is_err() || gen_num_parsed.is_err()) {
-            if let Ok(scan_offset) = self.scan_for_object(obj_ref) {
-                if scan_offset != offset {
-                    log::debug!(
-                        "Header parse failed at xref offset {} (parts[0]={:?}); retrying at scan-reported offset {}",
-                        offset,
-                        parts[0],
-                        scan_offset
-                    );
-                    // ── pdf_manipulator patch: a load may carry the facts of the object's bytes out ──
-                    return self.load_uncompressed_object_impl::<N>(obj_ref, scan_offset, true, facts);
-                    // ── end pdf_manipulator patch ──
+                match self.scan_for_object(obj_ref) {
+                    Ok(found) if found != offset => {
+                        return self.load_uncompressed_object_impl::<N>(obj_ref, found, true, facts);
+                    },
+                    Err(Error::ObjectNotFound(..)) => {
+                        log::warn!("Object {} {} is nowhere in the file, treating as Null per §7.3.10", obj_ref.id, obj_ref.gen);
+                        return Ok(Object::Null);
+                    },
+                    _ => {},
                 }
             }
-        }
-        let obj_num: u32 = obj_num_parsed.map_err(|_| Error::ParseError {
-            offset: offset as usize,
-            reason: format!("Invalid object number in header: {}", parts[0]),
-        })?;
-        let gen_num: u16 = gen_num_parsed.map_err(|_| Error::ParseError {
-            offset: offset as usize,
-            reason: format!("Invalid generation number in header: {}", parts[1]),
-        })?;
+            return Err(Error::ParseError {
+                offset: offset as usize,
+                reason: "Expected object header".to_string(),
+            });
+        };
 
         // Verify object reference matches (warn but don't fail on mismatch)
         if obj_num != obj_ref.id || gen_num != obj_ref.gen {
@@ -4028,45 +3945,6 @@ impl PdfDocument {
                 gen_num
             );
         }
-
-        // Check if there's content after "obj" on the same line
-        // Some PDFs have "N G obj\n<<..." while others have "N G obj<<..." on one line
-        // ── pdf_manipulator patch: the object is read through a growing window, never line by line ──
-        // Where the content begins in the window: on the line after the
-        // header, or on the header's own line when text follows "obj" there.
-        let mut content_start = last_line_end;
-        {
-            let header_bytes = &window.buf[last_line_start..last_line_end];
-
-            // Find where "obj" ends in the original bytes
-            // We need to include anything after "obj" in the header line
-            if let Some(obj_keyword_pos) = header_bytes.windows(3).position(|w| w == b"obj") {
-                let after_obj_pos = obj_keyword_pos + 3; // "obj" is 3 bytes
-
-                // Skip whitespace after "obj"
-                let mut skipped = after_obj_pos;
-                while skipped < header_bytes.len()
-                    && (header_bytes[skipped] == b' '
-                        || header_bytes[skipped] == b'\t'
-                        || header_bytes[skipped] == b'\r')
-                {
-                    skipped += 1;
-                }
-
-                // If there's a newline, skip it (normal case: "N G obj\n")
-                // If there's content (like "<<"), include it (malformed case: "N G obj<<...")
-                if skipped < header_bytes.len() && header_bytes[skipped] != b'\n' {
-                    // There's content on the same line after "obj" - include it
-                    content_start = last_line_start + skipped;
-                    log::debug!(
-                        "Object {} has content after 'obj' on header line ({} bytes)",
-                        obj_ref.id,
-                        header_bytes.len() - skipped
-                    );
-                }
-            }
-        }
-        // ── end pdf_manipulator patch ──
 
         // ── pdf_manipulator patch: the object is read through a growing window, never line by line ──
         // --- Phase 2: grow the window until the body ends ---
@@ -27032,29 +26910,76 @@ fn find_body_end_by_bytes(buf: &[u8], content_start: usize) -> Option<BodyEnd> {
 }
 // ── end pdf_manipulator patch ──
 
-/// Check if a string contains the standalone "obj" keyword (not "endobj").
-///
-/// This is used during multi-line object header parsing to detect when we've
-/// accumulated enough lines to have a complete header. A naive `contains("obj")`
-/// would match "endobj" and cause the loop to exit prematurely.
-fn has_standalone_obj_keyword(s: &str) -> bool {
-    for (i, _) in s.match_indices("obj") {
-        // Skip "endobj" — check if preceded by "end"
-        // ── pdf_manipulator patch: three bytes back may cut a character ──
-        if s.as_bytes()[..i].ends_with(b"end") {
-            continue;
-        }
-        // ── end pdf_manipulator patch ──
-        // Must be at a word boundary: preceded by whitespace, digit, or start of string
-        if i == 0
-            || s.as_bytes()[i - 1].is_ascii_whitespace()
-            || s.as_bytes()[i - 1].is_ascii_digit()
-        {
-            return true;
-        }
-    }
-    false
+// ── pdf_manipulator patch: backport of upstream 0.3.81: an object header is PDF tokens over the file's bytes ──
+/// What the bytes at an object's offset start with.
+enum HeaderScan {
+    /// `N G obj`: the two numbers as far as they are numbers, and the byte
+    /// after the keyword.
+    Found {
+        number: Option<u32>,
+        generation: Option<u16>,
+        body_at: usize,
+    },
+    /// Only white space, comments and words so far: more bytes may finish it.
+    Short,
+    /// No header starts here.
+    NotOne,
 }
+
+/// Reads an object header from `bytes`. A comment before the first number is
+/// not a header's start: skipping it would take the file's own `%PDF-` line,
+/// under a zeroed offset, for white space and read the first object's header as
+/// any object's.
+fn scan_object_header(bytes: &[u8]) -> HeaderScan {
+    let space = |b: u8| b.is_ascii_whitespace() || b == 0;
+    let delimiter = |b: u8| b"()<>[]{}/%".contains(&b);
+    let mut words: Vec<&[u8]> = Vec::new();
+    let mut at = 0;
+    loop {
+        while bytes.get(at).is_some_and(|&b| space(b)) {
+            at += 1;
+        }
+        match bytes.get(at) {
+            None => return HeaderScan::Short,
+            Some(b'%') if words.is_empty() => return HeaderScan::NotOne,
+            Some(b'%') => {
+                let Some(end) = bytes[at..].iter().position(|&b| b == b'\r' || b == b'\n') else {
+                    return HeaderScan::Short;
+                };
+                at += end;
+                continue;
+            },
+            Some(&b) if delimiter(b) => return HeaderScan::NotOne,
+            Some(_) => {},
+        }
+        let start = at;
+        while bytes.get(at).is_some_and(|&b| !space(b) && !delimiter(b)) {
+            at += 1;
+        }
+        let word = &bytes[start..at];
+        if word.starts_with(b"obj") {
+            if words.len() < 2 {
+                return HeaderScan::NotOne;
+            }
+            let number = |word: &[u8]| std::str::from_utf8(word).ok().and_then(|w| w.parse::<u32>().ok());
+            return HeaderScan::Found {
+                number: number(words[0]),
+                generation: number(words[1]).and_then(|g| u16::try_from(g).ok()),
+                body_at: start + 3,
+            };
+        }
+        // A word cut by the window is read again once it is whole.
+        if at == bytes.len() {
+            return HeaderScan::Short;
+        }
+        // A header is three words; a few more are tolerated, as they were.
+        if words.len() == 8 {
+            return HeaderScan::NotOne;
+        }
+        words.push(word);
+    }
+}
+// ── end pdf_manipulator patch ──
 
 /// Parse PDF header (%PDF-x.y) from a reader.
 ///
