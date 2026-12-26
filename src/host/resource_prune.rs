@@ -1684,11 +1684,6 @@ impl Names {
         record(op, &consumed_names(op), self);
     }
 
-    /// Adds `name`, a property list.
-    pub(crate) fn add_properties(&mut self, name: &str) {
-        self.add(PROPERTIES, name);
-    }
-
     /// Whether the subdictionary `key` of the resources needs its entry `name`.
     pub(crate) fn uses(&self, key: &str, name: &str) -> bool {
         KINDS.iter().position(|kind| *kind == key).is_some_and(|kind| self.sets[kind].contains(name))
