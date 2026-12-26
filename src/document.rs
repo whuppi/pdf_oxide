@@ -5518,7 +5518,7 @@ impl PdfDocument {
     /// none (ISO 32000-1 7.7.3.2). A count that is too small would hide the
     /// pages past it, and a save would drop them; the answer is never less than
     /// `count`, and is worked out once. A count that is the number of kids is
-    /// not checked.
+    /// not checked, nor one above it under a root of more than 64 kids.
     fn page_count_its_kids_bear_out(&self, root: &HashMap<String, Object>, count: usize) -> Result<usize> {
         // A count of none has its own rescue in `page_count`.
         if count == 0 {
@@ -5528,9 +5528,12 @@ impl PdfDocument {
             return Ok(checked);
         }
         let kids = root.get("Kids").and_then(|k| k.as_array()).map_or(&[][..], |k| k.as_slice());
-        // A flat tree that counts its kids is believed: loading them all is
-        // one read of the source for every page of an ordinary file.
-        if kids.len() == count {
+        // Loading every kid is a read of the source for each, so an ordinary
+        // tree must not pay it: a count that is the number of kids is believed,
+        // and so is a larger one under a root too wide to load for a check. A
+        // count below the number of kids is always checked.
+        const MOST_KIDS_LOADED: usize = 64;
+        if kids.len() == count || (count > kids.len() && kids.len() > MOST_KIDS_LOADED) {
             return Ok(count);
         }
         let mut below = 0usize;
