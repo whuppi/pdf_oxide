@@ -407,3 +407,68 @@ fn every_object_of_a_redacted_save_loads() {
         assert!(answered);
     }
 }
+
+/// A two-page file whose table marks `freed` free and keeps its body, the
+/// second page under a node of its own when `nested`. Entries end in `eol`.
+fn two_pages(freed: u32, nested: bool, eol: &str) -> Vec<u8> {
+    let second = if nested { "7 0 R" } else { "4 0 R" };
+    let parent = if nested { 7 } else { 2 };
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        format!("<< /Type /Pages /Kids [3 0 R {second}] /Count 2 >>"),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>".to_string(),
+        format!("<< /Type /Page /Parent {parent} 0 R /MediaBox [0 0 20 20] >>"),
+        "<< >>".to_string(),
+        "<< >>".to_string(),
+    ];
+    if nested {
+        objects.push("<< /Type /Pages /Parent 2 0 R /Kids [4 0 R] /Count 1 >>".to_string());
+    }
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, body) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+    }
+    let table = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f{eol}", objects.len() + 1).as_bytes());
+    for (i, at) in offsets.iter().enumerate() {
+        let flag = if i as u32 + 1 == freed { 'f' } else { 'n' };
+        pdf.extend_from_slice(format!("{at:010} 00000 {flag}{eol}").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{table}\n%%EOF\n", objects.len() + 1).as_bytes(),
+    );
+    pdf
+}
+
+fn widths(doc: &PdfDocument) -> Vec<i64> {
+    (0..doc.page_count().expect("counts"))
+        .map(|i| {
+            let page = doc.get_page(i).expect("page");
+            let media = page.as_dict().and_then(|d| d.get("MediaBox")).and_then(|b| b.as_array()).expect("box");
+            media[2].as_integer().expect("width")
+        })
+        .collect()
+}
+
+/// No Dart battery reads a page under an inner node apart from the rest.
+#[test]
+fn a_freed_page_of_a_table_that_reads_is_not_a_page() {
+    for (freed, nested, kept) in [(4, false, 10), (3, false, 20), (4, true, 10), (7, true, 10)] {
+        for eol in [" \n", "\r\n"] {
+            let doc = PdfDocument::from_bytes(two_pages(freed, nested, eol)).expect("opens");
+            assert_eq!(widths(&doc), [kept], "freed {freed}, nested {nested}");
+            assert!(doc.get_page(1).is_err(), "freed {freed}, nested {nested}");
+        }
+    }
+}
+
+/// No Dart battery reads one object by its number. PDFium, qpdf and Poppler
+/// reject a table of 21-byte entries and show both pages.
+#[test]
+fn a_table_of_long_entries_is_not_believed_about_a_free_page() {
+    let doc = PdfDocument::from_bytes(two_pages(4, false, " \r\n")).expect("opens");
+    assert_eq!(widths(&doc), [10, 20]);
+    assert!(!doc.is_free_entry(4) && !doc.xref_repaired());
+}

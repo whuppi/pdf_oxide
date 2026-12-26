@@ -225,13 +225,15 @@ pub(crate) struct Lines<R: Read> {
     filled: usize,
     ended: bool,
     failed: Option<std::io::Error>,
+    /// Whether the line read last ended in a CR and an LF.
+    pub(crate) crlf: bool,
     /// A line given back by [`Lines::unread`], returned next.
     pushed: Option<String>,
 }
 
 impl<R: Read> Lines<R> {
     pub(crate) fn new(reader: R) -> Self {
-        Self { reader, buf: vec![0u8; WINDOW], at: 0, filled: 0, ended: false, failed: None, pushed: None }
+        Self { reader, buf: vec![0u8; WINDOW], at: 0, filled: 0, ended: false, failed: None, crlf: false, pushed: None }
     }
 
     /// Gives back the line just read, so the next call returns it again.
@@ -277,6 +279,7 @@ impl<R: Read> Lines<R> {
             return Some(line.into_bytes());
         }
         let mut line: Vec<u8> = Vec::new();
+        self.crlf = false;
         while let Some(byte) = self.peek() {
             self.at += 1;
             match byte {
@@ -284,6 +287,7 @@ impl<R: Read> Lines<R> {
                 b'\r' => {
                     if self.peek() == Some(b'\n') {
                         self.at += 1;
+                        self.crlf = true;
                     }
                     return Some(line);
                 },
