@@ -13683,13 +13683,23 @@ impl DocumentEditor {
     fn get_redaction_data(&mut self, page: usize) -> Result<Vec<RedactionData>> {
         use crate::annotation_types::AnnotationSubtype;
 
-        let annotations = self.source.get_annotations(page)?;
+        // ── pdf_manipulator patch: the marks are those the page has now, however it lists them ──
+        let _staged = self.staged_view();
+        let source = &self.source;
+        let object = source.load_object(source.get_page_ref(page)?)?;
+        let annots = match object.as_dict().and_then(|page| page.get("Annots")) {
+            Some(annots) => source.resolve_object(annots)?,
+            None => return Ok(Vec::new()),
+        };
         let mut redactions = Vec::new();
         for entry in annots.as_array().into_iter().flatten() {
             crate::cancel::poll()?;
-            // ── end pdf_manipulator patch ──
-            // Only process Redact annotations
-            if annotation.subtype_enum != AnnotationSubtype::Redact {
+            // An entry no reader can load is no mark of any page.
+            let Ok(annotation) = source.resolve_object(entry) else { continue };
+            let Some(dict) = annotation.as_dict() else { continue };
+            let subtype = dict.get("Subtype").and_then(|name| source.resolve_object(name).ok());
+            let subtype = subtype.as_ref().and_then(Object::as_name);
+            if subtype.map(AnnotationSubtype::from_pdf_name) != Some(AnnotationSubtype::Redact) {
                 continue;
             }
             let numbers = |key: &str| -> Option<Vec<f32>> {
@@ -13700,14 +13710,10 @@ impl DocumentEditor {
                 });
                 items.collect()
             };
-
-            // Get interior color (IC entry) - the fill color for the redaction
-            // Default to black if not specified
-            let color = match &annotation.interior_color {
-                Some(color) if color.len() >= 3 => {
-                    [color[0] as f32, color[1] as f32, color[2] as f32]
-                },
-                _ => [0.0, 0.0, 0.0], // Default to black
+            // The first three of its colour, black when it states none.
+            let color = match numbers("IC").as_deref() {
+                Some(&[r, g, b, ..]) => [r, g, b],
+                _ => [0.0, 0.0, 0.0],
             };
 
             // Also handle QuadPoints if present (multiple redaction areas)

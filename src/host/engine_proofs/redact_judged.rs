@@ -323,3 +323,44 @@ fn a_refusal_names_its_page() {
     let refused = editor.apply_redactions_destructive(Default::default()).unwrap_err();
     assert!(refused.to_string().contains("page 1"), "{refused}");
 }
+
+/// The `/Redact` annotations a redaction applies are those the page has now: one
+/// an edit of the session took out is not applied, and does not fail the call.
+#[test]
+fn the_marks_applied_are_those_the_session_left() {
+    let source = pages(
+        "",
+        "",
+        &[("/Resources << /Font << /F1 5 0 R >> >> /Annots [8 0 R]", TEXT)],
+        vec![obj(8, "<< /Type /Annot /Subtype /Redact /Rect [15 135 130 170] >>")],
+    );
+    let mut editor = open_editor_from_bytes(&source, "redact_judged");
+    assert_eq!(editor.redaction_count(0).unwrap(), 1);
+    let mark = PdfDocument::from_bytes(source.clone()).unwrap();
+    let Object::Dictionary(mut link) = mark.load_object(ObjectRef::new(8, 0)).unwrap() else {
+        panic!("the mark is a dictionary");
+    };
+    link.insert("Subtype".to_string(), Object::Name("Link".to_string()));
+    editor.insert_modified(8, Object::Dictionary(link));
+    assert_eq!(editor.redaction_count(0).unwrap(), 0);
+    let report = editor.apply_redactions_destructive(Default::default()).unwrap();
+    assert_eq!(report.regions, 0);
+    let out = save(&mut editor, true);
+    assert!(contains(&out, b"QXZ"));
+
+    // One written into the page's own array is a mark as any other.
+    let inline = pages(
+        "",
+        "",
+        &[(
+            "/Resources << /Font << /F1 5 0 R >> >> \
+             /Annots [<< /Type /Annot /Subtype /Redact /Rect [15 135 130 170] >>]",
+            TEXT,
+        )],
+        vec![],
+    );
+    let mut editor = open_editor_from_bytes(&inline, "redact_judged");
+    assert_eq!(editor.redaction_count(0).unwrap(), 1);
+    editor.apply_redactions_destructive(Default::default()).unwrap();
+    assert!(!contains(&save(&mut editor, true), b"QXZ"));
+}
