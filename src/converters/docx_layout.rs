@@ -118,16 +118,20 @@ pub fn to_docx_bytes_layout(doc: &crate::document::PdfDocument) -> Result<Vec<u8
         // `word/media/imageN.png` and register an IMAGE relationship.
         // The returned rId is what the body XML's `r:embed="…"` references.
         let mut page_images: Vec<PageImage> = Vec::new();
-        if let Ok(imgs) = doc.extract_images(i) {
+        // ── pdf_manipulator patch: a size limit fails the call, it is no broken image ──
+        if let Some(imgs) = crate::host::images::readable(doc.extract_images(i))? {
+        // ── end pdf_manipulator patch ──
             for img in imgs {
                 let bbox = match img.bbox() {
                     Some(b) => *b,
                     None => continue,
                 };
-                let png = match img.to_png_bytes() {
-                    Ok(b) if !b.is_empty() => b,
+                // ── pdf_manipulator patch: a size limit fails the call, it is no broken image ──
+                let png = match crate::host::images::readable(img.to_png_bytes())? {
+                    Some(b) if !b.is_empty() => b,
                     _ => continue,
                 };
+                // ── end pdf_manipulator patch ──
                 media_idx += 1;
                 let target = format!("/word/media/image{}.png", media_idx);
                 let part = PartName::new(&target)
@@ -157,7 +161,7 @@ pub fn to_docx_bytes_layout(doc: &crate::document::PdfDocument) -> Result<Vec<u8
                 .collect();
             let regions = crate::converters::form_xobject_finder::rasterize_form_and_inline_regions(
                 doc, i, h_pt, &existing,
-            );
+            )?;
             for ((x_pdf, y_pdf, w, h), png) in regions {
                 media_idx += 1;
                 let target = format!("/word/media/image{}.png", media_idx);

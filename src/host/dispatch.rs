@@ -1926,6 +1926,17 @@ pub fn convert_to_format_writer<W: std::io::Write>(doc: &PdfDocument, format: &s
             "xlsx" => doc.to_xlsx_writer_flow(writer),
             _ => Err(Error::InvalidPdf(format!("Unknown conversion format: {}", format))),
         }
+        .map_err(export_refusal)
+    }
+}
+
+/// An image past a size limit refuses the whole export, named: the file would
+/// otherwise lack it without a word.
+#[cfg(feature = "office")]
+fn export_refusal(error: Error) -> Error {
+    match error {
+        Error::ResourceLimit(limit) => Error::Unsupported(format!("an image of the document is over a limit: {limit}")),
+        other => other,
     }
 }
 
@@ -1944,6 +1955,7 @@ pub fn convert_to_format(doc: &PdfDocument, format: &str) -> Result<Vec<u8>> {
             "xlsx" => doc.to_xlsx_bytes(),
             _ => Err(Error::InvalidPdf(format!("Unknown conversion format: {}", format))),
         }
+        .map_err(export_refusal)
     }
 }
 

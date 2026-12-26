@@ -212,16 +212,20 @@ pub fn to_xlsx_bytes_layout(doc: &crate::document::PdfDocument) -> Result<Vec<u8
         // Per-page images at bbox. Track raster bboxes (PDF y-up)
         // so the Form-XObject pass below can skip duplicates.
         let mut existing_rects_pdf: Vec<(f32, f32, f32, f32)> = Vec::new();
-        if let Ok(imgs) = doc.extract_images(page_idx) {
+        // ── pdf_manipulator patch: a size limit fails the call, it is no broken image ──
+        if let Some(imgs) = crate::host::images::readable(doc.extract_images(page_idx))? {
+        // ── end pdf_manipulator patch ──
             for img in imgs {
                 let bbox = match img.bbox() {
                     Some(b) => *b,
                     None => continue,
                 };
-                let png = match img.to_png_bytes() {
-                    Ok(b) if !b.is_empty() => b,
+                // ── pdf_manipulator patch: a size limit fails the call, it is no broken image ──
+                let png = match crate::host::images::readable(img.to_png_bytes())? {
+                    Some(b) if !b.is_empty() => b,
                     _ => continue,
                 };
+                // ── end pdf_manipulator patch ──
                 let x_pt = bbox.x.max(0.0).min(page_w_pt);
                 let y_top_pt = (page_h_pt - bbox.y - bbox.height).max(0.0);
                 let y_top_pt = y_top_pt.min(page_h_pt);
@@ -250,7 +254,7 @@ pub fn to_xlsx_bytes_layout(doc: &crate::document::PdfDocument) -> Result<Vec<u8
                 page_idx,
                 page_h_pt,
                 &existing_rects_pdf,
-            );
+            )?;
             for ((x_pdf, y_pdf, w, h), png) in regions {
                 let x_pt = x_pdf.max(0.0).min(page_w_pt);
                 let y_top_pt = (page_h_pt - y_pdf - h).max(0.0).min(page_h_pt);

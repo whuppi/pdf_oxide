@@ -23,6 +23,16 @@ pub(crate) fn limit(message: impl Into<String>) -> crate::error::Error {
     crate::error::Error::ResourceLimit(message.into())
 }
 
+/// What `read` gave, or nothing for an image that cannot be read, which its
+/// caller leaves out. A size limit is the caller's error instead.
+pub(crate) fn readable<T>(read: crate::error::Result<T>) -> crate::error::Result<Option<T>> {
+    match read {
+        Ok(value) => Ok(Some(value)),
+        Err(e @ crate::error::Error::ResourceLimit(_)) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
 /// The most bytes one decoded image may take, 256 MiB: a raster of 268
 /// megapixels at one byte a pixel, which no photograph or scan of a page
 /// reaches. A file that asks for more is refused with [`limit`], never decoded
