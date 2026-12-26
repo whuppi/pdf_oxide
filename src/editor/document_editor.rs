@@ -3943,6 +3943,12 @@ impl DocumentEditor {
                         .and_then(|o| o.as_dict())
                     {
                         for (key, value) in dict {
+                            if key.as_str() == "VP" {
+                                if let Some(kept) = self.viewports_without(value, page) {
+                                    push_refs(&kept, &mut refs_buf);
+                                }
+                                continue;
+                            }
                             if key.as_str() != "Resources"
                                 && key.as_str() != "Contents"
                                 && !crate::redaction::transform::BESIDE_CONTENT.contains(&key.as_str())
@@ -7141,6 +7147,11 @@ impl DocumentEditor {
                                     new_dict.insert("Resources".to_string(), resources);
                                     for key in crate::redaction::transform::BESIDE_CONTENT {
                                         new_dict.remove(key);
+                                    }
+                                    if let Some(viewports) = new_dict.remove("VP") {
+                                        if let Some(kept) = self.viewports_without(&viewports, redacted) {
+                                            new_dict.insert("VP".to_string(), kept);
+                                        }
                                     }
                                     // ── end pdf_manipulator patch ──
                                     // ── pdf_manipulator patch: the redacted page's dropped annotations leave /Annots ──

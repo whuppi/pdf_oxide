@@ -76,7 +76,8 @@ pub struct ImageResources {
 /// time: associated files, alternate images, metadata, a prepress proxy, an
 /// application's private copy and a thumbnail. What a redaction rewrites is
 /// written without them.
-pub const BESIDE_CONTENT: [&str; 6] = ["AF", "Alternates", "Metadata", "OPI", "PieceInfo", "Thumb"];
+pub const BESIDE_CONTENT: [&str; 8] =
+    ["AF", "Alternates", "Measure", "Metadata", "OPI", "PieceInfo", "PtData", "Thumb"];
 
 /// The keys of a marked-content property list that hold text of the content
 /// they mark.

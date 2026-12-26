@@ -218,3 +218,25 @@ fn a_redacted_page_keeps_what_its_content_reaches_through_a_form() {
         &["FORMIMAGE.", "GLYPHIMAGE", "LOOKIMAGE.", "1.7"],
     );
 }
+
+/// A viewport over the box goes with its name and its measure; one away from
+/// it stays. One whose box cannot be read goes.
+#[test]
+fn a_viewport_the_box_meets_is_dropped() {
+    let viewport = |rect: &str, name: &str| {
+        format!("<< /Type /Viewport /BBox {rect} /Name ({name}) /Measure << /Subtype /RL /R ({name}MEASURE) >> >>")
+    };
+    let over = viewport("[10 130 140 180]", "SECRETVIEW");
+    let away = viewport("[10 30 140 80]", "PUBLICVIEW");
+    for (case, vp, extra) in [
+        ("written on the page", format!("[{over} {away} << /Name (SECRETNOBOX) >>]"), vec![]),
+        (
+            "objects",
+            "7 0 R".to_string(),
+            vec![obj(7, "[8 0 R 9 0 R]"), obj(8, &over), obj(9, &away)],
+        ),
+    ] {
+        let source = pages("", "", &[(&format!("{FONT} /VP {vp}"), TEXT)], extra);
+        assert_left(case, &source, &[0], &["SECRETVIEW", "SECRETNOBOX"], &["PUBLICVIEW", "PUBLICVIEWMEASURE"]);
+    }
+}
