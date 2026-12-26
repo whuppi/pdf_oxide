@@ -1974,8 +1974,12 @@ impl PdfAConverter {
                 .with_fixed_error(ErrorCode::InvalidAnnotation),
             );
         }
-        for reason in filled.refused {
-            result.add_error(ConversionError::new(ErrorCode::InvalidAnnotation, reason));
+        for refusal in filled.refused {
+            let error = ConversionError::new(ErrorCode::InvalidAnnotation, refusal.reason);
+            result.add_error(match refusal.font {
+                Some((name, fault)) => error.with_font(&name, fault),
+                None => error,
+            });
         }
         Ok(())
     }
