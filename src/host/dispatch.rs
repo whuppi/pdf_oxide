@@ -1648,6 +1648,9 @@ pub struct PdfaConversionRow {
     pub level: &'static str,
     /// The fixes, in the order they were made.
     pub fixes: Vec<PdfaFixRow>,
+    /// The fonts embedded with a substitute whose glyphs were scaled to the
+    /// file's widths: the font's name and the substitute's.
+    pub stand_ins: Vec<(String, String)>,
 }
 
 /// Convert the editor's document to PDF/A at the given conformance level.
@@ -1673,12 +1676,19 @@ pub fn edit_convert_to_pdf_a(
     };
     let converter = crate::compliance::PdfAConverter::new(pdf_level).with_cancel(cancel.clone());
     let mut fixes = Vec::new();
+    let mut stand_ins = Vec::new();
     // The edits are staged and the save writes them. All or nothing: a cancel
     // or an error at any point of the conversion puts the editor back as it was.
     // A problem the conversion cannot fix refuses it, and the editor stays as
     // it was: a font without a face names that font, so the caller can add
     // its family; any other problem is listed.
     editor.undoable(|editor| {
+        if pdf_level.xmp_part() == "1" && editor.staged_uses_transparency() {
+            return Err(Error::PdfARefused(vec![
+                "6.4: a watermark, stamp or image added in this session uses transparency, which PDF/A-1 does not allow"
+                    .to_string(),
+            ]));
+        }
         let result = converter.convert_with_editor(editor)?;
         // A problem no font cures outranks a font that needs a face: a caller
         // who added the face would still be refused.
@@ -1730,12 +1740,13 @@ pub fn edit_convert_to_pdf_a(
                 clauses,
             });
         }
+        stand_ins = result.stand_ins.into_iter().map(|s| (s.font, s.face)).collect();
         Ok(())
     })?;
     if pdf_level.xmp_part() == "1" {
         editor.require_classic_layout();
     }
-    Ok(PdfaConversionRow { level: name, fixes })
+    Ok(PdfaConversionRow { level: name, fixes, stand_ins })
     }
 }
 
@@ -2091,7 +2102,10 @@ impl WatermarkPosition {
 }
 
 /// Add a text watermark to the pages named, or to every page when `pages`
-/// is `None`. `layer` is the wire name `foreground` or `background`.
+/// is `None`. `layer` is the wire name `foreground` or `background`. Both
+/// layers draw one appearance: a `foreground` watermark is an annotation over
+/// the page, a `background` one a form drawn under its content. A character no
+/// face draws refuses the call.
 pub fn edit_watermark(
     editor: &mut DocumentEditor, pages: Option<&[usize]>, text: &str,
     font_size: f32, rotation: f32, opacity: f32,
@@ -2107,41 +2121,16 @@ pub fn edit_watermark(
             return Err(Error::InvalidOperation(format!("unknown watermark layer: {other}")))
         }
     };
-
-    let add_to_page = |ed: &mut DocumentEditor, p: usize, mb: [f32; 4]| -> Result<()> {
-        let rects = position.rects(mb[2], mb[3]);
-        if background {
-            // Under-content: prepend watermark to page content stream.
-            // Renders BEHIND existing page content.
-            let font_res = ensure_page_font(ed, p, "Helvetica")?;
-            for rect in &rects {
-                let stream = generate_watermark_stream(
-                    text, *rect, font_size, rotation, opacity, r, g, b,
-                    &font_res,
-                );
-                prepend_to_page_content(ed, p, &stream)?;
-            }
-        } else {
-            // Over-content: annotation-based watermark (default).
-            // Renders ON TOP of existing page content.
-            for rect in rects {
-                let wm = WatermarkAnnotation::new(text)
-                    .with_rect(rect)
-                    .with_rotation(rotation)
-                    .with_opacity(opacity)
-                    .with_color(r, g, b)
-                    .with_font("Helvetica", font_size);
-                ed.add_page_annotation(p, wm)?;
-            }
-        }
-        Ok(())
-    };
+    let routed = crate::host::builder_fonts::needs_fallback(text);
+    if routed {
+        crate::host::builder_fonts::check_text(text, "Helvetica", "addWatermark")?;
+    }
 
     // Everything that can fail on a page is read before the first page is
     // changed, so an error on any page leaves the editor as it was.
     let check_page = |ed: &mut DocumentEditor, p: usize| -> Result<()> {
         if background {
-            plan_page_font(ed, p, "Helvetica").map(|_| ())
+            plan_under(ed, p).map(|_| ())
         } else {
             ed.source_page_index(p).map(|_| ())
         }
@@ -2167,211 +2156,243 @@ pub fn edit_watermark(
             editor.all_media_boxes().into_iter().enumerate().collect()
         },
     };
+
+    // One mark for each size of rectangle, moved to each place it is drawn, so
+    // what a call keeps does not grow with its pages.
+    let size = |rect: &crate::geometry::Rect| (rect.width.to_bits(), rect.height.to_bits());
+    let mut made = std::collections::BTreeMap::new();
+    for (_, mb) in &targets {
+        for rect in position.rects(mb[2], mb[3]) {
+            made.entry(size(&rect)).or_insert_with(|| {
+                WatermarkAnnotation::new(text)
+                    .with_rect(rect)
+                    .with_rotation(rotation)
+                    .with_opacity(opacity)
+                    .with_color(r, g, b)
+                    .with_font("Helvetica", font_size)
+            });
+        }
+    }
+
     editor.undoable(|editor| {
+        if routed {
+            route_marks(editor, text, &mut made.values_mut().collect::<Vec<_>>())?;
+        }
+        // One form for each size, and one dictionary for the pages that have
+        // none of their own, shared with earlier calls that drew the same.
+        let mut forms: std::collections::HashMap<(u32, u32), u32> = Default::default();
+        let mut dictionaries = std::collections::HashMap::new();
         for (page, mb) in targets {
-            add_to_page(editor, page, mb)?;
+            crate::cancel::poll()?;
+            let rects = position.rects(mb[2], mb[3]);
+            if !background {
+                for rect in rects {
+                    let mark = made[&size(&rect)].clone().with_rect(rect);
+                    editor.add_page_annotation(page, mark)?;
+                }
+                continue;
+            }
+            let mut placed = Vec::with_capacity(rects.len());
+            for rect in &rects {
+                let form = match forms.get(&size(rect)) {
+                    Some(&form) => form,
+                    None => {
+                        let form = crate::host::shared_marks::shared_object(
+                            editor,
+                            made[&size(rect)].appearance_form(),
+                        );
+                        forms.insert(size(rect), form);
+                        form
+                    },
+                };
+                placed.push((form, rect.x, rect.y));
+            }
+            place_under(editor, page, &placed, &mut dictionaries)?;
         }
         Ok(())
     })
 }
 
-/// Generate PDF content stream operators for a text watermark.
-fn generate_watermark_stream(
-    text: &str,
-    rect: crate::geometry::Rect,
-    font_size: f32,
-    rotation: f32,
-    opacity: f32,
-    r: f32, g: f32, b: f32,
-    font_res: &str,
-) -> Vec<u8> {
-    let cx = rect.x + rect.width / 2.0;
-    let cy = rect.y + rect.height / 2.0;
-    let rad = rotation * std::f32::consts::PI / 180.0;
-    let cos_r = rad.cos();
-    let sin_r = rad.sin();
-
-    let ar = if opacity < 1.0 { r * opacity } else { r };
-    let ag = if opacity < 1.0 { g * opacity } else { g };
-    let ab = if opacity < 1.0 { b * opacity } else { b };
-
-    let approx_width = text.len() as f32 * font_size * 0.5;
-    let escaped = text.replace('\\', "\\\\").replace('(', "\\(").replace(')', "\\)");
-
-    format!(
-        "q\n{:.2} {:.2} {:.2} rg\n{:.4} {:.4} {:.4} {:.4} {:.2} {:.2} cm\n\
-         BT\n/{} {:.1} Tf\n{:.2} {:.2} Td\n({}) Tj\nET\nQ\n",
-        ar, ag, ab,
-        cos_r, sin_r, -sin_r, cos_r, cx, cy,
-        super::name_bytes::escape_name(font_res),
-        font_size,
-        -approx_width / 2.0, -font_size / 3.0,
-        escaped,
-    ).into_bytes()
-}
-
-/// Ensure the page's `/Resources/Font` maps a resource name to
-/// `base_font` (a standard Type1 font), staging the updated page dict.
-/// Returns the resource name the content stream must use in `Tf`.
-///
-/// A `Tf` operand is a RESOURCE name resolved through the page's
-/// `/Resources/Font` — not a typeface name. Emitting a stream without
-/// registering its font produces spec-invalid output that extractors
-/// and strict viewers cannot decode.
-fn ensure_page_font(
+/// Embeds the faces that draw what the standard font lacks, once for the whole
+/// call, and writes every mark's appearance with them.
+fn route_marks(
     editor: &mut DocumentEditor,
-    page: usize,
-    base_font: &str,
-) -> Result<String> {
-    let plan = plan_page_font(editor, page, base_font)?;
-    Ok(apply_page_font(editor, plan, base_font))
+    text: &str,
+    marks: &mut [&mut crate::writer::WatermarkAnnotation],
+) -> Result<()> {
+    use crate::host::shared_marks::{keep_fonts, shared_fonts, MarkFonts};
+    use crate::object::{Object, ObjectRef};
+    use crate::writer::EmbeddedFont;
+
+    let router = crate::host::builder_fonts::Router::new();
+    let mut fonts: Vec<(usize, EmbeddedFont)> = Vec::new();
+    let mut register = |candidate: usize, run: &str| -> Result<(String, Vec<u16>)> {
+        let at = match fonts.iter().position(|(c, _)| *c == candidate) {
+            Some(at) => at,
+            None => {
+                let face = EmbeddedFont::from_data(
+                    router.name_of(candidate),
+                    router.face(candidate).to_vec(),
+                )
+                .map_err(|e| Error::Font(format!("a fallback font does not parse: {e}")))?;
+                fonts.push((candidate, face));
+                fonts.len() - 1
+            },
+        };
+        let ids = fonts[at].1.encode_string(run);
+        Ok((format!("EF{}", at + 1), ids))
+    };
+    for mark in marks.iter_mut() {
+        mark.route(&router, &mut register)?;
+    }
+
+    // An earlier call that wrote the same text embedded the same subsets.
+    if let Some(kept) = shared_fonts(editor, text) {
+        for mark in marks.iter_mut() {
+            mark.finalize(&kept.remappers, &kept.resources)?;
+        }
+        return Ok(());
+    }
+    let mut remappers = std::collections::HashMap::new();
+    let mut resources = std::collections::HashMap::new();
+    let mut staged = Vec::new();
+    for (at, (_, mut font)) in fonts.into_iter().enumerate() {
+        crate::cancel::poll()?;
+        let (ids, objects, remapper) = crate::writer::build_embedded_font_objects(
+            &mut font,
+            || editor.alloc_id(),
+        )?;
+        for (id, object) in objects {
+            staged.push((id, object.clone()));
+            editor.insert_modified(id, object);
+        }
+        let name = format!("EF{}", at + 1);
+        resources.insert(name.clone(), Object::Reference(ObjectRef::new(ids.type0, 0)));
+        remappers.insert(name, remapper);
+    }
+    for mark in marks.iter_mut() {
+        mark.finalize(&remappers, &resources)?;
+    }
+    keep_fonts(editor, MarkFonts { text: text.to_string(), resources, remappers, staged });
+    Ok(())
 }
 
-/// What [`ensure_page_font`] found on a page: everything it reads, so the
-/// part that can fail runs without staging anything.
-struct PageFontPlan {
+/// What drawing under a page's content reads, so the part that can fail runs
+/// without staging anything.
+struct UnderPlan {
     page_ref: crate::object::ObjectRef,
     page_dict: std::collections::HashMap<String, crate::object::Object>,
+    /// The page's resources, its own or those it inherits.
     resources: std::collections::HashMap<String, crate::object::Object>,
-    fonts: std::collections::HashMap<String, crate::object::Object>,
-    /// The resource name of a registration of the font the page already has.
-    found: Option<String>,
+    xobjects: std::collections::HashMap<String, crate::object::Object>,
 }
 
-/// Reads the page, its resources and its fonts for [`ensure_page_font`],
-/// staging nothing; every failure of the font step is raised here.
-fn plan_page_font(
-    editor: &mut DocumentEditor,
-    page: usize,
-    base_font: &str,
-) -> Result<PageFontPlan> {
+fn plan_under(editor: &mut DocumentEditor, page: usize) -> Result<UnderPlan> {
     use crate::object::Object;
 
-    let (_, page_ref) = editor.source_page(page, "drawing under its content")?;
     // Staged-preferred: an earlier edit on this editor may already have
-    // replaced the page dict; loading from source would drop that work.
-    let page_obj = if let Some(staged) =
-        editor.modified_objects_mut().get(&page_ref.id)
-    {
-        staged.clone()
-    } else {
-        editor.source().load_object(page_ref)?
-    };
-    let page_dict = match page_obj.as_dict() {
-        Some(d) => d.clone(),
-        None => return Err(Error::InvalidPdf("page not a dict".into())),
-    };
-
-    // Resolve a possibly-referenced dict value to an owned dict,
-    // preferring staged objects over source (same staleness rule).
-    fn deref_dict(
+    // replaced an object; loading from source would drop that work.
+    fn read(
+        editor: &mut DocumentEditor,
+        reference: crate::object::ObjectRef,
+    ) -> Result<Object> {
+        match editor.modified_objects_mut().get(&reference.id) {
+            Some(staged) => Ok(staged.clone()),
+            None => editor.source().load_object(reference),
+        }
+    }
+    fn dictionary(
         editor: &mut DocumentEditor,
         value: Option<&Object>,
     ) -> Result<std::collections::HashMap<String, Object>> {
-        match value {
-            Some(Object::Dictionary(d)) => Ok(d.clone()),
-            Some(Object::Reference(r)) => {
-                let r = *r;
-                let obj = if let Some(staged) =
-                    editor.modified_objects_mut().get(&r.id)
-                {
-                    staged.clone()
-                } else {
-                    editor.source().load_object(r)?
-                };
-                Ok(match obj {
-                    Object::Dictionary(d) => d,
-                    _ => std::collections::HashMap::new(),
-                })
-            }
-            _ => Ok(std::collections::HashMap::new()),
-        }
+        Ok(match value {
+            Some(Object::Dictionary(d)) => d.clone(),
+            Some(Object::Reference(r)) => read(editor, *r)?.as_dict().cloned().unwrap_or_default(),
+            _ => Default::default(),
+        })
     }
 
-    let resources = deref_dict(editor, page_dict.get("Resources"))?;
-    let fonts = deref_dict(editor, resources.get("Font"))?;
-
-    // Reuse an existing registration of the same standard font.
-    for (name, value) in fonts.clone() {
-        crate::cancel::poll()?;
-        let font_obj = match value {
-            Object::Dictionary(d) => Object::Dictionary(d),
-            Object::Reference(r) => {
-                if let Some(staged) = editor.modified_objects_mut().get(&r.id)
-                {
-                    staged.clone()
-                } else {
-                    match editor.source().load_object(r) {
-                        Ok(o) => o,
-                        Err(_) => continue, // unreadable entry: skip, register fresh
-                    }
-                }
-            }
-            _ => continue,
-        };
-        if let Some(d) = font_obj.as_dict() {
-            if d.get("BaseFont").and_then(|o| o.as_name()) == Some(base_font)
-                && d.get("Subtype").and_then(|o| o.as_name()) == Some("Type1")
-            {
-                return Ok(PageFontPlan {
-                    page_ref,
-                    page_dict,
-                    resources,
-                    fonts,
-                    found: Some(name),
-                });
-            }
+    let (_, page_ref) = editor.source_page(page, "drawing under its content")?;
+    let Some(page_dict) = read(editor, page_ref)?.as_dict().cloned() else {
+        return Err(Error::InvalidPdf("page not a dict".into()));
+    };
+    // /Resources is inheritable (ISO 32000-1 Table 30): a page without its own
+    // uses its parent's, and the dictionary written on it replaces that.
+    let mut holder = page_dict.clone();
+    for _ in 0..64 {
+        if holder.contains_key("Resources") {
+            break;
         }
+        let Some(parent) = holder.get("Parent").and_then(|p| p.as_reference()) else { break };
+        holder = read(editor, parent)?.as_dict().cloned().unwrap_or_default();
     }
-
-    Ok(PageFontPlan { page_ref, page_dict, resources, fonts, found: None })
+    let resources = dictionary(editor, holder.get("Resources"))?;
+    let xobjects = dictionary(editor, resources.get("XObject"))?;
+    Ok(UnderPlan { page_ref, page_dict, resources, xobjects })
 }
 
-/// Stages what [`plan_page_font`] found: nothing when the page already has
-/// the font, else a new font object and the page dict that names it. Cannot
-/// fail.
-fn apply_page_font(editor: &mut DocumentEditor, plan: PageFontPlan, base_font: &str) -> String {
+/// Draws the `forms` under the page's content, each at its corner. A page with
+/// no `/XObject` dictionary of its own takes one of `dictionaries`, by the forms
+/// it names, so the pages of a call share it.
+fn place_under(
+    editor: &mut DocumentEditor,
+    page: usize,
+    forms: &[(u32, f32, f32)],
+    dictionaries: &mut std::collections::HashMap<Vec<u32>, u32>,
+) -> Result<()> {
     use crate::object::{Object, ObjectRef};
-    let PageFontPlan { page_ref, page_dict, mut resources, mut fonts, found } = plan;
-    if let Some(name) = found {
-        return name;
-    }
+    let UnderPlan { page_ref, mut page_dict, mut resources, mut xobjects } = plan_under(editor, page)?;
+    let own = resources.contains_key("XObject");
 
-    // Register fresh under a collision-free name.
+    let mut names: std::collections::HashMap<u32, String> = Default::default();
+    let mut content = String::new();
     let mut n = 0usize;
-    let name = loop {
-        let candidate = format!("WMF{n}");
-        if !fonts.contains_key(&candidate) {
-            break candidate;
-        }
-        n += 1;
+    for &(form, x, y) in forms {
+        let name = names.entry(form).or_insert_with(|| {
+            let name = loop {
+                let candidate = format!("WM{n}");
+                n += 1;
+                if !xobjects.contains_key(&candidate) {
+                    break candidate;
+                }
+            };
+            xobjects.insert(name.clone(), Object::Reference(ObjectRef::new(form, 0)));
+            name
+        });
+        content.push_str(&format!("q 1 0 0 1 {x} {y} cm /{name} Do Q\n"));
+    }
+    // Inline the merged dicts on the page: a shared Resources object would
+    // carry the form into every page that shares it.
+    let xobjects = if own {
+        Object::Dictionary(xobjects)
+    } else {
+        let named: Vec<u32> = forms.iter().map(|&(form, _, _)| form).collect();
+        let id = match dictionaries.get(&named) {
+            Some(&id) => id,
+            None => {
+                let id = crate::host::shared_marks::shared_object(editor, Object::Dictionary(xobjects));
+                dictionaries.insert(named, id);
+                id
+            },
+        };
+        Object::Reference(ObjectRef::new(id, 0))
     };
-
-    let mut font = std::collections::HashMap::new();
-    font.insert("Type".into(), Object::Name("Font".into()));
-    font.insert("Subtype".into(), Object::Name("Type1".into()));
-    font.insert("BaseFont".into(), Object::Name(base_font.into()));
-    font.insert("Encoding".into(), Object::Name("WinAnsiEncoding".into()));
-    let font_id = editor.alloc_id();
-    editor.insert_modified(font_id, Object::Dictionary(font));
-
-    fonts.insert(name.clone(), Object::Reference(ObjectRef::new(font_id, 0)));
-    // Inline the merged dicts directly on the page. If Resources was a
-    // reference it may be SHARED across pages — staging the referenced
-    // object would leak this font into every sharing page; an inline
-    // copy scopes the change to this page only.
-    resources.insert("Font".into(), Object::Dictionary(fonts));
-    let mut new_page = page_dict;
-    new_page.insert("Resources".into(), Object::Dictionary(resources));
-    editor.insert_modified(page_ref.id, Object::Dictionary(new_page));
-    name
+    resources.insert("XObject".into(), xobjects);
+    // On the page itself: the save writes a /Resources reference from the
+    // source, so a new object named there would be lost.
+    page_dict.insert("Resources".into(), Object::Dictionary(resources));
+    editor.insert_modified(page_ref.id, Object::Dictionary(page_dict));
+    // Pages of one size draw the same operators, so they share one stream.
+    let dict = std::collections::HashMap::from([("Length".to_string(), Object::Integer(content.len() as i64))]);
+    let stream = crate::host::shared_marks::shared_object(editor, Object::stream(dict, bytes::Bytes::from(content.into_bytes())));
+    prepend_to_page_content(editor, page, ObjectRef::new(stream, 0))
 }
 
 /// Prepend a content stream to a page so it renders BEHIND the
 /// existing content (under-content).
 ///
-/// The new stream is staged as its OWN object and /Contents becomes an
-/// array `[new, ...existing]` — never a byte-concatenation. The
+/// `stream` is an object of its own and /Contents becomes an array
+/// `[stream, ...existing]`, never a byte-concatenation. The
 /// existing stream is routinely compressed (its dict carries /Filter);
 /// splicing plaintext operators onto raw compressed bytes produces a
 /// stream that decodes to garbage past the prepended part, silently
@@ -2381,12 +2402,12 @@ fn apply_page_font(editor: &mut DocumentEditor, plan: PageFontPlan, base_font: &
 fn prepend_to_page_content(
     editor: &mut DocumentEditor,
     page: usize,
-    stream_bytes: &[u8],
+    stream: crate::object::ObjectRef,
 ) -> Result<()> {
     use crate::object::{Object, ObjectRef};
 
     let (_, page_ref) = editor.source_page(page, "drawing under its content")?;
-    // Staged-preferred: ensure_page_font (and any earlier prepend) stages
+    // Staged-preferred: the caller (and any earlier prepend) stages
     // an updated page dict; loading from source would drop that work and
     // re-resolve a stale Contents value.
     let page_obj = if let Some(staged) =
@@ -2399,15 +2420,7 @@ fn prepend_to_page_content(
     let page_dict = page_obj.as_dict()
         .ok_or_else(|| Error::InvalidPdf("page not a dict".into()))?;
 
-    // Stage the new under-content stream as its own object.
-    let mut content_dict = std::collections::HashMap::new();
-    content_dict.insert("Length".into(), Object::Integer(stream_bytes.len() as i64));
-    let content_id = editor.alloc_id();
-    editor.insert_modified(content_id, Object::stream(
-        content_dict,
-        bytes::Bytes::from(stream_bytes.to_vec()),
-    ));
-    let new_ref = Object::Reference(ObjectRef::new(content_id, 0));
+    let new_ref = Object::Reference(stream);
 
     // /Contents = [new, ...existing]. A direct (non-reference) existing
     // stream is hoisted into its own object first — array elements must
@@ -2461,8 +2474,8 @@ pub fn edit_add_stamp(
     for &page in pages {
         crate::cancel::poll()?;
         let mut annot = crate::writer::StampAnnotation::new(rect, st.clone());
-        if opacity > 0.0 && opacity < 1.0 {
-            annot.opacity = Some(opacity);
+        if opacity < 1.0 {
+            annot = annot.with_opacity(opacity);
         }
         let mut pg = editor.get_page(page)?;
         pg.add_annotation(annot);
@@ -2531,6 +2544,7 @@ fn stage_image_stamps(
     // Form XObject (appearance stream) — draws the image scaled to rect
     // A viewer ignores the annotation's /CA when it has an appearance, so the
     // appearance applies the opacity itself.
+    let opacity = opacity.clamp(0.0, 1.0);
     let graphics_state = if opacity < 1.0 { "/GS0 gs\n" } else { "" };
     let [a, b, c, d, e, f] = crate::writer::oriented_matrix(staged.orientation, 0.0, 0.0, w, h);
     let content = format!("q\n{graphics_state}{a} {b} {c} {d} {e} {f} cm\n/Im0 Do\nQ\n");

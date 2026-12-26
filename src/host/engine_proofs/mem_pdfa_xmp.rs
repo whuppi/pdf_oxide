@@ -52,6 +52,7 @@ fn identified(file: &[u8]) -> (Vec<u8>, usize) {
         validation: ValidationResult::new(PdfALevel::A2b),
         actions: Vec::new(),
         errors: Vec::new(),
+        stand_ins: Vec::new(),
     };
     let (done, growth) = thread_growth(|| converter.add_pdfa_identification(&mut editor, &mut result));
     done.unwrap();

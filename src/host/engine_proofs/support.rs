@@ -87,6 +87,35 @@ pub(super) fn stream_object(id: u32, dict: &str, data: &[u8]) -> Vec<u8> {
     .concat()
 }
 
+/// A page 100 points square holding `content` with the `resources` named, plus
+/// the objects `extra`, numbered from 5.
+pub(super) fn page_with(content: &str, resources: &str, extra: &[Vec<u8>]) -> Vec<u8> {
+    let mut objects = vec![
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec(),
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_vec(),
+        format!("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << {resources} >> /Contents 4 0 R >>\nendobj\n").into_bytes(),
+        stream_object(4, "", content.as_bytes()),
+    ];
+    objects.extend_from_slice(extra);
+    pdf_from_objects(&objects)
+}
+
+/// The page drawn at one pixel a point, on white.
+#[cfg(feature = "rendering")]
+pub(super) fn render_of(pdf: &[u8]) -> image::RgbaImage {
+    let doc = crate::PdfDocument::from_bytes(pdf.to_vec()).unwrap();
+    let options = crate::rendering::RenderOptions::with_dpi(72);
+    let rendered = crate::rendering::render_page(&doc, 0, &options).unwrap();
+    image::load_from_memory(&rendered.data).unwrap().to_rgba8()
+}
+
+/// The colour of the pixel holding the page point `(x, y)`, y up.
+#[cfg(feature = "rendering")]
+pub(super) fn colour_at(img: &image::RgbaImage, x: u32, y: u32) -> [u8; 3] {
+    let px = img.get_pixel(x, 99 - y).0;
+    [px[0], px[1], px[2]]
+}
+
 pub(super) fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }

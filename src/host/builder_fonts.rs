@@ -49,7 +49,7 @@ pub(crate) fn needs_fallback(text: &str) -> bool {
 /// points Unicode marks default-ignorable that text carries, such as joiners,
 /// the zero-width space, the byte-order mark, direction marks and variation
 /// selectors.
-fn ignorable(c: char) -> bool {
+pub(crate) fn ignorable(c: char) -> bool {
     matches!(c as u32,
         0x034F | 0x180B..=0x180E | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064
         | 0x2066..=0x206F | 0xFE00..=0xFE0F | 0xFEFF | 0xE0000..=0xE0FFF)
@@ -503,6 +503,13 @@ impl Router {
             routed.push(item);
         }
         Ok(routed)
+    }
+
+    /// For each of `chars`, the first candidate that may be embedded and has a
+    /// glyph for it, in the order [`Self::route`] takes them.
+    pub(crate) fn covering(&self, chars: &[char]) -> Vec<Option<usize>> {
+        let faces = Faces::new(self.candidates());
+        chars.iter().map(|&c| faces.covering(c)).collect()
     }
 
     /// The first candidate that may be embedded and has a glyph for every

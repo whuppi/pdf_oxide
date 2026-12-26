@@ -108,7 +108,7 @@ impl BandContext {
 /// draws is in the device plane, in whole-page coordinates; a band is a
 /// window onto it, and any other pixmap made like the band shows the same
 /// part.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Window {
     left: i32,
     top: i32,

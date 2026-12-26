@@ -233,7 +233,7 @@ fn a_subset_keeps_the_name_of_its_face() {
     let codes = codes_from(&Encoding::Standard("WinAnsiEncoding".to_string()), &Default::default(), &Default::default()).unwrap();
     for stands_for in ["Plain", "QWERTY+Plain"] {
         let mut id = 0;
-        let built = retrofit(&nameless, stands_for, &codes, &mut || {
+        let built = retrofit(&nameless, stands_for, &codes, None, &mut || {
             id += 1;
             id
         })

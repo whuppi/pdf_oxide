@@ -184,7 +184,24 @@ pub struct ConversionResult {
     pub actions: Vec<ConversionAction>,
     /// Errors that prevented conversion.
     pub errors: Vec<ConversionError>,
+    // ── pdf_manipulator patch: the report names each scaled stand-in ──
+    /// The fonts embedded with a substitute whose glyphs were scaled to the
+    /// file's widths.
+    pub stand_ins: Vec<StandIn>,
+    // ── end pdf_manipulator patch ──
 }
+
+// ── pdf_manipulator patch: the report names each scaled stand-in ──
+/// A font the file only named, embedded with a substitute face whose glyphs
+/// were scaled sideways to the file's `/Widths`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StandIn {
+    /// The font's name, as the file has it.
+    pub font: String,
+    /// The PostScript name of the face that stands in.
+    pub face: String,
+}
+// ── end pdf_manipulator patch ──
 
 impl ConversionResult {
     /// Create a new conversion result.
@@ -195,6 +212,7 @@ impl ConversionResult {
             validation: ValidationResult::new(level),
             actions: Vec::new(),
             errors: Vec::new(),
+            stand_ins: Vec::new(),
         }
     }
 
@@ -1061,7 +1079,7 @@ impl PdfAConverter {
 
         // Load font bytes from the executor's font env.
         let font_bytes = match load_env_font_bytes(&font_name) {
-            Some(b) => b,
+            Some((b, _)) => b,
             None => {
                 result.add_error(ConversionError::new(
                     ErrorCode::FontNotEmbedded,
@@ -1216,7 +1234,13 @@ impl PdfAConverter {
         // The face is the instance's: a family of its own, or a standard face
         // of its `PdfConfig.fonts`. An instance with none for the name
         // refuses, and the host names the font.
-        let Some(face) = load_env_font_bytes(&name) else {
+        // The face of the name, else, for a bundled family's style it lacks
+        // and widths the file states, the face of the nearest style, scaled to
+        // them.
+        let exact = load_env_font_bytes(&name);
+        let has_twin = exact.is_some();
+        let Some((face, face_name)) = exact.or_else(|| load_nearest_font_bytes(&name, &objects, editor.source()))
+        else {
             if objects.iter().all(|(_, dict)| subtype_of(dict) == "TrueType") {
                 return self.embed_font(editor, error, result, read);
             }
@@ -1250,8 +1274,9 @@ impl PdfAConverter {
             *drawn = Some(drawn_codes(editor.source(), editor.staged_objects(), pages, &self.cancel)?);
         }
 
-        let mut made: Vec<(Codes, Retrofit)> = Vec::new();
+        let mut made: Vec<(Codes, Option<[f32; 256]>, Retrofit)> = Vec::new();
         let mut fonts: Vec<(FontAt, HashMap<String, Object>)> = Vec::new();
+        let mut scaled_to_the_file = false;
         for (at, dict) in &objects {
             self.cancel.check()?;
             let subtype = subtype_of(dict);
@@ -1307,11 +1332,21 @@ impl PdfAConverter {
                     return Ok(());
                 }
             }
-            let index = match made.iter().position(|(known, _)| *known == codes) {
+            // Where the face's advances are the file's, it stands in as it is:
+            // else its glyphs are scaled to the file's widths, or every line
+            // would move.
+            let set = used;
+            let differs = set.is_some_and(|set| {
+                advance_difference(&face, &codes, set, info.widths.as_deref(), info.first_char)
+            });
+            let widths = (!has_twin || differs)
+                .then(|| file_widths(editor.source(), dict, &info, set, &codes, &face));
+            scaled_to_the_file |= widths.is_some();
+            let index = match made.iter().position(|(known, scaled, _)| *known == codes && *scaled == widths) {
                 Some(index) => index,
-                None => match retrofit(&face, &name, &codes, &mut || editor.alloc_id()) {
+                None => match retrofit(&face, &name, &codes, widths.as_ref(), &mut || editor.alloc_id()) {
                     Ok(built) => {
-                        made.push((codes, built));
+                        made.push((codes, widths, built));
                         made.len() - 1
                     },
                     Err(reason) => {
@@ -1323,14 +1358,14 @@ impl PdfAConverter {
                     },
                 },
             };
-            let mut font = made[index].1.font.clone();
+            let mut font = made[index].2.font.clone();
             if let Some(own) = dict.get("ToUnicode") {
                 font.insert("ToUnicode".to_string(), own.clone());
             }
             fonts.push((at.clone(), font));
         }
 
-        for (_, built) in made {
+        for (_, _, built) in made {
             for (object_id, object) in built.objects {
                 editor.insert_modified(object_id, object);
             }
@@ -1343,6 +1378,9 @@ impl PdfAConverter {
             )
             .with_fixed_error(ErrorCode::FontNotEmbedded),
         );
+        if scaled_to_the_file {
+            result.stand_ins.push(StandIn { font: name, face: face_name });
+        }
         Ok(())
     }
 
@@ -2401,7 +2439,7 @@ fn icc_channel_count(icc: &[u8]) -> i32 {
 /// the env has none, which leaves the font unembedded and the conversion
 /// refused.
 #[cfg(feature = "rendering")]
-fn load_env_font_bytes(font_name: &str) -> Option<Vec<u8>> {
+fn load_env_font_bytes(font_name: &str) -> Option<(Vec<u8>, String)> {
     let db = crate::host::font_env::current().db();
     let id = db.resolve_exact(font_name)?;
     let mut result: Option<Vec<u8>> = None;
@@ -2411,7 +2449,108 @@ fn load_env_font_bytes(font_name: &str) -> Option<Vec<u8>> {
             result = Some(data.to_vec());
         }
     });
-    result
+    Some((result?, db.face_name(id)))
+}
+// ── end pdf_manipulator patch ──
+
+// ── pdf_manipulator patch: a substitute face never changes a font's advances ──
+/// The first code `shown` draws whose width in the file's `/Widths` differs
+/// from the advance of `face` for its character by more than one unit of 1000.
+#[cfg(feature = "rendering")]
+fn advance_difference(
+    face: &[u8],
+    codes: &crate::host::font_embed::Codes,
+    shown: &[u64; 4],
+    widths: Option<&[f32]>,
+    first_char: Option<u32>,
+) -> bool {
+    // Without `/Widths` there is nothing to differ, and no face to parse.
+    let Some(widths) = widths else { return false };
+    let Ok(font) = crate::fonts::TrueTypeFont::parse(face) else { return false };
+    let first = first_char.unwrap_or(0) as usize;
+    (0..=255u8)
+        .filter(|&code| shown[usize::from(code >> 6)] >> (code & 63) & 1 == 1)
+        .any(|code| {
+            let in_file = usize::from(code).checked_sub(first).and_then(|i| widths.get(i));
+            let in_face = codes[usize::from(code)]
+                .and_then(|ch| font.glyph_id(ch as u32))
+                .map(|gid| font.glyph_width(gid));
+            in_file.zip(in_face).is_some_and(|(&file, face)| (file - f32::from(face)).abs() > 1.0)
+        })
+}
+
+/// The width in thousandths of the em the file gives each code the stand-in
+/// embeds: its `/Widths` entry, else `/MissingWidth` for a code the content
+/// draws, else the face's own advance for one it does not.
+#[cfg(feature = "rendering")]
+fn file_widths(
+    doc: &PdfDocument,
+    dict: &std::collections::HashMap<String, Object>,
+    info: &crate::fonts::FontInfo,
+    shown: Option<&[u64; 4]>,
+    codes: &crate::host::font_embed::Codes,
+    face: &[u8],
+) -> [f32; 256] {
+    let missing = dict
+        .get("FontDescriptor")
+        .and_then(|d| doc.resolve_object(d).ok())
+        .and_then(|d| d.as_dict()?.get("MissingWidth").cloned())
+        .and_then(|w| w.as_real().or_else(|| w.as_integer().map(|i| i as f64)))
+        .unwrap_or(0.0) as f32;
+    let font = crate::fonts::TrueTypeFont::parse(face).ok();
+    let first = info.first_char.unwrap_or(0) as usize;
+    std::array::from_fn(|code| {
+        let stated = code
+            .checked_sub(first)
+            .and_then(|i| info.widths.as_ref()?.get(i).copied())
+            .filter(|w| *w >= 0.0);
+        if let Some(width) = stated {
+            return width;
+        }
+        if shown.is_some_and(|set| set[code >> 6] >> (code & 63) & 1 == 1) {
+            return missing;
+        }
+        codes[code]
+            .zip(font.as_ref())
+            .and_then(|(ch, font)| font.glyph_id(ch as u32).map(|gid| f32::from(font.glyph_width(gid))))
+            .unwrap_or(missing)
+    })
+}
+
+/// The face of the nearest style of `font_name`'s family, with its name: for a
+/// family a bundled face stands for (Arial, Helvetica, Times, Courier and their
+/// kin) in a weight or a width the twin lacks, when the file states the widths.
+/// `None` for any other family, for a font object whose descriptor says
+/// Symbolic or Script (ISO 32000-1 Table 123, bits 3 and 4), and for one with
+/// no `/Widths`.
+#[cfg(feature = "rendering")]
+fn load_nearest_font_bytes(
+    font_name: &str,
+    objects: &[(FontAt, std::collections::HashMap<String, Object>)],
+    doc: &PdfDocument,
+) -> Option<(Vec<u8>, String)> {
+    const SYMBOLIC_OR_SCRIPT: i64 = 4 | 8;
+    let resolved = |object: &Object| doc.resolve_object(object).ok();
+    let text_with_widths = objects.iter().all(|(_, dict)| {
+        let stated = dict.get("Widths").and_then(resolved).is_some_and(|w| w.as_array().is_some());
+        let flags = dict
+            .get("FontDescriptor")
+            .and_then(resolved)
+            .and_then(|d| d.as_dict().and_then(|d| d.get("Flags").and_then(Object::as_integer)));
+        stated && flags.map_or(true, |f| f & SYMBOLIC_OR_SCRIPT == 0)
+    });
+    if !text_with_widths || !crate::host::font_env::is_of_a_bundled_family(font_name) {
+        return None;
+    }
+    let db = crate::host::font_env::current().db();
+    let id = db.resolve(font_name)?;
+    let mut result = None;
+    db.with_face_data(id, |data, _index| {
+        if !data.is_empty() {
+            result = Some(data.to_vec());
+        }
+    });
+    Some((result?, db.face_name(id)))
 }
 // ── end pdf_manipulator patch ──
 

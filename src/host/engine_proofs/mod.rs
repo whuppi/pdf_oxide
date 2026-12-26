@@ -226,6 +226,10 @@ mod text_symbol_codes;
 mod text_tj_chunks;
 #[cfg(feature = "rendering")]
 mod watermark_positions;
+#[cfg(feature = "rendering")]
+mod per_call;
+#[cfg(feature = "rendering")]
+mod watermark_layers;
 mod sort_cancel;
 mod attachment_stream;
 mod editor_streamed_inputs;
@@ -251,3 +255,24 @@ mod editor_redact_overlay;
 mod word_offsets;
 #[cfg(feature = "extract")]
 mod rotated_lines;
+#[cfg(all(feature = "rendering", feature = "pdfa"))]
+mod pdfa_widths_kept;
+#[cfg(all(feature = "rendering", feature = "office"))]
+mod office_run_faces;
+#[cfg(feature = "rendering")]
+mod appearance_clip;
+mod stamp_opacity;
+#[cfg(feature = "rendering")]
+mod odd_dash;
+#[cfg(feature = "rendering")]
+mod group_composite;
+#[cfg(feature = "rendering")]
+mod type3_advance;
+#[cfg(all(feature = "rendering", feature = "pdfa"))]
+mod subset_reach;
+#[cfg(feature = "rendering")]
+mod soft_mask_matrix;
+#[cfg(feature = "rendering")]
+mod type3_state;
+#[cfg(all(feature = "rendering", feature = "pdfa"))]
+mod text_scaling;

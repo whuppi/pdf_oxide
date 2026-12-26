@@ -253,11 +253,38 @@ impl WatermarkAnnotation {
         let width = crate::host::builder_fonts::text_width(&self.text, &self.font_name, self.font_size);
         let text_x = ((self.rect.width - width) / 2.0).max(0.0);
         let text_y = ((self.rect.height - self.font_size) / 2.0).max(0.0);
-        operations.push(ContentStreamOp::MoveText(text_x, text_y));
+        // Two decimals: a page that repeats the mark pays for every digit.
+        let hundredths = |v: f32| (v * 100.0).round() / 100.0;
+        operations.push(ContentStreamOp::MoveText(hundredths(text_x), hundredths(text_y)));
         operations.push(ContentStreamOp::ShowText(self.text.clone()));
         operations.push(ContentStreamOp::EndText);
         operations.push(ContentStreamOp::Raw("Q".to_string()));
         operations
+    }
+
+    /// The box of the appearance, relative to the rectangle's corner: the
+    /// rectangle and the text, turned, so that text wider or taller than the
+    /// box its position names is not cut at its edge.
+    fn extent(&self) -> [f32; 4] {
+        let (width, height) = (self.rect.width, self.rect.height);
+        let text_width = crate::host::builder_fonts::text_width(&self.text, &self.font_name, self.font_size);
+        let x = ((width - text_width) / 2.0).max(0.0);
+        let y = ((height - self.font_size) / 2.0).max(0.0);
+        let (sin, cos) = self.rotation.to_radians().sin_cos();
+        let (cx, cy) = (width / 2.0, height / 2.0);
+        let mut extent = [0.0, 0.0, width, height];
+        // Descenders reach below the baseline, ascenders up to the size.
+        for (px, py) in [
+            (x, y - 0.3 * self.font_size),
+            (x + text_width, y - 0.3 * self.font_size),
+            (x, y + self.font_size),
+            (x + text_width, y + self.font_size),
+        ] {
+            let (dx, dy) = (px - cx, py - cy);
+            let (tx, ty) = (cx + cos * dx - sin * dy, cy + sin * dx + cos * dy);
+            extent = [extent[0].min(tx), extent[1].min(ty), extent[2].max(tx), extent[3].max(ty)];
+        }
+        extent
     }
 
     /// Routes the appearance's text to embedded fonts, before the fonts are
@@ -281,118 +308,31 @@ impl WatermarkAnnotation {
     ) -> crate::error::Result<()> {
         let Some(routed) = self.routed.as_mut() else { return Ok(()) };
         routed.finalize(remappers, font_resources)?;
+        // The content is written: the operations it was written from are not
+        // read again, and a mark copied to every page would keep them.
+        routed.operations = Vec::new();
         Ok(())
     }
     // ── end pdf_manipulator patch ──
 
-    /// Build the appearance stream content for the watermark.
+    /// The content of the appearance: the routed one when the text needed
+    /// embedded faces, else the operations written for the standard font,
+    /// whose text is encoded as WinAnsi.
     fn build_appearance_stream(&self) -> Vec<u8> {
-        // ── pdf_manipulator patch: the routed appearance, when the text needed one ──
+        // ── pdf_manipulator patch: one appearance, encoded as the font reads it ──
         if let Some(content) = self.routed.as_ref().and_then(|r| r.content.as_ref()) {
             return content.clone();
         }
+        let mut plain = RoutedStream::new(self.appearance_operations());
+        // Writing to memory cannot fail.
+        let _ = plain.finalize(&HashMap::new(), &HashMap::new());
+        plain.content.unwrap_or_default()
         // ── end pdf_manipulator patch ──
-        let mut stream = String::new();
-
-        // Save graphics state
-        stream.push_str("q\n");
-
-        // Set opacity via graphics state (if not fully opaque)
-        if self.opacity < 1.0 {
-            stream.push_str("/GS0 gs\n");
-        }
-
-        // Calculate center of rect for rotation
-        let cx = self.rect.width / 2.0;
-        let cy = self.rect.height / 2.0;
-
-        // Apply rotation if needed
-        if self.rotation != 0.0 {
-            let rad = self.rotation.to_radians();
-            let cos_r = rad.cos();
-            let sin_r = rad.sin();
-
-            // Translate to center, rotate, translate back
-            stream.push_str(&format!("1 0 0 1 {} {} cm\n", cx, cy));
-            stream.push_str(&format!(
-                "{:.6} {:.6} {:.6} {:.6} 0 0 cm\n",
-                cos_r, sin_r, -sin_r, cos_r
-            ));
-            stream.push_str(&format!("1 0 0 1 {} {} cm\n", -cx, -cy));
-        }
-
-        // Begin text
-        stream.push_str("BT\n");
-
-        // Set font
-        stream.push_str(&format!("/F1 {} Tf\n", self.font_size));
-
-        // Set text color
-        stream
-            .push_str(&format!("{:.3} {:.3} {:.3} rg\n", self.color.0, self.color.1, self.color.2));
-
-        // Calculate text position (centered in rect)
-        // Approximate text width based on font size and character count
-        let approx_width = self.text.len() as f32 * self.font_size * 0.5;
-        let text_x = (self.rect.width - approx_width) / 2.0;
-        let text_y = (self.rect.height - self.font_size) / 2.0;
-
-        stream.push_str(&format!("{:.2} {:.2} Td\n", text_x.max(0.0), text_y.max(0.0)));
-
-        // Show text
-        stream.push_str(&format!("({}) Tj\n", escape_pdf_string(&self.text)));
-
-        // End text
-        stream.push_str("ET\n");
-
-        // Restore graphics state
-        stream.push_str("Q\n");
-
-        stream.into_bytes()
     }
 
-    /// Build the annotation dictionary for PDF output.
-    pub fn build(&self, page_ref: ObjectRef) -> HashMap<String, Object> {
-        let mut dict = HashMap::new();
-
-        // Required entries
-        dict.insert("Type".to_string(), Object::Name("Annot".to_string()));
-        dict.insert("Subtype".to_string(), Object::Name("Watermark".to_string()));
-
-        // Page reference
-        dict.insert("P".to_string(), Object::Reference(page_ref));
-
-        // Rectangle
-        dict.insert(
-            "Rect".to_string(),
-            Object::Array(vec![
-                Object::Real(self.rect.x as f64),
-                Object::Real(self.rect.y as f64),
-                Object::Real((self.rect.x + self.rect.width) as f64),
-                Object::Real((self.rect.y + self.rect.height) as f64),
-            ]),
-        );
-
-        // Flags
-        let flags = self.flags.bits();
-        if flags != 0 {
-            dict.insert("F".to_string(), Object::Integer(flags as i64));
-        }
-
-        // Contents
-        if let Some(ref contents) = self.contents {
-            dict.insert("Contents".to_string(), Object::text_string(contents));
-        }
-
-        // FixedPrint dictionary
-        if let Some(ref fp) = self.fixed_print {
-            let mut fp_dict = HashMap::new();
-            fp_dict.insert("Type".to_string(), Object::Name("FixedPrint".to_string()));
-            fp_dict.insert("H".to_string(), Object::Real(fp.h as f64));
-            fp_dict.insert("V".to_string(), Object::Real(fp.v as f64));
-            dict.insert("FixedPrint".to_string(), Object::Dictionary(fp_dict));
-        }
-
+    /// The appearance as a form XObject: its box, the content and the
+    /// resources the content names.
+    pub(crate) fn appearance_form(&self) -> Object {
         // Appearance stream
         let ap_stream = self.build_appearance_stream();
         let ap_stream_len = ap_stream.len();
@@ -402,12 +342,7 @@ impl WatermarkAnnotation {
         ap_stream_dict.insert("Subtype".to_string(), Object::Name("Form".to_string()));
         ap_stream_dict.insert(
             "BBox".to_string(),
-            Object::Array(vec![
-                Object::Real(0.0),
-                Object::Real(0.0),
-                Object::Real(self.rect.width as f64),
-                Object::Real(self.rect.height as f64),
-            ]),
+            Object::Array(self.extent().iter().map(|&v| Object::Real(f64::from(v))).collect()),
         );
         ap_stream_dict.insert("Length".to_string(), Object::Integer(ap_stream_len as i64));
 
@@ -420,6 +355,13 @@ impl WatermarkAnnotation {
         f1.insert("Type".to_string(), Object::Name("Font".to_string()));
         f1.insert("Subtype".to_string(), Object::Name("Type1".to_string()));
         f1.insert("BaseFont".to_string(), Object::Name(self.font_name.clone()));
+        // ── pdf_manipulator patch: the text above is WinAnsi; the two symbol fonts keep their own ──
+        // Only a character the standard encoding reads otherwise needs it.
+        let reads_otherwise = self.text.chars().any(|c| !c.is_ascii() || c == '\'' || c == '`');
+        if reads_otherwise && !matches!(self.font_name.as_str(), "Symbol" | "ZapfDingbats") {
+            f1.insert("Encoding".to_string(), Object::Name("WinAnsiEncoding".to_string()));
+        }
+        // ── end pdf_manipulator patch ──
         font_dict.insert("F1".to_string(), Object::Dictionary(f1));
         // ── pdf_manipulator patch: the embedded fonts a routed appearance shows ──
         if let Some(routed) = self.routed.as_ref() {
@@ -443,33 +385,64 @@ impl WatermarkAnnotation {
 
         ap_stream_dict.insert("Resources".to_string(), Object::Dictionary(resources));
 
+        // ── pdf_manipulator patch: stream bodies are StreamBody ──
+        Object::stream(ap_stream_dict, bytes::Bytes::from(ap_stream))
+        // ── end pdf_manipulator patch ──
+    }
+
+    /// Build the annotation dictionary for PDF output.
+    pub fn build(&self, page_ref: ObjectRef) -> HashMap<String, Object> {
+        let mut dict = HashMap::new();
+
+        // Required entries
+        dict.insert("Type".to_string(), Object::Name("Annot".to_string()));
+        dict.insert("Subtype".to_string(), Object::Name("Watermark".to_string()));
+
+        // Page reference
+        dict.insert("P".to_string(), Object::Reference(page_ref));
+
+        // Rectangle
+        // The appearance's box, placed at the rectangle's corner, so that the
+        // viewer maps the one onto the other without scaling.
+        let [x0, y0, x1, y1] = self.extent();
+        dict.insert(
+            "Rect".to_string(),
+            Object::Array(
+                [self.rect.x + x0, self.rect.y + y0, self.rect.x + x1, self.rect.y + y1]
+                    .iter()
+                    .map(|&v| Object::Real(f64::from(v)))
+                    .collect(),
+            ),
+        );
+
+        // Flags
+        let flags = self.flags.bits();
+        if flags != 0 {
+            dict.insert("F".to_string(), Object::Integer(flags as i64));
+        }
+
+        // Contents
+        if let Some(ref contents) = self.contents {
+            dict.insert("Contents".to_string(), Object::text_string(contents));
+        }
+
+        // FixedPrint dictionary
+        if let Some(ref fp) = self.fixed_print {
+            let mut fp_dict = HashMap::new();
+            fp_dict.insert("Type".to_string(), Object::Name("FixedPrint".to_string()));
+            fp_dict.insert("H".to_string(), Object::Real(fp.h as f64));
+            fp_dict.insert("V".to_string(), Object::Real(fp.v as f64));
+            dict.insert("FixedPrint".to_string(), Object::Dictionary(fp_dict));
+        }
+
         // Create appearance dictionary with Normal state
         let mut ap_dict = HashMap::new();
-        ap_dict.insert(
-            "N".to_string(),
-            // ── pdf_manipulator patch: stream bodies are StreamBody ──
-            Object::stream(ap_stream_dict, bytes::Bytes::from(ap_stream)),
-            // ── end pdf_manipulator patch ──
-        );
+        ap_dict.insert("N".to_string(), self.appearance_form());
 
         dict.insert("AP".to_string(), Object::Dictionary(ap_dict));
 
         dict
     }
-}
-
-/// Escape special characters in PDF string.
-fn escape_pdf_string(s: &str) -> String {
-    let mut result = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '(' => result.push_str("\\("),
-            ')' => result.push_str("\\)"),
-            '\\' => result.push_str("\\\\"),
-            _ => result.push(c),
-        }
-    }
-    result
 }
 
 #[cfg(test)]
@@ -549,13 +522,6 @@ mod tests {
             assert!(fp.contains_key("H"));
             assert!(fp.contains_key("V"));
         }
-    }
-
-    #[test]
-    fn test_escape_pdf_string() {
-        assert_eq!(escape_pdf_string("hello"), "hello");
-        assert_eq!(escape_pdf_string("test(1)"), "test\\(1\\)");
-        assert_eq!(escape_pdf_string("back\\slash"), "back\\\\slash");
     }
 
     #[test]

@@ -71,9 +71,24 @@ pub fn allocations() -> usize {
     ALLOCATIONS.with(Cell::get)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// The bytes the current thread has asked for, freed or not, for the
+    /// proofs that bound what an op copies.
+    static ASKED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The bytes the current thread has asked for since it began.
+#[cfg(test)]
+pub fn bytes_asked() -> usize {
+    ASKED.with(Cell::get)
+}
+
 fn grow(bytes: usize) {
     #[cfg(test)]
     ALLOCATIONS.with(|n| n.set(n.get() + 1));
+    #[cfg(test)]
+    ASKED.with(|n| n.set(n.get() + bytes));
     let now = PROCESS_LIVE.fetch_add(bytes, Ordering::Relaxed) + bytes;
     PROCESS_PEAK.fetch_max(now, Ordering::Relaxed);
     move_mine(bytes as isize);

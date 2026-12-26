@@ -37,6 +37,23 @@ use crate::geometry::Rect;
 use crate::object::Object;
 use std::collections::HashMap;
 
+// ── pdf_manipulator patch: a stamp's label is measured by its font ──
+/// The advance of an uppercase letter or a space in Helvetica-Bold, in ems
+/// (Adobe Core 14 AFM); any other character counts as a wide one.
+fn helvetica_bold_em(c: char) -> f32 {
+    const CAPITALS: [u16; 26] = [
+        722, 722, 722, 722, 667, 611, 778, 722, 278, 556, 722, 611, 833, 722, 778, 667, 778, 722, 667, 611, 722,
+        667, 944, 667, 667, 611,
+    ];
+    let units = match c {
+        'A'..='Z' => CAPITALS[usize::from(c as u8 - b'A')],
+        ' ' => 278,
+        _ => 778,
+    };
+    f32::from(units) / 1000.0
+}
+// ── end pdf_manipulator patch ──
+
 /// Builder for creating PDF appearance streams.
 ///
 /// Appearance streams are Form XObjects that define the visual representation
@@ -284,34 +301,40 @@ impl AppearanceStreamBuilder {
 
         content.push_str("2 w\n"); // 2pt line width
 
+        // The line is centred on its path, so the path runs half the width
+        // inside the box: the appearance's /BBox clips what reaches past it.
+        let inset = 1.0_f32.min(w / 2.0).min(h / 2.0);
+        let (left, bottom, right, top) = (inset, inset, w - inset, h - inset);
+
         // Draw rounded rectangle
         // Start at bottom-left corner, after the round
-        content.push_str(&format!("{} 0 m\n", r));
+        content.push_str(&format!("{} {} m\n", left + r, bottom));
         // Bottom edge
-        content.push_str(&format!("{} 0 l\n", w - r));
+        content.push_str(&format!("{} {} l\n", right - r, bottom));
         // Bottom-right corner
-        content.push_str(&format!("{} {} {} {} {} {} c\n", w - r, 0.0, w, 0.0, w, r));
+        content.push_str(&format!("{} {} {} {} {} {} c\n", right - r, bottom, right, bottom, right, bottom + r));
         // Right edge
-        content.push_str(&format!("{} {} l\n", w, h - r));
+        content.push_str(&format!("{} {} l\n", right, top - r));
         // Top-right corner
-        content.push_str(&format!("{} {} {} {} {} {} c\n", w, h - r, w, h, w - r, h));
+        content.push_str(&format!("{} {} {} {} {} {} c\n", right, top - r, right, top, right - r, top));
         // Top edge
-        content.push_str(&format!("{} {} l\n", r, h));
+        content.push_str(&format!("{} {} l\n", left + r, top));
         // Top-left corner
-        content.push_str(&format!("{} {} {} {} {} {} c\n", r, h, 0.0, h, 0.0, h - r));
+        content.push_str(&format!("{} {} {} {} {} {} c\n", left + r, top, left, top, left, top - r));
         // Left edge
-        content.push_str(&format!("0 {} l\n", r));
+        content.push_str(&format!("{} {} l\n", left, bottom + r));
         // Bottom-left corner
-        content.push_str(&format!("{} {} {} {} {} {} c\n", 0.0, r, 0.0, 0.0, r, 0.0));
+        content.push_str(&format!("{} {} {} {} {} {} c\n", left, bottom + r, left, bottom, left + r, bottom));
         content.push_str("S\n");
 
         // ── pdf_manipulator patch: stamp label rendering ──
         if !label.is_empty() {
             // Fit the label inside the border: cap height at 60% of the
-            // box, width at ~90% using the 0.6-em average glyph width
-            // of Helvetica-Bold uppercase.
-            let size = (h * 0.6).min(w * 0.9 / (label.len() as f32 * 0.6));
-            let text_w = label.len() as f32 * size * 0.6;
+            // box, width at 90% of it and a point clear of the border.
+            let ems: f32 = label.chars().map(helvetica_bold_em).sum();
+            let room = (w * 0.9).min(w - 6.0).max(0.0);
+            let size = (h * 0.6).min(room / ems);
+            let text_w = ems * size;
             let tx = (w - text_w) / 2.0;
             let ty = (h - size) / 2.0 + size * 0.18; // optical centering
             if let Some(fill_ops) = Self::color_to_fill_ops(&color) {
@@ -619,6 +642,50 @@ impl AppearanceStreamBuilder {
         builder.content = content.into_bytes();
         builder
     }
+
+    // ── pdf_manipulator patch: a proof draws any content as an appearance ──
+    /// An appearance of `rect`'s size that draws `content`.
+    #[cfg(test)]
+    pub(crate) fn drawing(rect: Rect, content: &str) -> Self {
+        let mut builder = Self::new(Rect::new(0.0, 0.0, rect.width, rect.height));
+        builder.content = content.as_bytes().to_vec();
+        builder
+    }
+    // ── end pdf_manipulator patch ──
+
+    // ── pdf_manipulator patch: an appearance carries its own opacity ──
+    /// Paints the whole appearance at `opacity`, as one thing: ISO 32000-1
+    /// Table 170 has a viewer ignore the annotation's `/CA` when it has an
+    /// appearance, and an alpha on each object would darken where two of them
+    /// overlap (a label over a border). The drawing becomes a transparency
+    /// group of its own, which the appearance paints once at that alpha. The
+    /// group is a stream inside the resources until the save makes it an
+    /// object (`hoist_appearance_streams`).
+    pub(crate) fn with_opacity(mut self, opacity: f32) -> Self {
+        if opacity < 1.0 {
+            let (mut group, content) = self.build();
+            group.insert(
+                "Group".to_string(),
+                Object::Dictionary(HashMap::from([(
+                    "S".to_string(),
+                    Object::Name("Transparency".to_string()),
+                )])),
+            );
+            // The appearance's own matrix places it; the group draws inside.
+            group.remove("Matrix");
+            self.content = b"/GS1 gs\n/Faded Do\n".to_vec();
+            self.resources = HashMap::from([(
+                "XObject".to_string(),
+                Object::Dictionary(HashMap::from([(
+                    "Faded".to_string(),
+                    Object::stream(group, bytes::Bytes::from(content)),
+                )])),
+            )]);
+            self.add_ext_gstate("GS1", opacity.max(0.0));
+        }
+        self
+    }
+    // ── end pdf_manipulator patch ──
 
     /// Add an extended graphics state resource.
     fn add_ext_gstate(&mut self, name: &str, opacity: f32) {

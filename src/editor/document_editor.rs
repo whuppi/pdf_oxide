@@ -1045,6 +1045,8 @@ pub struct DocumentEditor {
     /// Page add, delete, move and merge change `page_order` and `merged_sources`
     /// only, never the source tree, so only a source replacement clears it.
     source_page_refs: Option<std::sync::Arc<[ObjectRef]>>,
+    /// The latest objects watermark calls staged, which the next call reuses.
+    pub(crate) shared_marks: crate::host::shared_marks::SharedMarks,
     /// The way back of an [`DocumentEditor::undoable`] operation that is running.
     checkpoint: Option<Checkpoint>,
     // ── end pdf_manipulator patch ──
@@ -1153,6 +1155,7 @@ impl DocumentEditor {
             merged_acroform_dr: _,
             merged_acroform_da: _,
             source_page_refs: _,
+            shared_marks: _,
             checkpoint: _,
         } = self;
         vec![
@@ -1537,6 +1540,7 @@ impl DocumentEditor {
             merged_acroform_dr: None,
             merged_acroform_da: None,
             source_page_refs: None,
+            shared_marks: Default::default(),
             source_fields: None,
             checkpoint: None,
             // ── end pdf_manipulator patch ──
@@ -1596,6 +1600,7 @@ impl DocumentEditor {
             merged_acroform_dr: None,
             merged_acroform_da: None,
             source_page_refs: None,
+            shared_marks: Default::default(),
             source_fields: None,
             checkpoint: None,
             // ── end pdf_manipulator patch ──
@@ -1659,6 +1664,7 @@ impl DocumentEditor {
             merged_acroform_dr: None,
             merged_acroform_da: None,
             source_page_refs: None,
+            shared_marks: Default::default(),
             source_fields: None,
             checkpoint: None,
             // ── end pdf_manipulator patch ──
@@ -1815,6 +1821,9 @@ impl DocumentEditor {
             source_fields: _,
             original_page_count: _,
             checkpoint: _,
+            // What watermark calls share is checked against the staged
+            // objects before use, so an undone step leaves nothing to restore.
+            shared_marks: _,
             modified_objects,
             new_objects,
             next_object_id,
@@ -3185,6 +3194,49 @@ impl DocumentEditor {
         self.rewrite_required = Some("a PDF/A-1 file has a classic cross-reference table, which only a full rewrite writes");
     }
 
+    /// Whether what this session added paints with transparency, which PDF/A-1
+    /// does not allow (ISO 19005-1 6.4): an alpha below 1, a soft mask, a
+    /// blend mode other than Normal, or a transparency group. The conversion
+    /// checks the source's content; marks, stamps and images staged since it
+    /// was opened are not in it.
+    pub(crate) fn staged_uses_transparency(&self) -> bool {
+        fn transparent(object: &Object) -> bool {
+            let dict = match object {
+                Object::Dictionary(dict) | Object::Stream { dict, .. } => dict,
+                Object::Array(items) => return items.iter().any(transparent),
+                _ => return false,
+            };
+            let below_one = |key: &str| match dict.get(key) {
+                Some(Object::Real(v)) => *v < 1.0,
+                Some(Object::Integer(v)) => *v < 1,
+                _ => false,
+            };
+            let mask = dict.get("SMask").is_some_and(|m| m.as_name() != Some("None"));
+            let blend = dict
+                .get("BM")
+                .and_then(Object::as_name)
+                .is_some_and(|mode| mode != "Normal" && mode != "Compatible");
+            let group = dict
+                .get("Group")
+                .and_then(Object::as_dict)
+                .and_then(|g| g.get("S"))
+                .and_then(Object::as_name)
+                == Some("Transparency");
+            below_one("ca") || below_one("CA") || mask || blend || group || dict.values().any(transparent)
+        }
+        let added = self
+            .modified_annotations
+            .values()
+            .flatten()
+            .filter(|a| a.is_new())
+            .filter_map(|a| a.writer_annotation())
+            .any(|wa| {
+                let page_refs = self.source.all_page_refs().unwrap_or_default();
+                transparent(&Object::Dictionary(built_annotation(wa, &page_refs)))
+            });
+        added || self.modified_objects.values().any(transparent)
+    }
+
     /// Whether the staged edits only set form field values: what a
     /// certifying signature's DocMDP levels 2 and 3 allow. It fails
     /// closed: an object staged by an earlier save's form flush counts
@@ -4183,6 +4235,17 @@ impl DocumentEditor {
     /// references and never emits bytes.
     fn load_source_object(&self, r: ObjectRef) -> Result<Object> {
         self.source.load_object(r)
+    }
+
+    /// The object `r` as this save writes it: a staged one, else the
+    /// source's. A page's `/Resources` or `/XObject` may name an object the
+    /// session made (the dictionary pages share under a watermark), which the
+    /// source does not hold.
+    fn load_staged_or_source(&self, r: ObjectRef) -> Result<Object> {
+        match self.modified_objects.get(&r.id) {
+            Some(staged) => Ok(staged.clone()),
+            None => self.load_source_object(r),
+        }
     }
 
     // the page walk writes staged objects
@@ -6962,7 +7025,7 @@ impl DocumentEditor {
                                     let mut resources_dict = match resources {
                                         Some(Object::Dictionary(d)) => d,
                                         Some(Object::Reference(res_ref)) => {
-                                            match self.load_source_object(res_ref) {
+                                            match self.load_staged_or_source(res_ref) {
                                                 Ok(Object::Dictionary(d)) => d,
                                                 _ => HashMap::new(),
                                             }
@@ -6974,7 +7037,7 @@ impl DocumentEditor {
                                     let mut xobject_dict = match resources_dict.get("XObject") {
                                         Some(Object::Dictionary(d)) => d.clone(),
                                         Some(Object::Reference(xobj_ref)) => {
-                                            match self.load_source_object(*xobj_ref) {
+                                            match self.load_staged_or_source(*xobj_ref) {
                                                 Ok(Object::Dictionary(d)) => d,
                                                 _ => HashMap::new(),
                                             }
@@ -7133,7 +7196,7 @@ impl DocumentEditor {
                                     let mut resources_dict = match resources {
                                         Some(Object::Dictionary(d)) => d,
                                         Some(Object::Reference(res_ref)) => {
-                                            match self.load_source_object(res_ref) {
+                                            match self.load_staged_or_source(res_ref) {
                                                 Ok(Object::Dictionary(d)) => d,
                                                 _ => HashMap::new(),
                                             }
@@ -7145,7 +7208,7 @@ impl DocumentEditor {
                                     let mut xobject_dict = match resources_dict.get("XObject") {
                                         Some(Object::Dictionary(d)) => d.clone(),
                                         Some(Object::Reference(xobj_ref)) => {
-                                            match self.load_source_object(*xobj_ref) {
+                                            match self.load_staged_or_source(*xobj_ref) {
                                                 Ok(Object::Dictionary(d)) => d,
                                                 _ => HashMap::new(),
                                             }
@@ -9736,11 +9799,13 @@ impl DocumentEditor {
 
     /// Draws into `flat` the first `count` annotations the session added to
     /// source page `page`, built as the save would write them.
-    fn draw_added_annotations(&self, page: usize, count: usize, flat: &mut Flattened) {
+    fn draw_added_annotations(&mut self, page: usize, count: usize, flat: &mut Flattened) {
         let Some(added) = self.modified_annotations.get(&page).filter(|_| count > 0) else {
             return;
         };
         let page_refs = self.source.all_page_refs().unwrap_or_default();
+        // A form an appearance holds inline is written as an object of its own.
+        let mut next_id = self.next_object_id;
         let reals = |object: Option<&Object>| -> Option<Vec<f32>> {
             Some(
                 object?
@@ -9762,14 +9827,19 @@ impl DocumentEditor {
                 let normal = dict.get("AP")?.as_dict()?.get("N")?;
                 let form = normal.as_dict()?;
                 let (rest, body) = AnnotationAppearance::stream_of(normal);
+                let mut resources = form.get("Resources").cloned();
+                let mut extra_objects = Vec::new();
+                if let Some(resources) = &mut resources {
+                    crate::writer::hoist_resource_forms(resources, &mut next_id, &mut extra_objects);
+                }
                 Some(AnnotationAppearance {
                     dict: rest,
                     body,
                     bbox: reals(form.get("BBox"))?.try_into().ok()?,
                     annot_rect: reals(dict.get("Rect"))?.try_into().ok()?,
                     matrix: reals(form.get("Matrix")).and_then(|m| m.try_into().ok()),
-                    resources: form.get("Resources").cloned(),
-                    extra_objects: Vec::new(),
+                    resources,
+                    extra_objects,
                 })
             });
             if let Some(appearance) = drawn {
@@ -9777,6 +9847,7 @@ impl DocumentEditor {
                 flat.added.insert(at);
             }
         }
+        self.next_object_id = next_id;
     }
     // ── end pdf_manipulator patch ──
 

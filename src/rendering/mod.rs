@@ -60,6 +60,8 @@ pub(crate) use text_rasterizer::TextRasterizer;
 // ── pdf_manipulator patch: pages are rastered in bands ──
 pub use band::{render_page_rows, BandPlan, RowSink};
 pub use page_renderer::{ImageFormat, PageRenderer, RenderOptions, RenderedImage};
+#[cfg(test)]
+pub(crate) use page_renderer::mask_group_renders;
 // ── end pdf_manipulator patch ──
 pub use separation_renderer::{render_separation, render_separations, SeparationPlate};
 
@@ -417,10 +419,16 @@ pub(crate) fn guarded_stroke_path(
 // ── pdf_manipulator patch: one line style for every stroke the state describes ──
 /// The stroke `gs` describes: width, caps, joins, miter limit and dash.
 pub(crate) fn stroke_of(gs: &GraphicsState) -> tiny_skia::Stroke {
-    let dash = if gs.dash_pattern.0.is_empty() {
+    let mut lengths = gs.dash_pattern.0.clone();
+    // The array is used cyclically (ISO 32000-1 §8.4.3.6): an odd count of
+    // lengths alternates over two turns. An array of zeros stays solid.
+    if lengths.len() % 2 != 0 {
+        lengths.extend_from_within(..);
+    }
+    let dash = if lengths.is_empty() {
         None
     } else {
-        tiny_skia::StrokeDash::new(gs.dash_pattern.0.clone(), gs.dash_pattern.1)
+        tiny_skia::StrokeDash::new(lengths, gs.dash_pattern.1)
     };
     tiny_skia::Stroke {
         width: gs.line_width,

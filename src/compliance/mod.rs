@@ -90,7 +90,7 @@ mod validators;
 
 pub use converter::{
     convert_to_pdf_a, ActionType, ConversionAction, ConversionConfig, ConversionError, FontFault,
-    ConversionResult, PdfAConverter,
+    ConversionResult, PdfAConverter, StandIn,
 };
 pub use pdf_a::{validate_pdf_a, PdfAValidator};
 pub use pdf_ua::{

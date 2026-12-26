@@ -15,8 +15,13 @@
 mod faces;
 #[cfg(feature = "pdfa")]
 mod retrofit;
+/// A program with its glyphs scaled to the widths a font was laid out with.
+#[cfg(feature = "pdfa")]
+mod scaled;
 #[cfg(feature = "pdfa")]
 mod sfnt;
+#[cfg(all(test, feature = "pdfa"))]
+pub(crate) use sfnt::{mac_cmap, with_cmap};
 #[cfg(feature = "pdfa")]
 mod usage;
 

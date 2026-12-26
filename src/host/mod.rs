@@ -47,6 +47,8 @@ pub(crate) mod row_space;
 pub(crate) mod ruling_grid;
 pub mod file_facts;
 pub(crate) mod scan;
+/// What watermark calls share.
+pub(crate) mod shared_marks;
 pub(crate) mod forward;
 pub(crate) mod span_index;
 #[cfg(feature = "test-support")]

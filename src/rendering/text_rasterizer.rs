@@ -354,6 +354,19 @@ fn paint_glyph(
     gs: &GraphicsState,
     scale: f32,
 ) {
+    // Th stretches the glyph itself, not only its place (§9.4.4). It is applied
+    // to the outline, so a stroked outline keeps the line width of the state.
+    let stretched;
+    let path = if gs.horizontal_scaling == 100.0 {
+        path
+    } else {
+        let th = gs.horizontal_scaling / 100.0;
+        let Some(path) = path.clone().transform(Transform::from_scale(th, 1.0)) else {
+            return;
+        };
+        stretched = path;
+        &stretched
+    };
     if !gs.stroke_glyph_outlines {
         guarded_fill_path(pixmap, path, paint, tiny_skia::FillRule::Winding, transform, clip_mask);
         return;
@@ -828,8 +841,7 @@ impl TextRasterizer {
                     // axis. The axis swap is applied by the caller via
                     // advance_text_matrix; here we just accumulate the
                     // scalar magnitude.
-                    let shift = (-offset / 1000.0) * gs.font_size;
-                    total += shift;
+                    total += tj_shift(*offset, gs);
                 },
             }
         }
@@ -884,7 +896,7 @@ impl TextRasterizer {
                     total_advance += advance;
                 },
                 TextElement::Offset(offset) => {
-                    let shift = (-offset / 1000.0) * current_gs.font_size;
+                    let shift = tj_shift(*offset, &current_gs);
                     current_gs.advance_text_matrix(shift);
                     total_advance += shift;
                 },
@@ -1514,7 +1526,8 @@ impl TextRasterizer {
         // this as a scalar; in vertical mode the cursor advances in y but
         // the magnitude is identically meaningful to the matrix-update
         // helper (which itself handles the axis swap).
-        Ok(if wmode == 0 { x_cursor } else { y_cursor })
+        // §9.4.4: tx = ((w0·Tfs)+Tc+Tw)·Th, ty has no Th factor.
+        Ok(if wmode == 0 { x_cursor * h_scale } else { y_cursor })
     }
     // ── pdf_manipulator patch: no shaper exists to bypass ──
     /// Render text using direct CID-to-GID mapping.
@@ -1577,31 +1590,21 @@ impl TextRasterizer {
             //   §9.6.6.4).
             // - Default: identity mapping.
             let gid = if font_info.subtype == "Type0" {
-                match &font_info.cid_to_gid_map {
-                    Some(crate::fonts::CIDToGIDMap::Identity) => char_code,
-                    Some(crate::fonts::CIDToGIDMap::Explicit(map)) => {
-                        *map.get(char_code as usize).unwrap_or(&0)
-                    },
-                    // §9.7.4.2 (`docs/spec/pdf.md`:18641-18644): when the
-                    // embedded CFF's Top DICT uses CIDFont operators, "the CIDs
-                    // shall be used to determine the GID value for the glyph
-                    // procedure using the charset table in the CFF program",
-                    // and the NOTE at :18646 warns the two "may differ". Only
-                    // when it does NOT use those operators (:18649-18650) may
-                    // "the CIDs be used directly as GID values".
-                    //
-                    // Treating the CID as the GID unconditionally blanked every
-                    // glyph of a CID-keyed subset whose charset renumbers: one
-                    // headline asked for GID 13391 where the font maps that CID
-                    // to GID 107, and 13391 is past the end of a 315-glyph
-                    // CharStrings INDEX, so all 23 glyphs resolved to no
-                    // outline and the line rendered blank.
-                    None => font_info
-                        .cff_cid_to_gid
-                        .as_ref()
-                        .and_then(|m| m.get(&char_code).copied())
-                        .unwrap_or(char_code),
-                }
+                // §9.7.4.2 (`docs/spec/pdf.md`:18641-18644): when the
+                // embedded CFF's Top DICT uses CIDFont operators, "the CIDs
+                // shall be used to determine the GID value for the glyph
+                // procedure using the charset table in the CFF program",
+                // and the NOTE at :18646 warns the two "may differ". Only
+                // when it does NOT use those operators (:18649-18650) may
+                // "the CIDs be used directly as GID values".
+                //
+                // Treating the CID as the GID unconditionally blanked every
+                // glyph of a CID-keyed subset whose charset renumbers: one
+                // headline asked for GID 13391 where the font maps that CID
+                // to GID 107, and 13391 is past the end of a 315-glyph
+                // CharStrings INDEX, so all 23 glyphs resolved to no
+                // outline and the line rendered blank.
+                crate::host::named_glyphs::cid_glyph(font_info, char_code, font_info.cff_cid_to_gid.as_ref())
             } else if let Some(cff_map) = &font_info.cff_gid_map {
                 *cff_map.get(&(char_code as u8)).unwrap_or(&0)
             // ── pdf_manipulator patch: a simple TrueType code reaches its glyph through the tables ISO 32000-2, 9.6.5.4 names ──
@@ -1702,7 +1705,7 @@ impl TextRasterizer {
             dropped.report(&font_info.base_font, self);
         }
 
-        Ok(if wmode == 0 { x_cursor } else { y_cursor })
+        Ok(if wmode == 0 { x_cursor * h_scale } else { y_cursor })
     }
 
     /// Paint a Tj / TJ string for an Adobe predefined CIDFont whose source
@@ -1940,9 +1943,9 @@ impl TextRasterizer {
         let h_scale = gs.horizontal_scaling / 100.0;
 
         for c in text.chars() {
-            x_cursor += (char_width + gs.char_space) / h_scale;
+            x_cursor += char_width + gs.char_space;
             if c == ' ' {
-                x_cursor += gs.word_space / h_scale;
+                x_cursor += gs.word_space;
             }
         }
 
@@ -1954,6 +1957,17 @@ impl TextRasterizer {
 impl Default for TextRasterizer {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// The movement of a `TJ` number: `-offset/1000 × Tfs` along the writing axis,
+/// stretched by Th when that axis is x (§9.4.4).
+pub(crate) fn tj_shift(offset: f32, gs: &GraphicsState) -> f32 {
+    let shift = (-offset / 1000.0) * gs.font_size;
+    if gs.text_wmode == 0 {
+        shift * gs.horizontal_scaling / 100.0
+    } else {
+        shift
     }
 }
 
@@ -2007,7 +2021,9 @@ fn measure_text_bytes(
             // case Tw is meant to cover.
             let word_space_eligible = nbytes == 1 && code == 0x20;
             if wmode == 0 {
-                let glyph_adv = font.get_glyph_width(char_code) * font_size / 1000.0;
+                // Glyph space to text space: a thousandth, or the matrix a
+                // Type 3 font names.
+                let glyph_adv = font.get_glyph_width(char_code) * font_size * font.font_matrix_a;
                 advance += (glyph_adv + gs.char_space) * h_scale;
                 if word_space_eligible {
                     advance += gs.word_space * h_scale;

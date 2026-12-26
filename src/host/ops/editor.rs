@@ -780,6 +780,11 @@ fn do_editor_mutate(
                 let clauses: Vec<&str> = fix.clauses.iter().map(String::as_str).collect();
                 item.put_string_list("clauses", &clauses);
             });
+            w.put_map_list("fontSubstitutions", row.stand_ins.len(), |i, item| {
+                let (font, face) = &row.stand_ins[i];
+                item.put_str("font", font);
+                item.put_str("face", face);
+            });
             Ok(w.finish())
         }
         "setImageBounds" => {
