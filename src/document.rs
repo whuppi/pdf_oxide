@@ -245,6 +245,15 @@ impl BoundedObjectCache {
         self.map.get(key)
     }
 
+    // ── pdf_manipulator patch: the sweep is for a damaged table, runs once and is remembered ──
+    fn remove(&mut self, key: &ObjectRef) {
+        if let Some(old) = self.map.remove(key) {
+            self.current_bytes = self.current_bytes.saturating_sub(Self::estimate_size(&old));
+            self.insertion_order.retain(|held| held != key);
+        }
+    }
+    // ── end pdf_manipulator patch ──
+
     fn insert(&mut self, key: ObjectRef, value: Object) {
         let entry_size = Self::estimate_size(&value);
 
@@ -2810,10 +2819,26 @@ impl PdfDocument {
     }
 
     // ── pdf_manipulator patch: the sweep is for a damaged table, runs once and is remembered ──
-    /// Reads the object streams of the file, once, caching what they hold, and
-    /// answers where each object stands. `None` when this thread is inside the
-    /// sweep already: a stream it reads may name a `/Length` that is free.
+    /// Where the object streams hold each number, read once. Nothing they hold
+    /// is cached here: a number is answered by `swept_object`, from the one
+    /// stream named for it, so the cache and this map never disagree.
+    ///
+    /// Which copy of a number is the object, in a file whose table was rebuilt:
+    /// - one the table names as live is loaded from the table, whatever a
+    ///   stream holds;
+    /// - among the streams, the last in file order, as an incremental update
+    ///   would have it;
+    /// - a stream whose own number the table names as live is read only where
+    ///   the table says it stands, so an older revision of it, or a header
+    ///   inside another object's bytes, is not it.
+    ///
+    /// A table that read is believed, so it has nothing to sweep for. `None`
+    /// when this thread is inside the sweep already: a stream it reads may
+    /// name a `/Length` that is free.
     fn recover_from_object_streams(&self) -> Result<Option<Arc<HashMap<u32, (u32, u64)>>>> {
+        if !self.xref_repaired {
+            return Ok(Some(Arc::default()));
+        }
         if let Some(found) = self.swept.lock_or_recover().as_ref() {
             return Ok(Some(Arc::clone(found)));
         }
@@ -2835,14 +2860,8 @@ impl PdfDocument {
             let Some(objects) = self.objects_of_the_stream(stream_num, offset) else {
                 continue;
             };
-            let mut cache = self.object_cache.lock_or_recover();
-            for (number, object) in objects {
+            for number in objects.into_keys() {
                 found.insert(number, (stream_num, offset));
-                let reference = ObjectRef::new(number, 0);
-                // A real object loaded the normal way is never replaced.
-                if matches!(cache.get(&reference), Some(Object::Null) | None) {
-                    cache.insert(reference, object);
-                }
             }
         }
         crate::cancel::poll()?;
@@ -2855,7 +2874,23 @@ impl PdfDocument {
     /// The objects of the object stream `stream_num` at `offset`; `None` when
     /// it is not one or cannot be read.
     fn objects_of_the_stream(&self, stream_num: u32, offset: u64) -> Option<HashMap<u32, Object>> {
-        let stream = self.load_uncompressed_object(ObjectRef::new(stream_num, 0), offset).ok()?;
+        let reference = ObjectRef::new(stream_num, 0);
+        let named = match self.xref.get(stream_num) {
+            Some(e) if e.in_use => {
+                if e.entry_type != crate::xref::XRefEntryType::Uncompressed || e.offset != offset {
+                    return None;
+                }
+                true
+            },
+            _ => false,
+        };
+        let held = self.object_cache.lock_or_recover().get(&reference).is_some();
+        let stream = self.load_uncompressed_object(reference, offset);
+        // A stream the table does not name is not the object of its number.
+        if !named && !held {
+            self.object_cache.lock_or_recover().remove(&reference);
+        }
+        let stream = stream.ok()?;
         let kind = stream.as_dict().and_then(|d| d.get("Type")).and_then(|t| t.as_name());
         if kind != Some("ObjStm") {
             return None;
@@ -3004,10 +3039,8 @@ impl PdfDocument {
                     },
                     Err(_) => {
                         // ── pdf_manipulator patch: a rebuild does not index what object streams hold ──
-                        if self.xref_repaired {
-                            if let Some(object) = self.compressed_in_a_stream(obj_ref)? {
-                                return Ok(object);
-                            }
+                        if let Some(object) = self.compressed_in_a_stream(obj_ref)? {
+                            return Ok(object);
                         }
                         // ── end pdf_manipulator patch ──
                         // PDF Spec §7.3.10: missing object reference "shall be treated as null"
