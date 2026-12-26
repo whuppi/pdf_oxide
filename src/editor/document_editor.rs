@@ -1047,6 +1047,9 @@ pub struct DocumentEditor {
     /// `merged_sources`; the save remaps it.
     merged_acroform_dr: Option<(usize, Object)>,
     merged_acroform_da: Option<Object>,
+    /// What [`Self::sanitize_document`] took out of this document. A save
+    /// holds to it for what comes in later: a page merged in, an image put in.
+    sanitized: Option<Sanitized>,
     /// Leaf page refs of `source`, in tree order, computed once per source.
     /// Page add, delete, move and merge change `page_order` and `merged_sources`
     /// only, never the source tree, so only a source replacement clears it.
@@ -1079,6 +1082,7 @@ struct Checkpoint {
     merged_form_fields: usize,
     merged_acroform_dr: Option<(usize, Object)>,
     merged_acroform_da: Option<Object>,
+    sanitized: Option<Sanitized>,
     source_page_refs: Option<std::sync::Arc<[ObjectRef]>>,
     /// The first source the operation replaced; `None` until it replaces one.
     source: Option<PdfDocument>,
@@ -1159,6 +1163,7 @@ impl DocumentEditor {
             merged_form_fields: _,
             merged_acroform_dr: _,
             merged_acroform_da: _,
+            sanitized: _,
             source_page_refs: _,
             checkpoint: _,
         } = self;
@@ -1200,6 +1205,7 @@ impl DocumentEditor {
             ("merged_form_fields", IncrementalClass::Refused.name(), "'pages were merged in'"),
             ("merged_acroform_dr", IncrementalClass::Refused.name(), "not named by the refusal; set only by a merge, which fills merged_sources"),
             ("merged_acroform_da", IncrementalClass::Refused.name(), "not named by the refusal; set only by a merge, which fills merged_sources"),
+            ("sanitized", IncrementalClass::Refused.name(), "'content was redacted or scrubbed'"),
             ("source_page_refs", IncrementalClass::Cache.name(), "the source's page refs, computed on demand"),
             ("checkpoint", IncrementalClass::Cache.name(), "the undo state of a running operation; empty between operations"),
         ]
@@ -1272,6 +1278,42 @@ struct MergedPageImport {
     page_id: u32,
     /// The slice of `MergedSource::objects` this page reaches first.
     objects: std::ops::Range<usize>,
+}
+
+/// The kinds of content [`DocumentEditor::sanitize_document`] was asked to
+/// strip, over every call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Sanitized {
+    metadata: bool,
+    javascript: bool,
+    embedded_files: bool,
+}
+
+impl Sanitized {
+    fn of(opts: &crate::redaction::RedactionOptions) -> Self {
+        Self {
+            metadata: opts.scrub_metadata,
+            javascript: opts.remove_javascript,
+            embedded_files: opts.remove_embedded_files,
+        }
+    }
+
+    fn with(self, other: Self) -> Self {
+        Self {
+            metadata: self.metadata || other.metadata,
+            javascript: self.javascript || other.javascript,
+            embedded_files: self.embedded_files || other.embedded_files,
+        }
+    }
+
+    fn options(self) -> crate::redaction::RedactionOptions {
+        crate::redaction::RedactionOptions {
+            scrub_metadata: self.metadata,
+            remove_javascript: self.javascript,
+            remove_embedded_files: self.embedded_files,
+            ..Default::default()
+        }
+    }
 }
 
 /// One merged document and the pages taken from it.
@@ -1554,6 +1596,7 @@ impl DocumentEditor {
             merged_form_fields: Vec::new(),
             merged_acroform_dr: None,
             merged_acroform_da: None,
+            sanitized: None,
             source_page_refs: None,
             source_fields: None,
             checkpoint: None,
@@ -1614,6 +1657,7 @@ impl DocumentEditor {
             merged_form_fields: Vec::new(),
             merged_acroform_dr: None,
             merged_acroform_da: None,
+            sanitized: None,
             source_page_refs: None,
             source_fields: None,
             checkpoint: None,
@@ -1678,6 +1722,7 @@ impl DocumentEditor {
             merged_form_fields: Vec::new(),
             merged_acroform_dr: None,
             merged_acroform_da: None,
+            sanitized: None,
             source_page_refs: None,
             source_fields: None,
             checkpoint: None,
@@ -1869,6 +1914,7 @@ impl DocumentEditor {
             merged_form_fields,
             merged_acroform_dr,
             merged_acroform_da,
+            sanitized,
             source_page_refs,
         } = self;
         modified_objects.step(step);
@@ -1908,6 +1954,7 @@ impl DocumentEditor {
             merged_form_fields: merged_form_fields.len(),
             merged_acroform_dr: merged_acroform_dr.clone(),
             merged_acroform_da: merged_acroform_da.clone(),
+            sanitized: *sanitized,
             source_page_refs: source_page_refs.clone(),
             source: None,
         })
@@ -1932,6 +1979,7 @@ impl DocumentEditor {
         self.merged_form_fields.truncate(checkpoint.merged_form_fields);
         self.merged_acroform_dr = checkpoint.merged_acroform_dr;
         self.merged_acroform_da = checkpoint.merged_acroform_da;
+        self.sanitized = checkpoint.sanitized;
         self.source_page_refs = checkpoint.source_page_refs;
         if let Some(source) = checkpoint.source {
             self.source = source;
@@ -2623,6 +2671,12 @@ impl DocumentEditor {
         if pages.is_empty() {
             return Ok(0);
         }
+        // Read clean from the start, so what a sanitize took out of this
+        // document does not come in with the pages.
+        if let Some(sanitized) = self.sanitized {
+            let clean = Self::sanitized_objects(&source_doc, sanitized, cancel)?;
+            source_doc.staged.lay_for_good(std::sync::Arc::new(clean));
+        }
 
         let mut merged = MergedSource {
             doc: source_doc,
@@ -2925,7 +2979,9 @@ impl DocumentEditor {
             first = pages.end;
             let cut_here = source.pages.iter().any(|p| cuts.contains_key(&p.page_id))
                 || source.objects.iter().any(|(out, _)| cuts.contains_key(out));
-            if kept[pages.clone()].iter().all(|&k| k) && !cut_here {
+            // What a sanitize cut off is reached no more.
+            let sanitized = source.doc.staged.is_on();
+            if kept[pages.clone()].iter().all(|&k| k) && !cut_here && !sanitized {
                 continue;
             }
             let imported: HashSet<u32> = source.pages.iter().map(|p| p.page_ref.id).collect();
@@ -3125,6 +3181,7 @@ impl DocumentEditor {
             || !self.redaction_regions.is_empty()
             || !self.redacted_pages.is_empty()
             || !self.redacted_orphan_ids.is_empty()
+            || self.sanitized.is_some()
         {
             "content was redacted or scrubbed, and the original bytes would keep it"
         } else if !self.deleted_form_fields.is_empty() || self.remove_acroform {
@@ -3471,7 +3528,7 @@ impl DocumentEditor {
         // Now load and update each field object
         for flush in &fields_to_flush {
             let obj_ref = flush.obj_ref;
-            let original = self.source.load_object(obj_ref)?;
+            let original = self.staged_object(obj_ref)?;
 
             let dict = match original.as_dict() {
                 Some(d) => d.clone(),
@@ -3508,7 +3565,7 @@ impl DocumentEditor {
                         // Radio group — exactly the kid offering the chosen state
                         // turns on; every sibling goes to /Off.
                         for wref in widget_refs {
-                            let kid = match self.source.load_object(wref) {
+                            let kid = match self.staged_object(wref) {
                                 Ok(k) => k,
                                 Err(_) => continue,
                             };
@@ -3581,7 +3638,7 @@ impl DocumentEditor {
                 ]);
                 new_dict.insert("Rect".to_string(), rect_obj.clone());
                 for &wref in &widget_refs {
-                    if let Ok(kid) = self.source.load_object(wref) {
+                    if let Ok(kid) = self.staged_object(wref) {
                         if let Some(kd) = kid.as_dict() {
                             let mut new_kid = kd.clone();
                             new_kid.insert("Rect".to_string(), rect_obj.clone());
@@ -3602,7 +3659,7 @@ impl DocumentEditor {
             if flush.background_color.is_some() || flush.border_color.is_some() {
                 let mut mk = new_dict
                     .get("MK")
-                    .and_then(|o| self.source.resolve_object(o).ok())
+                    .and_then(|o| self.staged_value(o).ok())
                     .and_then(|o| o.as_dict().cloned())
                     .unwrap_or_default();
                 if let Some(bg) = flush.background_color {
@@ -3620,7 +3677,7 @@ impl DocumentEditor {
                 let mk_obj = Object::Dictionary(mk);
                 new_dict.insert("MK".to_string(), mk_obj.clone());
                 for &wref in &widget_refs {
-                    if let Ok(kid) = self.source.load_object(wref) {
+                    if let Ok(kid) = self.staged_object(wref) {
                         if let Some(kd) = kid.as_dict() {
                             let mut new_kid = kd.clone();
                             new_kid.insert("MK".to_string(), mk_obj.clone());
@@ -3632,7 +3689,7 @@ impl DocumentEditor {
             if let Some(width) = flush.border_width {
                 let mut bs = new_dict
                     .get("BS")
-                    .and_then(|o| self.source.resolve_object(o).ok())
+                    .and_then(|o| self.staged_value(o).ok())
                     .and_then(|o| o.as_dict().cloned())
                     .unwrap_or_default();
                 bs.insert("W".to_string(), Object::Real(width as f64));
@@ -3674,7 +3731,7 @@ impl DocumentEditor {
                 for &wref in &widget_refs {
                     let kid = match self.modified_objects.get(&wref.id) {
                         Some(staged) => Some(staged.clone()),
-                        None => self.source.load_object(wref).ok(),
+                        None => self.staged_object(wref).ok(),
                     };
                     if let Some(kd) = kid.as_ref().and_then(|k| k.as_dict()) {
                         let mut new_kid = kd.clone();
@@ -3698,7 +3755,7 @@ impl DocumentEditor {
 
         // Set /NeedAppearances true in the AcroForm dictionary
         if !fields_to_flush.is_empty() {
-            let catalog = self.source.catalog()?;
+            let catalog = self.staged_catalog()?;
             let catalog_dict = catalog
                 .as_dict()
                 .ok_or_else(|| Error::InvalidPdf("Catalog is not a dictionary".to_string()))?;
@@ -3706,7 +3763,7 @@ impl DocumentEditor {
             if let Some(acroform_obj) = catalog_dict.get("AcroForm") {
                 if let Some(acroform_ref) = acroform_obj.as_reference() {
                     // AcroForm is an indirect reference — load, modify, and write back
-                    let acroform = self.source.load_object(acroform_ref)?;
+                    let acroform = self.staged_object(acroform_ref)?;
                     if let Some(af_dict) = acroform.as_dict() {
                         let mut new_af = af_dict.clone();
                         new_af.insert("NeedAppearances".to_string(), Object::Boolean(true));
@@ -5615,6 +5672,10 @@ impl DocumentEditor {
         let reading = self.edit.take_reading();
         // ── end pdf_manipulator patch ──
 
+        // ── pdf_manipulator patch: an image staged after a sanitize is sanitized too ──
+        self.clean_staged_images()?;
+        // ── end pdf_manipulator patch ──
+
         // ── pdf_manipulator patch: the AcroForm is read once for every widget this save draws ──
         let acro_form = if self.flatten_forms_pages.is_empty() && self.flatten_annotations_pages.is_empty() {
             AcroForm::default()
@@ -6124,13 +6185,13 @@ impl DocumentEditor {
                 // keep their object ids and were updated in place above, so they
                 // must stay referenced (otherwise a fill that also adds a new
                 // field would drop every pre-existing field from /Fields).
-                if let Ok(cat) = self.source.catalog() {
+                if let Ok(cat) = self.staged_catalog() {
                     if let Some(af_ref) = cat
                         .as_dict()
                         .and_then(|d| d.get("AcroForm"))
                         .and_then(|o| o.as_reference())
                     {
-                        if let Ok(af) = self.load_source_object(af_ref) {
+                        if let Ok(af) = self.staged_object(af_ref) {
                             // ── pdf_manipulator patch: /Fields may be an indirect reference ──
                             // (ISO 32000-1 §12.7.3). as_array() alone returns None for
                             // the reference form, dropping every pre-existing field from
@@ -6138,7 +6199,7 @@ impl DocumentEditor {
                             let orig_fields_obj = af
                                 .as_dict()
                                 .and_then(|d| d.get("Fields"))
-                                .and_then(|o| self.source.resolve_object(o).ok());
+                                .and_then(|o| self.staged_value(o).ok());
                             if let Some(orig_fields) =
                                 orig_fields_obj.as_ref().and_then(|o| o.as_array())
                             {
@@ -6195,7 +6256,7 @@ impl DocumentEditor {
                 catalog_obj.as_dict().and_then(|d| d.get("AcroForm")).cloned();
             let mut acroform: HashMap<String, Object> = match acroform_entry {
                 Some(Object::Dictionary(d)) => d,
-                Some(Object::Reference(r)) => match self.source.load_object(r) {
+                Some(Object::Reference(r)) => match self.staged_object(r) {
                     Ok(Object::Dictionary(d)) => d,
                     _ => HashMap::new(),
                 },
@@ -6203,7 +6264,7 @@ impl DocumentEditor {
             };
             let mut fields = match acroform.get("Fields") {
                 Some(Object::Array(arr)) => arr.clone(),
-                Some(Object::Reference(r)) => match self.source.load_object(*r) {
+                Some(Object::Reference(r)) => match self.staged_object(*r) {
                     Ok(Object::Array(arr)) => arr,
                     _ => Vec::new(),
                 },
@@ -7274,7 +7335,7 @@ impl DocumentEditor {
                                         {
                                             Some(Object::Array(arr)) => arr,
                                             Some(Object::Reference(annots_ref)) => {
-                                                match self.load_source_object(annots_ref) {
+                                                match self.staged_or_source_object(&prune, annots_ref) {
                                                     Ok(Object::Array(arr)) => arr,
                                                     _ => vec![],
                                                 }
@@ -9789,6 +9850,23 @@ impl DocumentEditor {
     pub(crate) fn staged_view(&self) -> Option<crate::host::staged_view::Laid> {
         (!self.modified_objects.is_empty())
             .then(|| self.source.staged.lay(self.modified_objects.shared()))
+    }
+
+    /// The catalog as the next save would read it.
+    fn staged_catalog(&self) -> Result<Object> {
+        let root = self.source.trailer().as_dict().and_then(|t| t.get("Root")?.as_reference());
+        match root.and_then(|root| self.modified_objects.get(&root.id)) {
+            Some(staged) => Ok(staged.clone()),
+            None => self.source.catalog(),
+        }
+    }
+
+    /// `value`, a reference followed as the next save would follow it.
+    fn staged_value(&self, value: &Object) -> Result<Object> {
+        match value {
+            Object::Reference(r) => self.staged_object(*r),
+            other => Ok(other.clone()),
+        }
     }
 
     /// The object `r` as the next save would read it.
@@ -13105,6 +13183,56 @@ impl DocumentEditor {
     }
 
     // ── pdf_manipulator patch: sanitize strips every object and polls a cancel ──
+    /// The objects of `doc` that `sanitized` changes, as it leaves them, over
+    /// those a sanitize changed before.
+    fn sanitized_objects(
+        doc: &PdfDocument,
+        sanitized: Sanitized,
+        cancel: &crate::cancel::CancelCheck,
+    ) -> Result<HashMap<u32, Object>> {
+        let opts = sanitized.options();
+        let mut out = HashMap::new();
+        let mut counts = Default::default();
+        cancel.each(doc.all_object_ids(), |id| {
+            let load = |id: u32| doc.load_object(ObjectRef { id, gen: 0 }).ok();
+            let Some(object) = load(id) else { return Ok(()) };
+            let clean = crate::host::sanitize_objects::sanitize_object(
+                &object,
+                &opts,
+                load,
+                &mut Vec::new(),
+                &mut counts,
+            )?;
+            if let Some(clean) = clean.or_else(|| doc.staged.get(id)) {
+                out.insert(id, clean);
+            }
+            Ok(())
+        })?;
+        doc.clear_object_cache();
+        Ok(out)
+    }
+
+    /// Takes the metadata out of the image files staged since a sanitize that
+    /// strips it.
+    fn clean_staged_images(&mut self) -> Result<()> {
+        if !self.sanitized.is_some_and(|sanitized| sanitized.metadata) {
+            return Ok(());
+        }
+        let mut clean = Vec::new();
+        for (id, object) in self.modified_objects.iter() {
+            crate::cancel::poll()?;
+            let Object::Stream { dict, body } = object else { continue };
+            let resolve = |id| self.staged_object(ObjectRef { id, gen: 0 }).ok();
+            if let Some((dict, body)) =
+                crate::host::image_metadata::without_metadata(dict, body, &resolve)?
+            {
+                clean.push((*id, Object::Stream { dict, body }));
+            }
+        }
+        self.modified_objects.extend(clean);
+        Ok(())
+    }
+
     /// [`Self::sanitize_document`] that stops with the cancelled error between
     /// two objects, leaving the editor as it was. Besides the catalog, every
     /// object of the document loses what `opts` strips: `/AA` and JavaScript
@@ -13141,9 +13269,11 @@ impl DocumentEditor {
             .ok_or_else(|| Error::InvalidPdf("Catalog is not a dictionary".to_string()))?
             .clone();
 
+        // ── pdf_manipulator patch: what the edits staged is what is scrubbed ──
         let scrub = crate::redaction::sanitize_catalog(&catalog_dict, &opts, |id| {
-            self.source.load_object(ObjectRef { id, gen: 0 }).ok()
+            self.staged_object(ObjectRef { id, gen: 0 }).ok()
         });
+        // ── end pdf_manipulator patch ──
         let mut counts = scrub.counts;
         let mut removed_roots = scrub.removed_roots.clone();
 
@@ -13155,7 +13285,7 @@ impl DocumentEditor {
         let catalog_object = crate::host::sanitize_objects::sanitize_object(
             &catalog_object,
             &opts,
-            |id| self.source.load_object(ObjectRef { id, gen: 0 }).ok(),
+            |id| self.staged_object(ObjectRef { id, gen: 0 }).ok(),
             &mut removed_roots,
             &mut counts,
         )?
@@ -13191,6 +13321,20 @@ impl DocumentEditor {
                 Ok(())
             },
         )?;
+
+        let sanitized = Sanitized::of(&opts);
+        let merged = self
+            .merged_sources
+            .iter()
+            .map(|source| Self::sanitized_objects(&source.doc, sanitized, cancel))
+            .collect::<Result<Vec<_>>>()?;
+        for (source, clean) in self.merged_sources.iter().zip(merged) {
+            source.doc.staged.lay_for_good(std::sync::Arc::new(clean));
+        }
+        self.sanitized = Some(self.sanitized.unwrap_or_default().with(sanitized));
+        if opts.remove_embedded_files {
+            self.embedded_files.clear();
+        }
 
         // Stage the scrubbed catalog and the cleared /Info first so the
         // post-scrub reachability set reflects them.

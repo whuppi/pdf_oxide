@@ -174,6 +174,7 @@ const KINDS: &[(&str, &str, &[&str])] = &[
         "refused",
         &["apply_redactions_pages", "redacted_pages", "redacted_orphan_ids"],
     ),
+    ("refused_sanitized", "refused", &["sanitized"]),
     ("refused_embedded_file", "refused", &["embedded_files"]),
     ("refused_new_form_field", "refused", &["modified_form_fields"]),
     ("refused_removed_form_field", "refused", &["deleted_form_fields"]),
@@ -493,6 +494,26 @@ fn refused_redaction_applied() {
         |e| {
             e.add_redaction(0, [5.0, 90.0, 100.0, 120.0], None).unwrap();
             e.apply_redactions_destructive(crate::redaction::RedactionOptions::default()).unwrap();
+        },
+        REDACTED,
+    );
+}
+
+/// A sanitize makes the incremental save refuse, even one that found nothing to
+/// drop. No Dart battery sees the field: the wall pairs each refused field of
+/// the editor, which Dart cannot see, with its own test.
+#[test]
+fn refused_sanitized() {
+    refused(
+        "sanitized",
+        &two_pages(),
+        |e| {
+            let scripts = crate::redaction::RedactionOptions {
+                scrub_metadata: false,
+                remove_embedded_files: false,
+                ..Default::default()
+            };
+            e.sanitize_document(scripts).unwrap();
         },
         REDACTED,
     );

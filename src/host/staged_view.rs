@@ -44,6 +44,11 @@ impl Overlay {
         Laid { overlay: Arc::clone(self), before }
     }
 
+    /// Lays `objects` over the document for as long as it is open.
+    pub(crate) fn lay_for_good(&self, objects: Objects) {
+        self.set(Some(objects));
+    }
+
     fn set(&self, objects: Option<Objects>) -> Option<Objects> {
         self.on.store(objects.is_some(), Ordering::Relaxed);
         std::mem::replace(&mut *self.objects.lock_or_recover(), objects)

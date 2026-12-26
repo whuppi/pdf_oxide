@@ -166,6 +166,8 @@ mod redact_glyph_names;
 #[cfg(feature = "rendering")]
 mod redact_leftovers;
 #[cfg(feature = "rendering")]
+mod sanitize_places;
+#[cfg(feature = "rendering")]
 mod redact_line_boxes;
 #[cfg(feature = "rendering")]
 mod redact_overhang;

@@ -2620,6 +2620,12 @@ impl PdfDocument {
 
         let obj_ref = ObjectRef { id, gen: 0 };
 
+        // An object laid over the document wins over the cached source one.
+        if let Some(staged) = self.staged.get(id) {
+            push_refs(&staged, out);
+            return;
+        }
+
         // Try borrow from cache first — zero-clone hot path.
         {
             let cache = self.object_cache.lock_or_recover();
