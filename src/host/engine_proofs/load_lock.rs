@@ -1,0 +1,267 @@
+//! Proofs that no load can wait for itself, and that an object the table marks
+//! free is looked for in the object streams only when the table is shown to be
+//! wrong, once, however many ask. A load that waits never returns and no cancel
+//! reaches it, so each load runs on a thread of its own and the proof waits for
+//! it with a bound: 60 s, far past what these files take on a loaded machine.
+
+use std::sync::atomic::Ordering;
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
+
+use crate::cancel::CancelCheck;
+use crate::document::PdfDocument;
+use crate::editor::{DocumentEditor, SaveOptions};
+use crate::object::{Object, ObjectRef};
+
+/// What `run` answers, or a failure after 60 s in place of a hang.
+fn answers<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> T {
+    let (done, answer) = mpsc::channel();
+    std::thread::spawn(move || done.send(run()));
+    answer.recv_timeout(Duration::from_secs(60)).expect("the load ends")
+}
+
+/// A file of `objects`, each at its number, with the numbers of `free` marked
+/// free in the table.
+fn file(objects: &[(u32, Vec<u8>)], free: &[u32]) -> Vec<u8> {
+    let highest = objects.iter().map(|(id, _)| *id).chain(free.iter().copied()).max().unwrap_or(0);
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = vec![None; highest as usize + 1];
+    for (id, body) in objects {
+        offsets[*id as usize] = Some(pdf.len());
+        pdf.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let table = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", highest + 1).as_bytes());
+    for offset in &offsets[1..] {
+        match offset {
+            Some(at) => pdf.extend_from_slice(format!("{at:010} 00000 n \n").as_bytes()),
+            None => pdf.extend_from_slice(b"0000000000 00000 f \n"),
+        }
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{table}\n%%EOF\n", highest + 1).as_bytes(),
+    );
+    pdf
+}
+
+fn plain(id: u32, body: &str) -> (u32, Vec<u8>) {
+    (id, body.as_bytes().to_vec())
+}
+
+/// Object 5: an object stream of `members`, its `/Length` the object `length`.
+fn object_stream(members: &[(u32, &str)], length: u32) -> (Vec<(u32, Vec<u8>)>, Vec<u32>) {
+    let mut header = String::new();
+    let mut body = String::new();
+    for (number, object) in members {
+        header.push_str(&format!("{number} {} ", body.len()));
+        body.push_str(object);
+        body.push(' ');
+    }
+    let data = format!("{header}{body}");
+    let stream = format!(
+        "<< /Type /ObjStm /N {} /First {} /Length {length} 0 R >>\nstream\n{data}\nendstream",
+        members.len(),
+        header.len()
+    );
+    let numbers = members.iter().map(|(number, _)| *number).collect();
+    (vec![(5, stream.into_bytes()), plain(6, &data.len().to_string())], numbers)
+}
+
+/// A healthy table: the catalog is a plain object, object 8 is in the object
+/// stream and marked free, and object 9 is nowhere.
+fn healthy(length: u32) -> Vec<u8> {
+    let (mut objects, members) = object_stream(&[(8, "<< /Deleted true >>")], length);
+    objects.push(plain(1, "<< /Type /Catalog /Pages 2 0 R /Gone 9 0 R >>"));
+    objects.push(plain(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"));
+    objects.push(plain(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>"));
+    let mut free = members;
+    free.extend([4, 7, 9]);
+    file(&objects, &free)
+}
+
+/// A damaged table: every compressed object is marked free, the catalog among
+/// them, as some producers write it, so the table is rebuilt when the file is
+/// opened. `length` numbers the object stream's `/Length`, and `more` objects
+/// are compressed beside the catalog.
+fn damaged(length: u32, catalog: &str, more: &[(u32, &str)], free: &[u32]) -> Vec<u8> {
+    let mut members = vec![
+        (1, catalog),
+        (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+        (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>"),
+    ];
+    members.extend_from_slice(more);
+    let (objects, mut marked) = object_stream(&members, length);
+    marked.extend_from_slice(free);
+    file(&objects, &marked)
+}
+
+fn load(doc: &PdfDocument, number: u32) -> Object {
+    doc.load_object(ObjectRef::new(number, 0)).expect("loads")
+}
+
+fn flag(object: &Object, name: &str) -> Option<bool> {
+    object.as_dict()?.get(name)?.as_bool()
+}
+
+#[test]
+fn a_free_object_of_a_healthy_table_is_null_and_no_stream_is_swept() {
+    let answered = answers(|| {
+        let doc = PdfDocument::from_bytes(healthy(6)).expect("opens");
+        let both = (load(&doc, 9), load(&doc, 8));
+        (both, doc.sweeps.load(Ordering::Relaxed))
+    });
+    assert_eq!(answered, ((Object::Null, Object::Null), 0));
+}
+
+#[test]
+fn a_rebuilt_table_is_recovered_from_its_object_streams() {
+    let answered = answers(|| {
+        let catalog = "<< /Type /Catalog /Pages 2 0 R /Gone 9 0 R >>";
+        let doc = PdfDocument::from_bytes(damaged(6, catalog, &[(8, "<< /Kept true >>")], &[9])).expect("opens");
+        let pages = doc.page_count().expect("counts");
+        (pages, flag(&load(&doc, 8), "Kept"), load(&doc, 9), doc.sweeps.load(Ordering::Relaxed))
+    });
+    assert_eq!(answered, (1, Some(true), Object::Null, 1));
+}
+
+/// The stream's `/Length` is itself marked free: the sweep meets a load that
+/// would sweep.
+#[test]
+fn a_sweep_that_meets_a_free_length_does_not_sweep_again() {
+    let answered = answers(|| {
+        let catalog = "<< /Type /Catalog /Pages 2 0 R >>";
+        let doc = PdfDocument::from_bytes(damaged(9, catalog, &[(8, "<< /Kept true >>")], &[9])).expect("opens");
+        (flag(&load(&doc, 8), "Kept"), doc.sweeps.load(Ordering::Relaxed))
+    });
+    assert_eq!(answered, (Some(true), 1));
+}
+
+/// 10,000 references to freed objects, then the recovered one after the cache
+/// has let everything go.
+#[test]
+fn many_free_objects_are_one_sweep_and_what_it_found_is_found_again() {
+    let answered = answers(|| {
+        let free: Vec<u32> = (100..10_100).collect();
+        let catalog = "<< /Type /Catalog /Pages 2 0 R >>";
+        let doc = PdfDocument::from_bytes(damaged(6, catalog, &[(8, "<< /Kept true >>")], &free)).expect("opens");
+        let nulls = free.iter().filter(|&&id| load(&doc, id) == Object::Null).count();
+        doc.clear_object_cache();
+        (nulls, flag(&load(&doc, 8), "Kept"), doc.sweeps.load(Ordering::Relaxed))
+    });
+    assert_eq!(answered, (10_000, Some(true), 1));
+}
+
+#[test]
+fn a_cancel_ends_the_sweep_and_a_later_load_runs_it() {
+    let answered = answers(|| {
+        let catalog = "<< /Type /Catalog /Pages 2 0 R >>";
+        let doc = PdfDocument::from_bytes(damaged(6, catalog, &[(8, "<< /Kept true >>")], &[])).expect("opens");
+        doc.clear_object_cache();
+        let check = CancelCheck::tripping_at(1);
+        let cancelled = {
+            let _job = crate::cancel::enter(&check);
+            doc.load_object(ObjectRef::new(8, 0)).is_err()
+        };
+        (cancelled, flag(&load(&doc, 8), "Kept"))
+    });
+    assert_eq!(answered, (true, Some(true)));
+}
+
+/// What a lock on the loads was for: threads that share a document read what
+/// one thread reads. Each object is read from the source, in several reads, so
+/// a read that moved another's place between its seek and its read would show.
+#[test]
+fn threads_that_share_a_document_load_what_one_thread_loads() {
+    let answered = answers(|| {
+        let mut objects = vec![
+            plain(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+            plain(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+            plain(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>"),
+        ];
+        for n in 4..200 {
+            objects.push(plain(n, &format!("<< /Fill ({}) /Number {n} >>", "x".repeat(6000 + n as usize))));
+        }
+        let doc = Arc::new(PdfDocument::from_bytes(file(&objects, &[])).expect("opens"));
+        let readers: Vec<_> = (0..8)
+            .map(|reader| {
+                let doc = Arc::clone(&doc);
+                std::thread::spawn(move || {
+                    (0..20).all(|_| {
+                        doc.clear_object_cache();
+                        // Each reader starts elsewhere, so that no two walk in step.
+                        (0..196).map(|i| 4 + (i + reader * 23) % 196).all(|n| {
+                            let number = doc
+                                .load_object(ObjectRef::new(n, 0))
+                                .ok()
+                                .and_then(|object| object.as_dict()?.get("Number")?.as_integer());
+                            number == Some(i64::from(n))
+                        })
+                    })
+                })
+            })
+            .collect();
+        readers.into_iter().all(|reader| reader.join().expect("reads"))
+    });
+    assert!(answered);
+}
+
+/// A page that says "Hidden" at (100, 700) and "Kept" at (100, 300), with
+/// `catalog` and `page` entries and `more` objects numbered from 6.
+fn page_with(catalog: &str, page: &str, more: &[String]) -> Vec<u8> {
+    let content = "/Span << /MCID 0 >> BDC BT /F1 12 Tf 100 700 Td (Hidden) Tj ET EMC \
+                   /Span << /MCID 1 >> BDC BT /F1 12 Tf 100 300 Td (Kept) Tj ET EMC";
+    let mut objects = vec![
+        plain(1, &format!("<< /Type /Catalog /Pages 2 0 R {catalog} >>")),
+        plain(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+        plain(
+            3,
+            &format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> {page} >>"),
+        ),
+        plain(4, &format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len())),
+        plain(5, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+    ];
+    for (index, body) in more.iter().enumerate() {
+        objects.push(plain(6 + index as u32, body));
+    }
+    file(&objects, &[])
+}
+
+/// `source` with the upper line redacted, saved as the package saves by default.
+fn redacted_and_saved(source: Vec<u8>) -> Vec<u8> {
+    let mut editor = DocumentEditor::from_bytes(source).expect("opens");
+    editor.add_redaction(0, [90.0, 690.0, 200.0, 720.0], None).expect("region");
+    editor.apply_redactions_destructive(Default::default()).expect("redaction");
+    let options = SaveOptions {
+        compress: true,
+        garbage_collect: true,
+        object_streams: true,
+        deflate_level: 9,
+        ..Default::default()
+    };
+    editor.save_to_bytes_with_options(options).expect("saves")
+}
+
+/// The save frees the replaced content's number and packs objects into a
+/// stream beside a content stream of an indirect `/Length`.
+#[test]
+fn every_object_of_a_redacted_save_loads() {
+    let plain_page = page_with("", "", &[]);
+    let tagged = page_with(
+        "/StructTreeRoot 6 0 R /MarkInfo << /Marked true >>",
+        "/StructParents 0",
+        &[
+            "<< /Type /StructTreeRoot /K [7 0 R] >>".to_string(),
+            "<< /Type /StructElem /S /P /P 6 0 R /Pg 3 0 R /K 0 >>".to_string(),
+        ],
+    );
+    for source in [plain_page, tagged] {
+        let saved = redacted_and_saved(source);
+        let answered = answers(move || {
+            let doc = PdfDocument::from_bytes(saved).expect("reopens");
+            (1..100).all(|id| doc.load_object(ObjectRef::new(id, 0)).is_ok())
+        });
+        assert!(answered);
+    }
+}

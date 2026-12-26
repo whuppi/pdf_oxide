@@ -99,6 +99,7 @@ mod builder_image_stream;
 mod editor_save;
 mod kept_encryption;
 mod legacy_decoders;
+mod load_lock;
 mod lzw;
 mod mem_bounded_tables;
 mod mem_caps;

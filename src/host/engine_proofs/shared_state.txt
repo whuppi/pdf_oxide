@@ -6,6 +6,7 @@ src/crypto/active.rs::ACTIVE_POLICY  upstream-binding  the crypto policy, instal
 src/crypto/active.rs::INVENTORY  upstream-binding  a bitset of crypto algorithm ids the process used, no document data; only the bindings read it
 src/document.rs::RECURSION_DEPTH  thread  the depth of one thread's object resolution; zero between calls
 src/document.rs::RESOLVING_STACK  thread  the objects one thread is resolving, a recursion guard; empty between calls
+src/document.rs::SWEEPING  thread  whether this thread is inside the object-stream sweep; its guard clears it
 src/extractors/text.rs::PRESERVE_UNMAPPED_GLYPHS  upstream-binding  the U+FFFD switch, set only by `set_preserve_unmapped_glyphs` from the bindings
 src/extractors/warnings.rs::DROPPED  thread  the count of warnings one thread's sink dropped; emptied with the sink when a lane starts
 src/extractors/warnings.rs::WARNING_SINK  thread  the warnings one thread raised; a lane's own, emptied when it starts and on reset
