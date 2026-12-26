@@ -1,7 +1,7 @@
 //! Two lines on a turned page are two lines in its text, their words whole,
 //! for every `/Rotate` and for upright and turned content.
 
-use super::redact_save::{obj, stream, write_pdf};
+use super::support::{obj, stream, write_pdf};
 use crate::cancel::CancelCheck;
 use crate::document::PdfDocument;
 use crate::host::dispatch::{search_text, SearchMode};
