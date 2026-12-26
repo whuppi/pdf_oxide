@@ -12475,10 +12475,71 @@ impl DocumentEditor {
     // ── pdf_manipulator patch: the annotations a redaction drops ──
     /// Every annotation id the queued redactions drop, across the redacted pages.
     fn redacted_annotation_ids(&self) -> std::collections::HashSet<u32> {
-        self.redacted_pages
+        let mut dropped: std::collections::HashSet<u32> = self
+            .redacted_pages
             .values()
             .flat_map(|page| page.dropped_annots.iter().copied())
-            .collect()
+            .collect();
+        if self.redacted_pages.values().any(|page| page.dropped_direct > 0) {
+            dropped.extend(self.fields_without_widgets(&dropped));
+        }
+        dropped
+    }
+
+    /// The fields whose widget a redaction drops out of a page's annotation
+    /// array it was written into, and that have no other: a field may name such
+    /// a widget nowhere, so only the widget's `/Parent` says whose it is.
+    /// `dropped` holds the dropped widgets that are objects.
+    fn fields_without_widgets(&self, dropped: &std::collections::HashSet<u32>) -> Vec<u32> {
+        let _staged = self.staged_view();
+        let source = &self.source;
+        let parent_of = |widget: &Object| {
+            widget.as_dict().and_then(|dict| dict.get("Parent")).and_then(Object::as_reference)
+        };
+        let mut candidates: HashSet<u32> = HashSet::new();
+        let mut boxes: Vec<Object> = Vec::new();
+        let mut shown: HashSet<u32> = HashSet::new();
+        for slot in &self.page_order {
+            let PageKey::Source(src) = slot.key() else { continue };
+            let Ok(page) = source.get_page_ref(src).and_then(|page| source.load_object(page)) else {
+                continue;
+            };
+            let Some(annots) = page.as_dict().and_then(|page| page.get("Annots")) else { continue };
+            let Ok(annots) = source.resolve_object(annots) else { continue };
+            for annot in annots.as_array().into_iter().flatten() {
+                let Some(dict) = annot.as_dict() else { continue };
+                let parent = parent_of(annot).map(|parent| parent.id);
+                let gone = self
+                    .redacted_pages
+                    .get(&src)
+                    .is_some_and(|page| self.annotation_meets(dict, &page.regions, &page.opts));
+                if gone {
+                    candidates.extend(parent);
+                    boxes.extend(dict.get("Rect").cloned());
+                } else {
+                    shown.extend(parent);
+                }
+            }
+        }
+        candidates.retain(|field| {
+            if shown.contains(field) {
+                return false;
+            }
+            let kids = source
+                .load_object(ObjectRef::new(*field, 0))
+                .ok()
+                .and_then(|field| field.as_dict()?.get("Kids").cloned())
+                .and_then(|kids| source.resolve_object(&kids).ok());
+            let gone = |kid: &Object| match kid {
+                Object::Reference(kid) => dropped.contains(&kid.id),
+                kid => kid
+                    .as_dict()
+                    .and_then(|kid| kid.get("Rect"))
+                    .is_some_and(|rect| boxes.contains(rect)),
+            };
+            kids.as_ref().and_then(Object::as_array).is_none_or(|kids| kids.iter().all(gone))
+        });
+        candidates.into_iter().collect()
     }
 
     /// The annotations of source page `src` that a redaction over `rs` drops:

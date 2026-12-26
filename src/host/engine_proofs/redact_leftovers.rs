@@ -73,6 +73,59 @@ fn widget(keys: &str) -> String {
     format!("<< /Type /Annot /Subtype /Widget {keys} >>")
 }
 
+/// A widget written inside `/Annots` names its field by `/Parent` alone. The
+/// field goes with it: `/V`, `/DV` and all, and so does a field above it that
+/// is left with nothing.
+#[test]
+fn the_field_of_a_widget_written_inside_annots_goes_with_it() {
+    let field = "/FT /Tx /T (name) /V (SECRETV) /DV (SECRETDV)";
+    for (case, fields, objects) in [
+        ("no kids", "[7 0 R]", vec![obj(7, &format!("<< {field} >>"))]),
+        ("empty kids", "[7 0 R]", vec![obj(7, &format!("<< {field} /Kids [] >>"))]),
+        (
+            "a copy among the kids",
+            "[7 0 R]",
+            vec![obj(7, &format!("<< {field} /Kids [{}] >>", widget(&format!("/Parent 7 0 R {UNDER}"))))],
+        ),
+        (
+            "under another field",
+            "[8 0 R]",
+            vec![
+                obj(7, &format!("<< {field} /Parent 8 0 R >>")),
+                obj(8, "<< /T (SECRETGROUP) /V (SECRETABOVE) /Kids [7 0 R] >>"),
+            ],
+        ),
+        ("listed nowhere", "[]", vec![obj(7, &format!("<< {field} >>"))]),
+    ] {
+        let source = pages(
+            &format!("/AcroForm << /Fields {fields} >>"),
+            "",
+            &[(&format!("{FONT} /Annots [{}]", widget(&format!("/Parent 7 0 R {UNDER}"))), TEXT)],
+            objects,
+        );
+        let gone = ["SECRETV", "SECRETDV", "SECRETGROUP", "SECRETABOVE"];
+        assert_left(case, &source, &[0], &gone, &[]);
+    }
+}
+
+/// A field that another widget still shows keeps its value.
+#[test]
+fn a_field_another_widget_shows_keeps_its_value() {
+    let under = widget(&format!("/Parent 7 0 R {UNDER}"));
+    let away = widget(&format!("/Parent 7 0 R {AWAY}"));
+    let field = |kids: &str| obj(7, &format!("<< /FT /Tx /T (name) /V (SHOWNV) {kids} >>"));
+    let form = "/AcroForm << /Fields [7 0 R] >>";
+    let inside = pages(form, "", &[(&format!("{FONT} /Annots [{under} {away}]"), TEXT)], vec![field("")]);
+    assert_left("both inside", &inside, &[0], &[], &["SHOWNV"]);
+    let object = pages(
+        form,
+        "",
+        &[(&format!("{FONT} /Annots [{under} 8 0 R]"), TEXT)],
+        vec![field("/Kids [8 0 R]"), obj(8, &away)],
+    );
+    assert_left("the other an object", &object, &[0], &[], &["SHOWNV"]);
+}
+
 const MARKED: &str = "/Span << /MCID 0 >> BDC BT /F1 12 Tf 1 0 0 1 20 150 Tm (QXZ) Tj ET EMC\n\
     /Span << /MCID 1 >> BDC BT /F1 12 Tf 1 0 0 1 20 60 Tm (PUBLIC) Tj ET EMC\n";
 const STRINGS: &str = "/ActualText (SECRETACTUAL) /Alt (SECRETALT) /E (SECRETE) /T (SECRETT) \
