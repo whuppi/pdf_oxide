@@ -2378,7 +2378,6 @@ pub(crate) fn decode_cmyk_jpeg_to_raw_cmyk(jpeg_data: &[u8]) -> Result<Vec<u8>> 
         .ok_or_else(|| Error::Decode("JPEG info unavailable".to_string()))?;
 
     let expected = crate::host::images::within_limit(info.width.into(), info.height.into(), 4)?;
-    let pixel_count = expected / 4;
     if cmyk.len() < expected {
         return Err(Error::Decode(format!(
             "CMYK JPEG decoded {} bytes, expected {}",

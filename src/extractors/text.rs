@@ -8723,7 +8723,6 @@ impl<'doc> TextExtractor<'doc> {
     /// Returns the computed width so callers can accumulate it.
     fn advance_position_for_string(&mut self, text: &[u8]) -> Result<f32> {
         let state = self.state_stack.current();
-        let font_size = state.font_size;
         let wmode = state.text_wmode;
 
         let font = self.cached_current_font.as_deref();
@@ -8812,7 +8811,6 @@ impl<'doc> TextExtractor<'doc> {
         };
 
         let state = self.state_stack.current();
-        let font_size = state.font_size;
         let wmode = state.text_wmode;
 
         // Disjoint field borrows: cached_current_font (immutable) + tj_span_buffer (mutable)
@@ -9000,7 +8998,6 @@ impl<'doc> TextExtractor<'doc> {
         };
 
         let state = self.state_stack.current();
-        let font_size = state.font_size;
         let wmode = state.text_wmode;
 
         let font = self.cached_current_font.as_deref();

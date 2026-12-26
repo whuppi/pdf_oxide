@@ -171,6 +171,7 @@ static STANDARD: [StandardVertical; 14] = [
 ];
 
 // ── pdf_manipulator patch: what the metric proofs read ──
+#[cfg(test)]
 impl StandardVertical {
     pub(crate) fn name(&self) -> &'static str {
         self.name
@@ -183,10 +184,12 @@ impl StandardVertical {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn standard_fonts() -> &'static [StandardVertical] {
     &STANDARD
 }
 
+#[cfg(test)]
 pub(crate) fn standard_overhang_of(name: &str, c: char) -> (f32, f32) {
     overhang(name, c)
 }
