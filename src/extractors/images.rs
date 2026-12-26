@@ -514,6 +514,7 @@ impl PdfImage {
         if (w, h) == (full_w, full_h) {
             return self.to_dynamic_image();
         }
+        crate::host::images::within_limit(w.into(), h.into(), 4)?;
         let pixels = decoder
             .decode()
             .map_err(|e| Error::Decode(format!("Failed to decode JPEG: {e}")))?;
@@ -540,6 +541,9 @@ impl PdfImage {
     pub fn to_dynamic_image(&self) -> Result<image::DynamicImage> {
         match &self.data {
             ImageData::Jpeg(jpeg_data) => {
+                // ── pdf_manipulator patch: a declared image size is checked before it is allocated ──
+                check_jpeg_frame(jpeg_data)?;
+                // ── end pdf_manipulator patch ──
                 if self.color_space.components() == 4 {
                     // 4-component (DeviceCMYK / ICCBased N=4) JPEGs must go
                     // through the Adobe-aware CMYK path. image::load_from_memory
@@ -1333,6 +1337,7 @@ fn extract_image(
         let params = fax_params(doc, dict, color_space_map, width, height).ok_or_else(|| {
             Error::Image("CCITT image is not 1-bit DeviceGray with readable /DecodeParms".to_string())
         })?;
+        crate::host::images::within_limit(width.into(), height.into(), 1)?;
         ImageData::Raw { pixels: fax_gray(xobject, params, width, height)?, format: PixelFormat::Grayscale }
     } else {
         // A raw-sample image is the rows it declares (`row_geometry` states the
@@ -1347,6 +1352,8 @@ fn extract_image(
                 devicen_ink_count(&resolved_color_space).unwrap_or_else(|| color_space.components());
             let row_bits = u64::from(width) * ink_count as u64 * u64::from(bits_per_component);
             let declared = row_bits.div_ceil(8).saturating_mul(u64::from(height));
+            crate::host::images::within_limit(declared, 1, 1)?;
+            crate::host::images::within_limit(width.into(), height.into(), ink_count.max(1) as u64)?;
             crate::decoders::stream::read_decoded_window(xobject, declared)?
         };
             // ── end pdf_manipulator patch ──
@@ -1721,6 +1728,8 @@ pub(crate) fn row_geometry(
         .and_then(|samples| samples.checked_mul(bits))
         .map(|bits| bits.div_ceil(8))
         .ok_or_else(|| crate::host::images::limit("Image row size overflows"))?;
+    crate::host::images::within_limit(row_bytes as u64, 1, 1)?;
+    crate::host::images::within_limit(width.into(), 1, 4)?;
     Ok(RowGeometry { width, height, row_bytes, components: color_space.components() })
 }
 // ── end pdf_manipulator patch ──
@@ -2316,6 +2325,9 @@ pub fn cmyk_to_rgb_with_transform(
 /// Thin wrapper that falls back to the intent-less, profile-less
 /// variant — kept as the public, backwards-compatible entry point.
 pub fn decode_cmyk_jpeg_to_rgb(jpeg_data: &[u8]) -> Result<Vec<u8>> {
+    // ── pdf_manipulator patch: a declared image size is checked before it is allocated ──
+    check_jpeg_frame(jpeg_data)?;
+    // ── end pdf_manipulator patch ──
     decode_cmyk_jpeg_to_rgb_with_profile(jpeg_data, None)
 }
 
@@ -2352,6 +2364,9 @@ pub fn decode_cmyk_jpeg_to_rgb(jpeg_data: &[u8]) -> Result<Vec<u8>> {
 /// without it the function would be dead code under `-D warnings`.
 #[cfg(feature = "rendering")]
 pub(crate) fn decode_cmyk_jpeg_to_raw_cmyk(jpeg_data: &[u8]) -> Result<Vec<u8>> {
+    // ── pdf_manipulator patch: a declared image size is checked before it is allocated ──
+    check_jpeg_frame(jpeg_data)?;
+    // ── end pdf_manipulator patch ──
     let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(jpeg_data));
     refuse_many_scans(jpeg_data)?;
     set_color_transform(&mut decoder, &jpeg_color_facts(jpeg_data));
@@ -2362,8 +2377,8 @@ pub(crate) fn decode_cmyk_jpeg_to_raw_cmyk(jpeg_data: &[u8]) -> Result<Vec<u8>> 
         .info()
         .ok_or_else(|| Error::Decode("JPEG info unavailable".to_string()))?;
 
-    let pixel_count = (info.width as usize) * (info.height as usize);
-    let expected = pixel_count * 4;
+    let expected = crate::host::images::within_limit(info.width.into(), info.height.into(), 4)?;
+    let pixel_count = expected / 4;
     if cmyk.len() < expected {
         return Err(Error::Decode(format!(
             "CMYK JPEG decoded {} bytes, expected {}",
@@ -2393,6 +2408,9 @@ pub fn decode_cmyk_jpeg_to_rgb_with_profile(
     jpeg_data: &[u8],
     transform: Option<&crate::color::Transform>,
 ) -> Result<Vec<u8>> {
+    // ── pdf_manipulator patch: a declared image size is checked before it is allocated ──
+    check_jpeg_frame(jpeg_data)?;
+    // ── end pdf_manipulator patch ──
     let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(jpeg_data));
     refuse_many_scans(jpeg_data)?;
     set_color_transform(&mut decoder, &jpeg_color_facts(jpeg_data));
@@ -2403,8 +2421,8 @@ pub fn decode_cmyk_jpeg_to_rgb_with_profile(
         .info()
         .ok_or_else(|| Error::Decode("JPEG info unavailable".to_string()))?;
 
-    let pixel_count = (info.width as usize) * (info.height as usize);
-    let expected = pixel_count * 4;
+    let expected = crate::host::images::within_limit(info.width.into(), info.height.into(), 4)?;
+    let pixel_count = expected / 4;
     if cmyk.len() < expected {
         return Err(Error::Decode(format!(
             "CMYK JPEG decoded {} bytes, expected {}",
@@ -2432,7 +2450,32 @@ pub fn decode_cmyk_jpeg_to_rgb_with_profile(
     Ok(rgb)
 }
 
+// ── pdf_manipulator patch: a declared image size is checked before it is allocated ──
+/// Refuses a JPEG whose frame is past the expansion limit, before a decoder
+/// allocates for it. A header that cannot be read is left to the decoder.
+fn check_jpeg_frame(jpeg_data: &[u8]) -> Result<()> {
+    let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(jpeg_data));
+    if decoder.read_info().is_err() {
+        return Ok(());
+    }
+    let Some(info) = decoder.info() else {
+        return Ok(());
+    };
+    let bytes = match info.pixel_format {
+        jpeg_decoder::PixelFormat::L8 => 1,
+        jpeg_decoder::PixelFormat::L16 => 2,
+        jpeg_decoder::PixelFormat::RGB24 => 3,
+        jpeg_decoder::PixelFormat::CMYK32 => 4,
+    };
+    crate::host::images::within_limit(info.width.into(), info.height.into(), bytes)?;
+    Ok(())
+}
+// ── end pdf_manipulator patch ──
+
 fn save_jpeg_as_png(jpeg_data: &[u8], path: impl AsRef<Path>) -> Result<()> {
+    // ── pdf_manipulator patch: a declared image size is checked before it is allocated ──
+    check_jpeg_frame(jpeg_data)?;
+    // ── end pdf_manipulator patch ──
     use image::ImageFormat;
     let img = image::load_from_memory_with_format(jpeg_data, ImageFormat::Jpeg)
         .map_err(|e| Error::Image(format!("Failed to decode JPEG: {}", e)))?;
@@ -2801,6 +2844,17 @@ fn decode_dct_stream(
         PixelFormat::RGB => 3,
         PixelFormat::CMYK => 4,
     };
+    let scaled = match painted {
+        Some(want) if format != PixelFormat::CMYK => {
+            let size = (u32::from(info.width), u32::from(info.height));
+            let (cover_w, cover_h) = crate::host::images::covering_size(size.0, size.1, want, channels);
+            decoder
+                .scale(clamp(cover_w), clamp(cover_h))
+                .map_err(|e| Error::Decode(format!("Failed to scale JPEG: {e}")))?
+        },
+        _ => (info.width, info.height),
+    };
+    crate::host::images::within_limit(scaled.0.into(), scaled.1.into(), channels as u64)?;
     // A gray or RGB JPEG is read by MCU rows, one raster and no more.
     // The decoder below keeps every coefficient of a progressive file and a
     // plane per component beside the raster it returns.
@@ -2814,18 +2868,9 @@ fn decode_dct_stream(
         Some((pixels, w, h)) => (pixels, w, h),
         None => {
             refuse_many_scans(header()?)?;
-            let (w, h) = match painted {
-                Some(want) if format != PixelFormat::CMYK => {
-                    let size = (u32::from(info.width), u32::from(info.height));
-                    let (cover_w, cover_h) = crate::host::images::covering_size(size.0, size.1, want, channels);
-                    decoder
-                        .scale(clamp(cover_w), clamp(cover_h))
-                        .map_err(|e| Error::Decode(format!("Failed to scale JPEG: {e}")))?
-                },
-                _ => (info.width, info.height),
-            };
+            let (w, h) = scaled;
             let mut pixels = decoder.decode().map_err(|e| Error::Decode(format!("Failed to decode JPEG: {e}")))?;
-            let expected = usize::from(w) * usize::from(h) * channels;
+            let expected = crate::host::images::within_limit(w.into(), h.into(), channels as u64)?;
             if pixels.len() < expected {
                 return Err(Error::Decode(format!("JPEG decoded {} bytes, expected {}", pixels.len(), expected)));
             }

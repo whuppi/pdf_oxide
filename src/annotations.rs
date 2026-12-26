@@ -678,6 +678,9 @@ impl PdfDocument {
     ///
     /// PDF Spec: ISO 32000-1:2008, Section 12.3.2 - Destinations
     fn parse_destination(&self, dest_obj: &Object) -> Result<LinkDestination> {
+        // ── pdf_manipulator patch: a file does not decide how deep this walk goes ──
+        let _level = crate::host::depth::enter()?;
+        // ── end pdf_manipulator patch ──
         match dest_obj {
             // Named destination (string or name)
             Object::String(s) => Ok(LinkDestination::Named(String::from_utf8_lossy(s).to_string())),

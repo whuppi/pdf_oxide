@@ -394,7 +394,9 @@ impl SignatureVerifier for RustVerifier {
     ) -> Result<()> {
         use crate::signatures::crypto::digest_info_prefix;
         use rsa::pkcs1v15::Pkcs1v15Sign;
-        use rsa::RsaPublicKey as RcRsa;
+        // ── pdf_manipulator patch: the rsa release renamed its key types ──
+        use rsa::PublicKey as RcRsa;
+        // ── end pdf_manipulator patch ──
 
         let (oid, digest) = match hash {
             HashAlgorithm::Sha1 => {
@@ -443,7 +445,9 @@ impl SignatureVerifier for RustVerifier {
     ) -> Result<()> {
         use rsa::pss::{Signature as PssSignature, VerifyingKey};
         use rsa::signature::Verifier;
-        use rsa::RsaPublicKey as RcRsa;
+        // ── pdf_manipulator patch: the rsa release renamed its key types ──
+        use rsa::PublicKey as RcRsa;
+        // ── end pdf_manipulator patch ──
 
         let n = rsa::BoxedUint::from_be_slice_vartime(pubkey.modulus_be);
         let e = rsa::BoxedUint::from_be_slice_vartime(pubkey.exponent_be);
@@ -555,7 +559,9 @@ mod signing {
     use super::*;
     use rsa::pkcs1v15::Pkcs1v15Sign;
     use rsa::pkcs8::DecodePrivateKey;
-    use rsa::RsaPrivateKey;
+    // ── pdf_manipulator patch: the rsa release renamed its key types ──
+    use rsa::PrivateKey as RsaPrivateKey;
+    // ── end pdf_manipulator patch ──
 
     pub(super) fn build_signer(key: &SigningKeyMaterial<'_>) -> Result<Box<dyn Signer>> {
         let (priv_key, algo, scheme) = match key {

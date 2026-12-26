@@ -305,12 +305,20 @@ pub fn check_ocg_excluded(
 /// Returns `true` if the expression resolves to "visible", `false` to "hidden".
 /// For our exclusion model an OCG is on iff its `/Name` is NOT in `excluded`.
 /// Bounded recursion depth prevents stack overflow on hostile/malformed input.
-fn evaluate_visibility_expression(
+// ── pdf_manipulator patch: a depth proof evaluates an expression on its own ──
+pub(crate) fn evaluate_visibility_expression(
+// ── end pdf_manipulator patch ──
     expr: &Object,
     doc: &PdfDocument,
     excluded: &HashSet<String>,
 ) -> bool {
-    fn eval(expr: &Object, doc: &PdfDocument, excluded: &HashSet<String>, depth: u8) -> bool {
+    // ── pdf_manipulator patch: a file does not decide how deep or how often this walk goes ──
+    fn eval(expr: &Object, doc: &PdfDocument, excluded: &HashSet<String>, depth: u8, budget: &mut u32) -> bool {
+        let Some(left) = budget.checked_sub(1) else {
+            return true;
+        };
+        *budget = left;
+    // ── end pdf_manipulator patch ──
         if depth > 16 {
             return true; // permissive: don't suppress on malformed/circular input
         }
@@ -342,15 +350,15 @@ fn evaluate_visibility_expression(
         match op {
             "Not" => !arr
                 .get(1)
-                .map(|o| eval(o, doc, excluded, depth + 1))
+                .map(|o| eval(o, doc, excluded, depth + 1, budget))
                 .unwrap_or(true),
-            "And" => arr[1..].iter().all(|o| eval(o, doc, excluded, depth + 1)),
-            "Or" => arr[1..].iter().any(|o| eval(o, doc, excluded, depth + 1)),
+            "And" => arr[1..].iter().all(|o| eval(o, doc, excluded, depth + 1, budget)),
+            "Or" => arr[1..].iter().any(|o| eval(o, doc, excluded, depth + 1, budget)),
             _ => true,
         }
     }
 
-    eval(expr, doc, excluded, 0)
+    eval(expr, doc, excluded, 0, &mut 4096)
 }
 
 /// Resolve BDC properties and decide if the resulting scope is excluded.

@@ -452,9 +452,9 @@ fn an_object_stream_of_10000_members_read_at_random_gives_every_member() {
     }
     for i in order {
         let (number, want) = &expected[i];
-        assert_eq!(decoded.member(*number).as_ref(), Some(want), "member {number}");
+        assert_eq!(decoded.member(*number).expect("reads").as_ref(), Some(want), "member {number}");
     }
-    assert!(decoded.member(99).is_none(), "a number the table does not list");
+    assert!(decoded.member(99).expect("reads").is_none(), "a number the table does not list");
 }
 
 /// `parse_object_stream` gives every member of a stream whose table lists
@@ -504,7 +504,7 @@ fn a_member_read_reopens_the_reader_and_never_holds_the_decoded_stream() {
     // 4 MiB is the most a whole read may take; the decoded stream is 64 MiB.
     TEST_ALLOCATION_LIMIT.with(|l| l.set(Some(4 * 1024 * 1024)));
     let read = |decoded: &crate::objstm::DecodedObjStm, k: usize| -> Object {
-        decoded.member(500 + k as u32).unwrap_or_else(|| panic!("member {k} read nothing"))
+        decoded.member(500 + k as u32).expect("reads").unwrap_or_else(|| panic!("member {k} read nothing"))
     };
     let check = |obj: &Object, k: usize| {
         let Object::String(bytes) = obj else { panic!("member {k} is {obj:?}") };

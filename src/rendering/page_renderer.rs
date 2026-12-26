@@ -13,6 +13,7 @@
     clippy::ptr_arg
 )]
 
+use std::rc::Rc;
 use crate::content::graphics_state::{GraphicsState, GraphicsStateStack, Matrix};
 use crate::content::operators::Operator;
 use crate::content::parser::parse_content_stream;
@@ -46,7 +47,6 @@ use crate::rendering::{
 
 use crate::fonts::FontInfo;
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 use std::sync::Arc;
 use tiny_skia::{Color, PathBuilder, Pixmap, PixmapPaint, Transform};
 
@@ -254,6 +254,10 @@ pub struct PageRenderer {
 
     /// Current Form XObject nesting depth; see [`MAX_FORM_DEPTH`].
     form_depth: u32,
+    // ── pdf_manipulator patch: a page's draws inside its forms are bounded ──
+    /// Draws made inside forms in the band being painted.
+    form_draws: usize,
+    // ── end pdf_manipulator patch ──
 
     /// Current tiling-pattern nesting depth; see [`MAX_PATTERN_DEPTH`].
     pattern_depth: u32,
@@ -345,6 +349,20 @@ pub struct PageRenderer {
 /// unaffected; adversarial inputs fall through to the no-soft-mask
 /// branch once the cap engages.
 pub(crate) const MAX_SMASK_DEPTH: u32 = 32;
+// ── pdf_manipulator patch: a size the page sets is bounded before it is held ──
+/// The most `q` a content may have open. Producers that leave states unclosed
+/// stay far under it; a file of nothing but `q` stops here.
+const MAX_SAVE_DEPTH: usize = 65_536;
+
+/// Whether the top of the clip stack holds a mask the level under it does not.
+fn holds_own_mask(stack: &[Option<Rc<tiny_skia::Mask>>]) -> bool {
+    match stack {
+        [.., below, Some(top)] => !below.as_ref().is_some_and(|below| Rc::ptr_eq(below, top)),
+        [only] => only.is_some(),
+        _ => false,
+    }
+}
+// ── end pdf_manipulator patch ──
 
 /// Maximum Type 3 glyph rendering recursion depth. A Type 3 CharProcs
 /// stream is executed re-entrantly, so a glyph that shows text in the same
@@ -362,6 +380,10 @@ pub(crate) const MAX_TYPE3_DEPTH: u32 = 8;
 /// Type 3 glyph and soft-mask chains were already guarded this way; forms
 /// and tiling patterns were the two that were not.
 pub(crate) const MAX_FORM_DEPTH: u32 = 16;
+
+// ── pdf_manipulator patch: a page's draws inside its forms are bounded ──
+use crate::host::images::inventory::{too_many_draws, MAX_DRAWS_IN_FORMS};
+// ── end pdf_manipulator patch ──
 
 /// Maximum tiling-pattern nesting depth. Same hazard as
 /// [`MAX_FORM_DEPTH`]: a `/PatternType 1` content stream may set the very
@@ -381,6 +403,9 @@ impl PageRenderer {
             icc_transform_cache: IccTransformCache::new(),
             smask_depth: 0,
             form_depth: 0,
+            // ── pdf_manipulator patch: a page's draws inside its forms are bounded ──
+            form_draws: 0,
+            // ── end pdf_manipulator patch ──
             pattern_depth: 0,
             cmyk_sidecar: None,
             force_cmyk_sidecar: false,
@@ -722,11 +747,20 @@ impl PageRenderer {
         } else {
             0
         };
+        let depth = group_depth(doc, &resources)?;
+        // A band is at least one row of every buffer it needs, and the size is
+        // stated in 31 bits.
+        let row = (width as u64).saturating_mul((4 + sidecar_bytes) as u64 * (1 + u64::from(depth)));
+        if width > i32::MAX as u32 || height > i32::MAX as u32 || row > crate::host::heap::EXPANSION_LIMIT_BYTES as u64 {
+            return Err(crate::host::images::limit(format!(
+                "a page of {width} x {height} pixels is past what one row of it may take"
+            )));
+        }
         let mut plan = BandPlan::new(
             width,
             height,
             4 + sidecar_bytes,
-            group_depth(doc, &resources),
+            depth,
         );
         if self.force_cmyk_sidecar && needs_cmyk_sidecar {
             plan = plan.with_rows_per_band(height);
@@ -762,6 +796,8 @@ impl PageRenderer {
 
             let band_transform = transform;
 
+            // Every band walks the page's operators again.
+            self.form_draws = 0;
             let mut stream = doc.page_operators(page_num)?.with_cancel_every(cancel.clone(), 1);
             let mut operators = std::iter::from_fn(|| {
                 stream
@@ -782,6 +818,11 @@ impl PageRenderer {
             // Render annotations (if requested and present)
             if self.options.render_annotations {
                 self.render_annotations(&mut pixmap, band_transform, doc, page_num)?;
+            }
+
+            // An annotation's appearance drops the errors of what it draws.
+            if self.form_draws > MAX_DRAWS_IN_FORMS {
+                return Err(too_many_draws());
             }
 
             on_band(top, &mut pixmap)?;
@@ -1001,6 +1042,9 @@ impl PageRenderer {
         let mut pending_clip: Option<(tiny_skia::Path, tiny_skia::FillRule)> = None;
         // Depth 0 carries the clip the caller installed, if any; `Q` cannot pop it.
         let mut clip_stack: Vec<Option<Rc<tiny_skia::Mask>>> = vec![initial_clip];
+        // ── pdf_manipulator patch: a size the page sets is bounded before it is held ──
+        let mut masks_held = 0u64;
+        // ── end pdf_manipulator patch ──
 
         // WS1.5b — text-clip accumulator (ISO 32000-1 §9.3.6 / Table 106,
         // `Tr` modes 4–7). Text render modes ≥4 add the union of their glyph
@@ -1061,6 +1105,17 @@ impl PageRenderer {
             match op {
                 // Graphics state operators
                 Operator::SaveState => {
+                    // ── pdf_manipulator patch: a size the page sets is bounded before it is held ──
+                    if clip_stack.len() > MAX_SAVE_DEPTH {
+                        return Err(crate::host::images::limit(format!("q nests deeper than {MAX_SAVE_DEPTH}")));
+                    }
+                    // A level under the new one keeps its mask until its `Q`.
+                    if holds_own_mask(&clip_stack) {
+                        masks_held += 1;
+                        let band = u64::from(pixmap.width()) * u64::from(pixmap.height());
+                        crate::host::images::within_limit(band, masks_held + 1, 1)?;
+                    }
+                    // ── end pdf_manipulator patch ──
                     gs_stack.save();
                     // Clone current clip for the new graphics state level
                     // This allows the current level to modify its clip without affecting parents
@@ -1077,6 +1132,11 @@ impl PageRenderer {
                     // Restore previous clipping region by popping current level
                     if clip_stack.len() > 1 {
                         clip_stack.pop();
+                        // ── pdf_manipulator patch: a size the page sets is bounded before it is held ──
+                        if holds_own_mask(&clip_stack) {
+                            masks_held -= 1;
+                        }
+                        // ── end pdf_manipulator patch ──
                     }
                     log::debug!(
                         "Q (RestoreState), depth={}, clip_stack depth={}",
@@ -3484,6 +3544,14 @@ impl PageRenderer {
                         let transform = combine_transforms(base_transform, &gs_clone.ctm);
                         let clip = clip_stack.last().and_then(|c| c.as_deref());
                         log::debug!("Do: rendering XObject '{}'", name);
+                        // ── pdf_manipulator patch: a page's draws inside its forms are bounded ──
+                        if self.form_depth > 0 {
+                            self.form_draws += 1;
+                            if self.form_draws > MAX_DRAWS_IN_FORMS {
+                                return Err(too_many_draws());
+                            }
+                        }
+                        // ── end pdf_manipulator patch ──
                         // §11.4.7 + §11.7.4 + §11.4 cycle: the entire
                         // XObject paint (Form or Image) sits inside the
                         // snapshot bracket so a /SMask attached via
@@ -4937,7 +5005,7 @@ impl PageRenderer {
                                         // initial graphics state is inherited
                                         // from the state in effect at `Do`.
                                         let invoking = gs.clone();
-                                        if let Err(e) = self.render_form_xobject(
+                                        let drawn = self.render_form_xobject(
                                             pixmap,
                                             &dict,
                                             // ── pdf_manipulator patch: a form's content is read as operators, never decoded whole ──
@@ -4949,12 +5017,17 @@ impl PageRenderer {
                                             form_resources,
                                             clip_mask,
                                             Some(&invoking),
-                                        ) {
-                                            log::warn!(
+                                        );
+                                        match drawn {
+                                            // ── pdf_manipulator patch: a page's draws inside its forms are bounded ──
+                                            Err(e @ Error::ResourceLimit(_)) => return Err(e),
+                                            // ── end pdf_manipulator patch ──
+                                            Err(e) => log::warn!(
                                                 "Skipping malformed Form XObject '{}': {}",
                                                 name,
                                                 e
-                                            );
+                                            ),
+                                            Ok(()) => {},
                                         }
 
                                         // Restore caches
@@ -10095,6 +10168,9 @@ impl SMaskTransfer {
 /// types fall to Identity, the spec default for an absent or
 /// unrecognised /TR per §11.4.7.
 fn parse_transfer_function(doc: &PdfDocument, obj: &Object) -> Option<SMaskTransfer> {
+    // ── pdf_manipulator patch: a file does not decide how deep this walk goes ──
+    let Ok(_level) = crate::host::depth::enter() else { return None; };
+    // ── end pdf_manipulator patch ──
     // Identity is a Name `/Identity` per Table 109. Anything else
     // should be a function dictionary.
     if let Some("Identity") = obj.as_name() {
@@ -10422,6 +10498,9 @@ fn evaluate_bc_tint_function(
     func_dict: &std::collections::HashMap<String, Object>,
     bc: &[f32],
 ) -> Option<Vec<f32>> {
+    // ── pdf_manipulator patch: a file does not decide how deep this walk goes ──
+    let Ok(_level) = crate::host::depth::enter() else { return None; };
+    // ── end pdf_manipulator patch ──
     let func_type = func_dict.get("FunctionType").and_then(Object::as_integer)?;
     match func_type {
         0 => evaluate_type0_multi(func_resolved, func_dict, bc),
@@ -10838,6 +10917,9 @@ fn project_bc_altspace_to_rgb(
     alt_resolved: &Object,
     values: &[f32],
 ) -> Option<(f32, f32, f32)> {
+    // ── pdf_manipulator patch: a file does not decide how deep this walk goes ──
+    let Ok(_level) = crate::host::depth::enter() else { return None; };
+    // ── end pdf_manipulator patch ──
     // Name forms first.
     if let Some(name) = alt_resolved.as_name() {
         return match name {

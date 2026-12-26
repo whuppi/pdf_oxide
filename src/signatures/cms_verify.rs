@@ -39,7 +39,9 @@ use der::oid::ObjectIdentifier;
 use der::{Decode, Encode};
 use rsa::pkcs8::DecodePublicKey;
 use rsa::traits::PublicKeyParts;
-use rsa::RsaPublicKey;
+// ── pdf_manipulator patch: the rsa release renamed its key types ──
+use rsa::PublicKey as RsaPublicKey;
+// ── end pdf_manipulator patch ──
 
 /// Map a digest OID to the [`HashAlgorithm`] enum used by the
 /// [`crypto::CryptoProvider`] trait. Returns `None` for OIDs the
@@ -468,6 +470,21 @@ pub(crate) fn verify_signer_detached_with(
     } else {
         Ok(SignerVerify::Invalid)
     }
+}
+
+/// What a signature blob says about itself: the digest its signer used, and
+/// the certificate whose key [`verify_signer_detached_with`] checks.
+pub(crate) struct SignerFacts {
+    pub(crate) digest: ObjectIdentifier,
+    pub(crate) certificate: Option<Vec<u8>>,
+}
+
+/// `None` when the blob does not parse or names no signer.
+pub(crate) fn signer_facts(contents: &[u8]) -> Option<SignerFacts> {
+    let sd = parse_signed_data(contents).ok()?;
+    let signer = sd.signer_infos.0.iter().next()?;
+    let certificate = find_signer_certificate(&sd, signer).and_then(|cert| cert.to_der().ok());
+    Some(SignerFacts { digest: signer.digest_alg.oid, certificate })
 }
 
 /// A streaming hasher for the digest algorithms the CMS blobs we verify

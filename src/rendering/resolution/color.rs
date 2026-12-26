@@ -150,6 +150,9 @@ impl ColorResolver {
         ctx: &ResolutionContext,
         alpha: f32,
     ) -> Result<ResolvedColor> {
+        // ── pdf_manipulator patch: a file does not decide how deep this walk goes ──
+        let _level = crate::host::depth::enter()?;
+        // ── end pdf_manipulator patch ──
         // A `Name` here means a device family — the operator dispatcher
         // already folded those into LogicalColor::Device for the canonical
         // `g`/`rg`/`k`/`K` operators, but `SCN` against a Device* alias

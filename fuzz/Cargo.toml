@@ -23,6 +23,18 @@ libfuzzer-sys = "0.4"
 
 [dependencies.pdf_oxide]
 path = ".."
+# ── pdf_manipulator patch: the parser is fuzzed as the release builds it ──
+features = [
+    "icc",
+    "legacy-crypto",
+    "rendering",
+    "signatures",
+    "native-bridge",
+    "pdfa",
+    "office",
+    "extract",
+]
+# ── end pdf_manipulator patch ──
 
 [[bin]]
 name = "fuzz_parse"

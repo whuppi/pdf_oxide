@@ -173,7 +173,9 @@ impl PdfSigner {
         use der::oid::db::rfc5912::{ID_SHA_1, ID_SHA_256, ID_SHA_384, ID_SHA_512};
         use der::{Decode, Encode};
         use rsa::pkcs8::DecodePrivateKey;
-        use rsa::{Pkcs1v15Sign, RsaPrivateKey};
+        // ── pdf_manipulator patch: the rsa release renamed its key types ──
+        use rsa::{Pkcs1v15Sign, PrivateKey as RsaPrivateKey};
+        // ── end pdf_manipulator patch ──
         use sha1::Sha1;
         use sha2::{Digest, Sha256, Sha384, Sha512};
 

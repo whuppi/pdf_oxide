@@ -15,6 +15,18 @@ mod cancel_job;
 mod cancel_polls;
 mod content_inline;
 mod content_stream;
+mod deep_page_tree;
+mod depth_limits;
+#[cfg(feature = "signatures")]
+mod signature_attacks;
+mod fuzz_finds;
+mod packed_limits;
+mod image_limits;
+#[cfg(feature = "office")]
+mod object_end;
+mod office_depth;
+#[cfg(feature = "rendering")]
+mod render_limits;
 mod determinism;
 mod encrypted_streams;
 mod executor_state;

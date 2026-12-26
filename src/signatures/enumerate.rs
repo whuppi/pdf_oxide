@@ -46,8 +46,13 @@ pub fn enumerate_signatures(doc: &mut PdfDocument) -> Result<Vec<SignatureInfo>>
 
     let verifier = SignatureVerifier::new();
     let mut out = Vec::new();
+    // ── pdf_manipulator patch: a file does not decide how deep or how often this walk goes ──
+    let mut seen = std::collections::HashSet::new();
+    // ── end pdf_manipulator patch ──
     for field_ref in fields_array {
-        walk_field(doc, field_ref, &verifier, &mut out)?;
+        // ── pdf_manipulator patch: a file does not decide how deep or how often this walk goes ──
+        walk_field(doc, field_ref, &verifier, &mut out, &mut seen)?;
+        // ── end pdf_manipulator patch ──
     }
     Ok(out)
 }
@@ -62,7 +67,19 @@ fn walk_field(
     field_ref: &Object,
     verifier: &SignatureVerifier,
     out: &mut Vec<SignatureInfo>,
+    // ── pdf_manipulator patch: a file does not decide how deep or how often this walk goes ──
+    seen: &mut std::collections::HashSet<crate::object::ObjectRef>,
+    // ── end pdf_manipulator patch ──
 ) -> Result<()> {
+    // ── pdf_manipulator patch: a file does not decide how deep or how often this walk goes ──
+    // A field object reached twice adds no signature the first visit did not.
+    if field_ref.as_reference().is_some_and(|r| !seen.insert(r)) {
+        return Ok(());
+    }
+    // ── end pdf_manipulator patch ──
+    // ── pdf_manipulator patch: a file does not decide how deep this walk goes ──
+    let _level = crate::host::depth::enter()?;
+    // ── end pdf_manipulator patch ──
     let field = resolve(doc, field_ref)?;
     let Some(field_dict) = field.as_dict() else {
         return Ok(());
@@ -92,7 +109,9 @@ fn walk_field(
         let kids = resolve(doc, kids_obj)?;
         if let Some(kids_arr) = kids.as_array() {
             for kid in kids_arr {
-                walk_field(doc, kid, verifier, out)?;
+                // ── pdf_manipulator patch: a file does not decide how deep or how often this walk goes ──
+                walk_field(doc, kid, verifier, out, seen)?;
+                // ── end pdf_manipulator patch ──
             }
         }
     }

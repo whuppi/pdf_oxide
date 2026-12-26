@@ -928,6 +928,9 @@ pub(crate) fn extract_paint_spot_inks(
     components: &[f32],
     doc: &PdfDocument,
 ) -> Vec<(String, f32)> {
+    // ── pdf_manipulator patch: a file does not decide how deep this walk goes ──
+    let Ok(_level) = crate::host::depth::enter() else { return Vec::new(); };
+    // ── end pdf_manipulator patch ──
     let arr = match space.as_array() {
         Some(a) => a,
         None => return Vec::new(),

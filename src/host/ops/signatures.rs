@@ -23,13 +23,31 @@ op_unit!(
             let mut w = ResponseWriter::ok();
             w.put_map_list("signatures", result.signatures.len(), |i, item| {
                 let s = &result.signatures[i];
-                item.put_str("signerName", &s.signer_name);
-                item.put_str("reason", &s.reason);
-                item.put_str("location", &s.location);
-                item.put_bool("isValid", s.is_valid);
+                item.put_str("status", s.status);
                 item.put_bool("coversWholeDocument", s.covers_whole_document);
+                let texts = [
+                    ("digest", s.digest),
+                    ("signerName", s.signer_name.as_deref()),
+                    ("statedName", s.stated_name.as_deref()),
+                    ("reason", s.reason.as_deref()),
+                    ("location", s.location.as_deref()),
+                ];
+                for (key, value) in texts {
+                    if let Some(value) = value {
+                        item.put_str(key, value);
+                    }
+                }
                 if let Some(secs) = s.signing_time {
                     item.put_i64("signingTime", secs);
+                }
+                #[cfg(feature = "signatures")]
+                if let Some(cert) = &s.certificate {
+                    item.put_str("certSha256", &cert.sha256);
+                    item.put_str("certSubject", &cert.subject);
+                    item.put_str("certIssuer", &cert.issuer);
+                    item.put_str("certSerial", &cert.serial);
+                    item.put_i64("certNotBefore", cert.not_before);
+                    item.put_i64("certNotAfter", cert.not_after);
                 }
             });
             Ok(w.finish())
@@ -43,9 +61,11 @@ op_unit!(
     pdf_op_verify_signatures_anchor,
     |ctx| {
         handle_with_doc(ctx.state, ctx.req, |doc, _| {
-            let result = dispatch::verify_signatures(doc)?;
+            let status = dispatch::verify_signatures(doc)?;
             let mut w = ResponseWriter::ok();
-            w.put_bool("valid", result);
+            if let Some(status) = status {
+                w.put_str("status", status);
+            }
             Ok(w.finish())
         })
     }

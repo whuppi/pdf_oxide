@@ -66,6 +66,8 @@ static OPS: &[&OpEntry] = &[
     // test-support: a deliberate panic, outside the wire contract
     #[cfg(feature = "test-support")]
     &test_support::PANIC,
+    #[cfg(feature = "test-support")]
+    &test_support::OVERFLOW,
 ];
 
 /// Looks up the unit for a wire op name. None means the op is unknown to

@@ -822,6 +822,7 @@ impl ImageRows {
                 Err(_) => Bilevel::Bytes(Vec::new()),
             };
             if let Bilevel::Bytes(bytes) = &mut packed {
+                super::within_limit(row_bytes as u64, mh.into(), 1)?;
                 if bytes.len() < row_bytes * mh as usize {
                     bytes.resize(row_bytes * mh as usize, white_pad);
                 }

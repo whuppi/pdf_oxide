@@ -76,7 +76,7 @@ pub fn parse_object_stream(stream_obj: &Object) -> Result<HashMap<u32, Object>> 
     let decoded = decode_object_stream(stream_obj)?;
     let mut result = HashMap::new();
     for &(obj_num, offset) in &decoded.pairs {
-        if let Some(obj) = decoded.member_at(obj_num, offset) {
+        if let Some(obj) = decoded.member_at(obj_num, offset)? {
             result.insert(obj_num, obj);
         }
     }
@@ -228,20 +228,24 @@ impl DecodedObjStm {
     }
 
     /// Parses member `obj_num`; `None` when the stream does not hold it or
-    /// its bytes do not parse.
-    pub fn member(&self, obj_num: u32) -> Option<Object> {
-        let offset = *self.offsets.get(&obj_num)?;
+    /// its bytes do not parse; an error only when it is past the expansion
+    /// limit.
+    pub fn member(&self, obj_num: u32) -> Result<Option<Object>> {
+        let Some(&offset) = self.offsets.get(&obj_num) else {
+            return Ok(None);
+        };
         self.member_at(obj_num, offset)
     }
 
-    fn member_at(&self, obj_num: u32, offset: usize) -> Option<Object> {
+    fn member_at(&self, obj_num: u32, offset: usize) -> Result<Option<Object>> {
         let next = self.starts.partition_point(|&s| s <= offset);
         let len = self.starts.get(next).map_or(u64::MAX, |&end| (end - offset) as u64);
         let bytes = match self.bytes.read_at((self.first + offset) as u64, len) {
             Ok(bytes) => bytes,
+            Err(e @ Error::ResourceLimit(_)) => return Err(e),
             Err(e) => {
                 log::warn!("Failed to read object {} from stream at offset {}: {}", obj_num, offset, e);
-                return None;
+                return Ok(None);
             },
         };
         if bytes.is_empty() {
@@ -250,10 +254,13 @@ impl DecodedObjStm {
                 obj_num,
                 offset
             );
-            return None;
+            return Ok(None);
         }
         match parse_object(&bytes) {
-            Ok((_remaining, obj)) => Some(obj),
+            Ok((_remaining, obj)) => Ok(Some(obj)),
+            Err(nom::Err::Failure(e)) if e.code == crate::parser::PAST_LIMIT => {
+                Err(crate::host::heap::past_limit())
+            },
             Err(e) => {
                 log::warn!(
                     "Failed to parse object {} from stream at offset {}: {:?}",
@@ -261,7 +268,7 @@ impl DecodedObjStm {
                     offset,
                     e
                 );
-                None
+                Ok(None)
             },
         }
     }

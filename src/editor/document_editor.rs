@@ -2805,9 +2805,10 @@ impl DocumentEditor {
         source_pages: &[u32],
     ) -> Result<()> {
         let mut chain: Vec<(u32, HashMap<String, Object>)> = Vec::new();
+        let mut in_chain = std::collections::HashSet::new();
         let mut at = Some(node);
         while let Some(r) = at {
-            if merged.inherited.contains_key(&r.id) || chain.iter().any(|(id, _)| *id == r.id) {
+            if merged.inherited.contains_key(&r.id) || !in_chain.insert(r.id) {
                 break;
             }
             let dict = match merged.doc.load_object(r)? {
@@ -4832,14 +4833,12 @@ impl DocumentEditor {
     fn inherited_resources(source: &PdfDocument, page: usize) -> Result<Object> {
         let page_ref = source.get_page_ref(page)?;
         let mut node = Some(page_ref);
-        let mut guard = 0;
+        let mut seen = std::collections::HashSet::new();
         while let Some(reference) = node {
-            guard += 1;
-            if guard > 64 {
+            if !seen.insert(reference.id) {
                 break; // a cyclic /Parent chain: bail (fail closed)
             }
-            let Some(obj) = source.load_object(reference).ok() else { break };
-            let Some(dict) = obj.as_dict() else { break };
+            let Ok(Some(dict)) = source.inherited_node(reference) else { break };
             if let Some(res) = dict.get("Resources") {
                 return source.resolve_object(res);
             }
@@ -5623,6 +5622,8 @@ impl DocumentEditor {
         options: &SaveOptions,
         cancel: &crate::cancel::CancelCheck,
     ) -> Result<()> {
+        // What each /Pages node hands down is found once a save.
+        let mut page_inherits = std::collections::HashMap::new();
         // ── end pdf_manipulator patch ──
         use crate::encryption::{
             generate_file_id, Algorithm, EncryptDictBuilder, EncryptionWriteHandler,
@@ -7305,7 +7306,7 @@ impl DocumentEditor {
 
                                 // ── pdf_manipulator patch: a page with no /Resources, own or inherited, gets an empty one ──
                                 let final_page_obj =
-                                    crate::host::page_resources::complete(&self.source, final_page_obj);
+                                    crate::host::page_resources::complete(&self.source, final_page_obj, &mut page_inherits);
                                 // ── end pdf_manipulator patch ──
                                 let offset = writer.position();
                                 // ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──

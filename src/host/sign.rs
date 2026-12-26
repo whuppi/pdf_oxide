@@ -276,7 +276,7 @@ fn build_cms_from_digest(
     use der::oid::db::rfc5912::ID_SHA_256;
     use der::{Decode, Encode};
     use rsa::pkcs8::DecodePrivateKey;
-    use rsa::{Pkcs1v15Sign, RsaPrivateKey};
+    use rsa::{Pkcs1v15Sign, PrivateKey as RsaPrivateKey};
     use sha2::{Digest, Sha256};
 
     const OID_SIGNED_DATA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x02];

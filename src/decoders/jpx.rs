@@ -101,6 +101,11 @@ fn decode_jpx_with(
     let width = image.width();
     let height = image.height();
     let npix = width as usize * height as usize;
+    // ── pdf_manipulator patch: a declared image size is checked before it is allocated ──
+    // The decoder holds a plane of `f32` for every component.
+    let planes = u64::from(image.color_space().num_channels()) + u64::from(image.has_alpha());
+    crate::host::images::within_limit(width.into(), height.into(), planes * 4)?;
+    // ── end pdf_manipulator patch ──
 
     let mut ctx = DecoderContext::default();
     let decoded = image.decode(&mut ctx).map_err(|e| {

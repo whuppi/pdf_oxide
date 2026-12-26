@@ -294,25 +294,55 @@ pub fn render_page_rows(
 /// modes, recursing through the resources of forms and tiling patterns.
 /// Content is never read. A reference already on the path ends that branch,
 /// so a cycle cannot loop.
-pub(crate) fn group_depth(doc: &PdfDocument, resources: &Object) -> u32 {
-    walk_resources(doc, resources, &mut Vec::new())
+/// The job's cancel is polled for each object; a cancelled walk is its error.
+pub(crate) fn group_depth(doc: &PdfDocument, resources: &Object) -> crate::error::Result<u32> {
+    walk_resources(doc, resources, &mut Vec::new(), &mut Depths::new()).map(|(depth, _)| depth)
 }
 
-fn walk_resources(doc: &PdfDocument, resources: &Object, path: &mut Vec<ObjectRef>) -> u32 {
+/// What each form and pattern already walked holds, `None` while it is being
+/// walked. A depth is a fact of the object, so one object is walked once,
+/// however many names list it; unless the walk stopped at [`MAX_FORM_DEPTH`]
+/// inside it, then what it holds is known only from the path length it was
+/// reached at on, and a shorter path walks it again.
+type Depths = std::collections::HashMap<ObjectRef, Option<Walked>>;
+
+#[derive(Clone, Copy)]
+struct Walked {
+    inner: u32,
+    group: bool,
+    /// The path length it was walked from, when the walk was cut short.
+    cut_at: Option<usize>,
+}
+
+impl Walked {
+    fn holds_at(&self, path_len: usize) -> bool {
+        self.cut_at.is_none_or(|at| path_len >= at)
+    }
+}
+
+fn walk_resources(
+    doc: &PdfDocument,
+    resources: &Object,
+    path: &mut Vec<ObjectRef>,
+    depths: &mut Depths,
+) -> crate::error::Result<(u32, bool)> {
+    crate::cancel::poll()?;
     if path.len() as u32 >= MAX_FORM_DEPTH {
-        return 0;
+        return Ok((0, true));
     }
     let Ok(resources) = doc.resolve_object(resources) else {
-        return 0;
+        return Ok((0, false));
     };
     let Some(dict) = resources.as_dict() else {
-        return 0;
+        return Ok((0, false));
     };
     let mut deepest = 0;
+    let mut cut = false;
 
     for entry in resource_entries(doc, dict.get("XObject")) {
-        if let Some((inner, group)) = form_levels(doc, &entry, path) {
-            deepest = deepest.max(inner + u32::from(group));
+        if let Some(walked) = form_levels(doc, &entry, path, depths)? {
+            deepest = deepest.max(walked.inner + u32::from(walked.group));
+            cut |= walked.cut_at.is_some();
         }
     }
 
@@ -328,8 +358,9 @@ fn walk_resources(doc: &PdfDocument, resources: &Object, path: &mut Vec<ObjectRe
         }
         if let Some(mask) = state.get("SMask").and_then(|m| doc.resolve_object(m).ok()) {
             if let Some(group) = mask.as_dict().and_then(|m| m.get("G")) {
-                if let Some((inner, _)) = form_levels(doc, group, path) {
-                    deepest = deepest.max(inner + 1);
+                if let Some(walked) = form_levels(doc, group, path, depths)? {
+                    deepest = deepest.max(walked.inner + 1);
+                    cut |= walked.cut_at.is_some();
                 }
             }
         }
@@ -346,14 +377,27 @@ fn walk_resources(doc: &PdfDocument, resources: &Object, path: &mut Vec<ObjectRe
         if reference.is_some_and(|r| path.contains(&r)) {
             continue;
         }
+        match reference.and_then(|r| depths.get(&r)) {
+            Some(None) => continue,
+            Some(Some(walked)) if walked.holds_at(path.len()) => {
+                deepest = deepest.max(walked.inner);
+                cut |= walked.cut_at.is_some();
+                continue;
+            },
+            _ => {},
+        }
+        let at = path.len();
         path.extend(reference);
-        deepest = deepest.max(walk_resources(doc, resources, path));
-        if reference.is_some() {
+        let (inner, inner_cut) = walk_resources(doc, resources, path, depths)?;
+        deepest = deepest.max(inner);
+        cut |= inner_cut;
+        if let Some(r) = reference {
             path.pop();
+            depths.insert(r, Some(Walked { inner, group: false, cut_at: inner_cut.then_some(at) }));
         }
     }
 
-    deepest
+    Ok((deepest, cut))
 }
 
 /// The entries of a resource sub-dictionary (`/XObject`, `/ExtGState`,
@@ -371,26 +415,46 @@ fn resource_entries(doc: &PdfDocument, sub: Option<&Object>) -> Vec<Object> {
 /// For a form XObject entry: the group levels inside its own resources and
 /// whether the form is itself a group. `None` for anything that is not a form
 /// or that is already on the path.
-fn form_levels(doc: &PdfDocument, entry: &Object, path: &mut Vec<ObjectRef>) -> Option<(u32, bool)> {
+fn form_levels(
+    doc: &PdfDocument,
+    entry: &Object,
+    path: &mut Vec<ObjectRef>,
+    depths: &mut Depths,
+) -> crate::error::Result<Option<Walked>> {
     let reference = entry.as_reference();
-    if reference.is_some_and(|r| path.contains(&r)) {
-        return None;
+    match reference.and_then(|r| depths.get(&r)) {
+        // In progress: a form that reaches itself ends there.
+        Some(None) => return Ok(None),
+        Some(Some(walked)) if walked.holds_at(path.len()) => return Ok(Some(*walked)),
+        _ => {},
     }
-    let form = doc.resolve_object(entry).ok()?;
+    if reference.is_some_and(|r| path.contains(&r)) {
+        return Ok(None);
+    }
+    let Ok(form) = doc.resolve_object(entry) else {
+        return Ok(None);
+    };
     let Object::Stream { dict, .. } = &form else {
-        return None;
+        return Ok(None);
     };
     if dict.get("Subtype").and_then(Object::as_name) != Some("Form") {
-        return None;
+        return Ok(None);
     }
-    path.extend(reference);
-    let inner = dict
-        .get("Resources")
-        .map_or(0, |r| walk_resources(doc, r, path));
-    if reference.is_some() {
+    let at = path.len();
+    if let Some(r) = reference {
+        depths.insert(r, None);
+        path.push(r);
+    }
+    let (inner, cut) = match dict.get("Resources") {
+        Some(resources) => walk_resources(doc, resources, path, depths)?,
+        None => (0, false),
+    };
+    let walked = Walked { inner, group: dict.contains_key("Group"), cut_at: cut.then_some(at) };
+    if let Some(r) = reference {
         path.pop();
+        depths.insert(r, Some(walked));
     }
-    Some((inner, dict.contains_key("Group")))
+    Ok(Some(walked))
 }
 
 fn is_non_separable_blend(bm: &Object) -> bool {

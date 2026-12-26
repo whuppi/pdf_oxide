@@ -260,6 +260,11 @@ impl<'a> Window<'a> {
             return Ok(false);
         }
         let have = self.buf.len();
+        // ── pdf_manipulator patch: an object expands to no more than the limit ──
+        if have >= crate::host::heap::EXPANSION_LIMIT_BYTES {
+            return Err(crate::host::heap::past_limit());
+        }
+        // ── end pdf_manipulator patch ──
         self.buf.resize(have + self.want, 0);
         let n = self.source.read_at(self.base + have as u64, &mut self.buf[have..])?;
         self.buf.truncate(have + n);

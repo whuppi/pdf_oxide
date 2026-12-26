@@ -76,6 +76,7 @@ struct Scan<'a> {
     /// The object numbers the `AF` arrays list.
     associated: HashSet<u32>,
     seen_forms: HashSet<u32>,
+    seen_nodes: HashSet<u32>,
 }
 
 impl Scan<'_> {
@@ -107,7 +108,7 @@ impl Scan<'_> {
     }
 
     fn name_tree(&mut self, node: &Object, depth: usize) {
-        if depth > DEPTH {
+        if depth > DEPTH || node.as_reference().is_some_and(|r| !self.seen_nodes.insert(r.id)) {
             return;
         }
         let Some(dict) = dictionary(self.document, node) else {
@@ -201,6 +202,7 @@ pub(crate) fn findings(document: &mut PdfDocument, cancel: &CancelCheck) -> Resu
         seen_specs: HashSet::new(),
         associated: HashSet::new(),
         seen_forms: HashSet::new(),
+        seen_nodes: HashSet::new(),
     };
     if let Some(tree) = catalog.get("Names").and_then(|n| dictionary(scan.document, n)).and_then(|n| n.get("EmbeddedFiles").cloned()) {
         scan.name_tree(&tree, 0);
