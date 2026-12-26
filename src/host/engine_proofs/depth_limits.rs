@@ -224,7 +224,9 @@ fn a_field_tree_is_walked_once_and_no_deeper_than_the_limit() {
     ));
     for bytes in [deep, own_kid, two_kids] {
         on_job_stack(move || {
+            #[cfg_attr(not(feature = "signatures"), allow(unused_mut))]
             let mut doc = PdfDocument::from_bytes(bytes).expect("opens");
+            #[cfg(feature = "signatures")]
             let _ = crate::signatures::enumerate_signatures(&mut doc);
             let _ = crate::extractors::forms::FormExtractor::extract_fields(&doc);
         });
