@@ -26,6 +26,7 @@ mod heap_counts;
 mod shared_state;
 #[cfg(all(feature = "native-bridge", feature = "rendering"))]
 mod machine_font_caches;
+mod markup_as_text;
 #[cfg(feature = "native-bridge")]
 mod executor_boundary;
 #[cfg(feature = "native-bridge")]
