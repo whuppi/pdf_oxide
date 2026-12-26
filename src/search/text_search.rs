@@ -105,9 +105,9 @@ pub(crate) struct SearchPageIndex {
     ends: Vec<f32>,
 }
 
-/// Where a run of text sits in the page's user space: `origin` starts its
-/// baseline, the glyphs run along `degrees` and rise `height` across it (on
-/// the other side for a mirrored run).
+/// Where a run of text sits in the page's user space: its box starts at
+/// `origin`, the glyphs run along `degrees` and the box rises `height` across
+/// them (on the other side for a mirrored run).
 struct Run {
     origin: (f32, f32),
     height: f32,
@@ -147,9 +147,10 @@ impl SearchPageIndex {
             .iter()
             .map(|s| {
                 let first = push_ends(s, &mut ends);
+                let (origin, height) = ink_box(s);
                 Run {
-                    origin: (s.bbox.x, s.bbox.y),
-                    height: s.bbox.height,
+                    origin,
+                    height,
                     degrees: s.rotation_degrees,
                     mirrored: s.mirrored,
                     first,
@@ -206,6 +207,21 @@ impl SearchPageIndex {
         }
         lines.iter().map(Line::rect).collect()
     }
+}
+
+/// The box of `span` across its line, as where it starts and how high it is:
+/// the ink of its fonts, or the whole box for text with no advances (a field,
+/// an annotation). The start moves from the baseline along the line's normal.
+fn ink_box(span: &TextSpan) -> ((f32, f32), f32) {
+    let (x, y, height) = (span.bbox.x, span.bbox.y, span.bbox.height);
+    if span.char_widths.is_empty() {
+        return ((x, y), height);
+    }
+    let ink = span.ink.unwrap_or(crate::fonts::ink::InkExtent::EM);
+    let below = (span.text_rise + ink.bottom) * height;
+    let below = if span.mirrored { -below } else { below };
+    let (sin, cos) = span.rotation_degrees.to_radians().sin_cos();
+    ((x - below * sin, y + below * cos), (ink.top - ink.bottom) * height)
 }
 
 /// Appends where each character the index holds for `span` ends, and says

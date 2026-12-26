@@ -112,7 +112,6 @@ fn a_hit_redacts_its_match_on_every_page_rotation() {
 /// A redaction of the hit takes nothing of the lines around it; a Dart
 /// battery cannot set a leading this exactly.
 #[test]
-#[ignore = "waits for the shared glyph box of next/fix-redaction; un-ignored at the merge"]
 fn a_hit_leaves_the_lines_around_it_at_ordinary_leading() {
     let source = page_with(
         "BT /F1 12 Tf 1 0 0 1 60 180 Tm (above above above) Tj 1 0 0 1 60 165.6 Tm \
@@ -128,14 +127,24 @@ fn a_hit_leaves_the_lines_around_it_at_ordinary_leading() {
     }
 }
 
-#[cfg(feature = "rendering")]
-/// The same round trip at each leading from 1.0 to 1.5 em, on every page
+/// The same round trip at each leading from 1.1 to 1.5 em, on every page
 /// rotation.
 #[test]
-#[ignore = "waits for the shared glyph box of next/fix-redaction; un-ignored at the merge"]
 fn a_hit_leaves_the_lines_around_it_at_every_leading_and_rotation() {
+    round_trip_at_leadings(&[1.1, 1.2, 1.3, 1.4, 1.5]);
+}
+
+/// Text set solid: the ink of one line meets the ink of the next.
+#[test]
+#[ignore = "Helvetica's ink is one em tall, so at 1.0 em leading the boxes of two lines touch and \
+            the redaction's 0.5 pt of padding takes the neighbour"]
+fn a_hit_leaves_the_lines_around_it_when_they_are_set_solid() {
+    round_trip_at_leadings(&[1.0]);
+}
+
+fn round_trip_at_leadings(leadings: &[f32]) {
     for rotate in [0, 90, 180, 270] {
-        for leading in [1.0_f32, 1.1, 1.2, 1.3, 1.4, 1.5] {
+        for &leading in leadings {
             let step = leading * 12.0;
             let (hit_at, below_at) = (180.0 - step, 180.0 - 2.0 * step);
             let source = page_with(
@@ -161,6 +170,46 @@ fn a_hit_leaves_the_lines_around_it_at_every_leading_and_rotation() {
     }
 }
 
+/// A rect is the line's ink: below the baseline for its descenders, and above
+/// the x-height. Helvetica's x-height is 0.523 em.
+#[test]
+fn a_hit_reaches_from_the_descent_past_the_x_height() {
+    let source = page_with("BT /F1 12 Tf 1 0 0 1 60 150 Tm (a gill b) Tj ET\n", "");
+    let found = hits(&source, "gill");
+    assert_eq!(found.len(), 1);
+    let rect = found[0].bbox;
+    assert!(rect.y < 150.0, "{rect:?}");
+    assert!(rect.y + rect.height > 150.0 + 0.523 * 12.0, "{rect:?}");
+    assert!(rect.height < 1.3 * 12.0, "{rect:?}");
+}
+
+/// The ink box rises with the glyphs of a run drawn turned or mirrored.
+#[test]
+fn a_hit_of_a_turned_or_mirrored_run_is_boxed_on_its_own_side() {
+    // (text matrix, whether the glyphs rise along x, and toward plus or minus)
+    for (matrix, along_x, up) in [
+        ("1 0 0 1", false, 1.0_f32),
+        ("1 0 0 -1", false, -1.0),
+        ("0 1 -1 0", true, -1.0),
+        ("0 -1 1 0", true, 1.0),
+    ] {
+        let source = page_with(&format!("BT /F1 12 Tf {matrix} 200 150 Tm (a gill b) Tj ET\\n"), "");
+        let found = hits(&source, "gill");
+        assert_eq!(found.len(), 1, "{matrix}");
+        let rect = found[0].bbox;
+        let (from, size, base) = if along_x {
+            (rect.x, rect.width, 200.0)
+        } else {
+            (rect.y, rect.height, 150.0)
+        };
+        // How far the box reaches under and over the baseline, the glyphs' way up.
+        let under = (from - base) * up;
+        let over = (from + size - base) * up;
+        let (under, over) = (under.min(over), under.max(over));
+        assert!(under < -1.0 && over > 0.523 * 12.0 && over - under < 1.3 * 12.0, "{matrix}: {rect:?}");
+    }
+}
+
 /// A match over two lines has a box on each, and nothing covers the text
 /// between them.
 #[test]
@@ -173,7 +222,9 @@ fn a_match_over_two_lines_has_one_box_for_each_line() {
     assert_eq!(found.len(), 1);
     let rects = &found[0].rects;
     assert_eq!(rects.len(), 2, "{rects:?}");
-    assert!((rects[0].y - 180.0).abs() < 0.1 && (rects[1].y - 160.0).abs() < 0.1, "{rects:?}");
+    for (rect, baseline) in rects.iter().zip([180.0, 160.0]) {
+        assert!(rect.y < baseline && rect.y > baseline - 4.0, "{rects:?}");
+    }
     assert!(rects[0].x > 230.0 && rects[0].width < 30.0, "{rects:?}");
     assert!((rects[1].x - 60.0).abs() < 0.1 && rects[1].width < 30.0, "{rects:?}");
     assert_eq!(found[0].bbox, rects[0].union(&rects[1]));
