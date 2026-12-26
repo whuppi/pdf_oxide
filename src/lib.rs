@@ -132,6 +132,10 @@ core::arch::global_asm!(
 // Error handling
 pub mod error;
 
+// ── pdf_manipulator patch: cancellation probe for engine loops ──
+pub mod cancel;
+// ── end pdf_manipulator patch ──
+
 // General-purpose caching utilities
 pub(crate) mod cache;
 
