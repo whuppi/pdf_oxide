@@ -222,6 +222,10 @@ pub fn install(env: FontEnv) {
     crate::host::caches::with(|e| e.set_font_env(Arc::new(env)));
 }
 
+/// The bytes of one face, shared by whoever reads them.
+#[cfg(feature = "rendering")]
+pub(crate) type FaceBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
+
 // ── The face database an env draws from ──
 
 #[cfg(feature = "system-fonts")]
@@ -340,6 +344,15 @@ mod database {
             .map(|e| e.id)
     }
 
+    // ── pdf_manipulator patch: an env takes its parsed faces with it ──
+    #[cfg(feature = "rendering")]
+    impl Drop for FontDb {
+        fn drop(&mut self) {
+            crate::rendering::forget_faces(self.serial);
+        }
+    }
+    // ── end pdf_manipulator patch ──
+
     impl FontDb {
         fn build(env: &FontEnv) -> Self {
             static SERIAL: AtomicU64 = AtomicU64::new(1);
@@ -451,17 +464,24 @@ mod database {
             self.bundled.get(&id).copied()
         }
 
-        /// The first fallback face the database holds that has a glyph for `c`.
-        pub(crate) fn fallback_with_glyph(&self, c: char) -> Option<fontdb::ID> {
-            self.fallbacks.iter().copied().find(|id| {
-                self.db
-                    .with_face_data(*id, |data, index| {
-                        ttf_parser::Face::parse(data, index)
-                            .map(|face| face.glyph_index(c).is_some())
-                            .unwrap_or(false)
-                    })
-                    .unwrap_or(false)
-            })
+        /// The bytes of face `id`, shared with the database and never copied,
+        /// with the face's index in them.
+        #[cfg(feature = "rendering")]
+        pub(crate) fn face_bytes(&self, id: fontdb::ID) -> Option<(super::FaceBytes, u32)> {
+            let face = self.db.face(id)?;
+            let data = match &face.source {
+                fontdb::Source::Binary(data) => std::sync::Arc::clone(data),
+                #[allow(unreachable_patterns)]
+                _ => return None,
+            };
+            // A bundled face that could not be decoded has no bytes.
+            (!data.as_ref().as_ref().is_empty()).then_some((data, face.index))
+        }
+
+        /// The caller's fallback faces, in the order listed.
+        #[cfg(feature = "rendering")]
+        pub(crate) fn fallbacks(&self) -> &[fontdb::ID] {
+            &self.fallbacks
         }
     }
 

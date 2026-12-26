@@ -6,7 +6,8 @@
 //! width tables, so a cache of fonts is bounded by the bytes its fonts take
 //! and never by how many there are: [`ByteCache`] evicts the oldest entries
 //! until a new one fits, and an entry larger than the whole budget is not
-//! kept. [`font_bytes`] is the charge of one font.
+//! kept, except by the caches of a document's parsed fonts
+//! ([`ByteCache::keeping_two`]). [`font_bytes`] is the charge of one font.
 
 use crate::fonts::{Encoding, FontInfo};
 use std::collections::{HashMap, VecDeque};
@@ -16,7 +17,11 @@ use std::sync::Arc;
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
 
-/// What each of a document's font caches may hold.
+/// What each of a document's font caches may hold, or the two fonts it used
+/// last where they take more: a cache that refused a font over its budget
+/// would parse it again each time the page selects it, and a CJK font is
+/// often over it. The charge ([`font_bytes`]) is an estimate that may
+/// overstate what a font holds, so this is not a number to tune to one file.
 pub(crate) const DOCUMENT_FONT_BYTES: usize = MIB;
 
 /// What the process-wide font cache may hold by default.
@@ -25,22 +30,26 @@ pub(crate) const GLOBAL_FONT_BYTES: usize = 2 * MIB;
 /// What the process-wide ToUnicode CMap cache may hold.
 pub(crate) const CMAP_CACHE_BYTES: usize = MIB;
 
-/// What the process-wide cache of the machine's font files may hold (the
-/// renderer's `FONT_BYTES_CACHE`), and what its cache of faces parsed from
-/// them may be charged. One render of any PDF committed in the tree needed at
-/// most 6.9 MiB of them (three fonts of 3.7 MiB at most), so 8 MiB holds a
-/// whole document's fonts and about two of the largest. A font above the
-/// budget (a CJK face of 10 to 20 MiB) is read again for each use, except the
-/// CJK fallback, which the renderer keeps for the process.
+/// What the font programs of one PDF/A conversion's font models may take; a
+/// model above it is built again each time its font is selected.
 pub(crate) const MACHINE_FONT_BYTES: usize = 8 * MIB;
 
-/// See [`MACHINE_FONT_BYTES`]; a face is charged its font program again,
-/// though the two caches share one allocation.
-pub(crate) const MACHINE_FACE_BYTES: usize = 8 * MIB;
-
-/// The fonts a page's text extraction loads when it starts, and the fonts it
-/// keeps resident beside them while it reads the rest by name.
+/// The fonts a page's text extraction loads when it starts; the rest are read
+/// when the page's content selects them.
 pub(crate) const PAGE_FONT_BYTES: usize = 512 * KIB;
+
+/// The large fonts a page's extraction holds until it ends, every read of the
+/// page sharing them, so a page that goes back and forth between large fonts
+/// reads each once. It holds eight fonts of 1 MiB, a CJK page's faces, and is
+/// half of the 16 MiB an operation is said to hold at most. Nothing is dropped
+/// for a new one: past it a font is read through the document's caches again at
+/// each use, which a page of twenty such fonts does (981 reads for 25 uses
+/// each), a stated limit.
+pub(crate) const PAGE_HELD_FONT_BYTES: usize = 8 * MIB;
+
+/// The least a font's charge is for the page to hold it: reading a smaller font
+/// again is cheap, and a page of thousands of them must not keep them.
+pub(crate) const PAGE_HELD_FONT_MIN: usize = 128 * KIB;
 
 /// The tables a font fills on first use (byte to character, byte to width)
 /// and the memo of a composite font's lookups, none of which exist when the
@@ -94,6 +103,11 @@ pub(crate) const PAGE_CHARS_BYTES: usize = 256 * KIB;
 pub(crate) const PAGE_OBJECT_BYTES: usize = 256 * KIB;
 pub(crate) const FORM_SPANS_BYTES: usize = 256 * KIB;
 pub(crate) const FORM_IMAGES_BYTES: usize = 256 * KIB;
+
+/// The images of forms over [`FORM_IMAGES_BYTES`] that one page's extraction
+/// holds until it ends, so a form the page draws again is read once. A form
+/// whose images do not fit beside those held is read at each draw.
+pub(crate) const PAGE_HELD_FORM_BYTES: usize = 8 * MIB;
 
 /// What a document's search index may hold: the text of each page searched
 /// and the box of each of its runs.
@@ -202,15 +216,25 @@ pub(crate) struct ByteCache<K: Eq + Hash + Copy, V> {
     bytes: usize,
     budget: usize,
     lru: bool,
+    /// Whether the newest entry is admitted whatever its size and the one
+    /// before it is never evicted to fit it.
+    keeps_two: bool,
 }
 
 impl<K: Eq + Hash + Copy, V> ByteCache<K, V> {
     pub(crate) fn fifo(budget: usize) -> Self {
-        Self { entries: HashMap::new(), order: VecDeque::new(), bytes: 0, budget, lru: false }
+        let (entries, order) = (HashMap::new(), VecDeque::new());
+        Self { entries, order, bytes: 0, budget, lru: false, keeps_two: false }
     }
 
     pub(crate) fn lru(budget: usize) -> Self {
         Self { lru: true, ..Self::fifo(budget) }
+    }
+
+    /// An LRU that always holds the two entries used last, whatever their
+    /// size: what it holds is at most its budget, or those two.
+    pub(crate) fn keeping_two(budget: usize) -> Self {
+        Self { keeps_two: true, ..Self::lru(budget) }
     }
 
     /// The entry for `key`, made the newest when the cache is an LRU.
@@ -222,6 +246,18 @@ impl<K: Eq + Hash + Copy, V> ByteCache<K, V> {
         self.entries.get(key).map(|(value, _)| value)
     }
 
+    /// Keeps `value` only where it fits beside what is held: nothing is
+    /// evicted for it.
+    pub(crate) fn put_if_room(&mut self, key: K, value: V)
+    where
+        V: Charge,
+    {
+        let bytes = value.charge();
+        if self.bytes + bytes <= self.budget {
+            self.insert_charged(key, value, bytes);
+        }
+    }
+
     /// The entry for `key`, with no effect on the order.
     pub(crate) fn peek(&self, key: &K) -> Option<&V> {
         self.entries.get(key).map(|(value, _)| value)
@@ -229,13 +265,13 @@ impl<K: Eq + Hash + Copy, V> ByteCache<K, V> {
 
     /// Keeps `value`, charged `bytes`, in place of any entry under `key`,
     /// evicting the oldest entries until it fits. A value larger than the
-    /// budget is not kept.
+    /// budget is not kept, except by [`Self::keeping_two`].
     pub(crate) fn insert_charged(&mut self, key: K, value: V, bytes: usize) {
         self.remove(&key);
-        if bytes > self.budget {
+        if bytes > self.budget && !self.keeps_two {
             return;
         }
-        self.evict_to(self.budget - bytes);
+        self.evict_to(self.budget.saturating_sub(bytes));
         self.bytes += bytes;
         self.order.push_back(key);
         self.entries.insert(key, (value, bytes));
@@ -248,8 +284,12 @@ impl<K: Eq + Hash + Copy, V> ByteCache<K, V> {
         }
     }
 
+    /// Evicts the oldest entries until at most `limit` bytes are held. A
+    /// cache keeping two stops at the newest it has, which the entry about to
+    /// be added joins.
     fn evict_to(&mut self, limit: usize) {
-        while self.bytes > limit {
+        let held_back = usize::from(self.keeps_two);
+        while self.bytes > limit && self.order.len() > held_back {
             let Some(oldest) = self.order.pop_front() else { break };
             if let Some((_, bytes)) = self.entries.remove(&oldest) {
                 self.bytes -= bytes;

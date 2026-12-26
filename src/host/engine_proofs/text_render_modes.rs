@@ -74,7 +74,7 @@ impl ttf_parser::OutlineBuilder for Ops {
 fn outline() -> String {
     let (data, index) = TextRasterizer::unembedded_face("Helvetica")
         .expect("the rasteriser has a face for an unembedded Helvetica; without one it draws nothing");
-    let face = ttf_parser::Face::parse(&data, index).expect("face parses");
+    let face = ttf_parser::Face::parse((*data).as_ref(), index).expect("face parses");
     let glyph = face.glyph_index('H').expect("face has an H");
     let mut ops = Ops { text: String::new(), scale: SIZE / face.units_per_em() as f32, at: (0.0, 0.0) };
     face.outline_glyph(glyph, &mut ops).expect("H has an outline");

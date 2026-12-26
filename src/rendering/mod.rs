@@ -49,6 +49,9 @@ pub(crate) mod separation_renderer;
 /// (`CmykSidecar`) remain `pub(crate)`.
 pub mod sidecar;
 mod text_rasterizer;
+// ── pdf_manipulator patch: an env takes its parsed faces with it ──
+pub(crate) use text_rasterizer::forget_faces;
+// ── end pdf_manipulator patch ──
 // ── pdf_manipulator patch: the text-mode oracle reads the rasteriser's face ──
 #[cfg(test)]
 pub(crate) use text_rasterizer::TextRasterizer;

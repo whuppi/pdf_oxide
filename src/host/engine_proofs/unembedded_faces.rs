@@ -18,7 +18,7 @@ fn face_of(rasterizer: &TextRasterizer, name: &str) -> &'static str {
     let (face, _) = rasterizer
         .face_for(name)
         .unwrap_or_else(|| panic!("{name}: no face"));
-    let digest: String = Sha256::digest(&*face)
+    let digest: String = Sha256::digest((*face).as_ref())
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
@@ -103,7 +103,7 @@ fn a_face_is_decoded_once_and_only_when_drawn_with() {
         let (first, _) = rasterizer.face_for("Helvetica").expect("a face");
         let (again, _) = TextRasterizer::new().face_for("Helvetica").expect("a face");
         assert_eq!(decodes_by_this_thread(), 1);
-        assert!(Arc::ptr_eq(&first, &again), "the face is held once");
-        assert!(Arc::ptr_eq(&first, &shared(0).expect("a face")), "a copy of the face is held");
+        assert!(std::ptr::eq((*first).as_ref(), (*again).as_ref()), "the face is held once");
+        assert!(std::ptr::eq((*first).as_ref(), shared(0).expect("a face").as_slice()), "a copy of the face is held");
     });
 }

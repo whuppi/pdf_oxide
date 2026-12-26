@@ -211,3 +211,7 @@ mod zapf_dingbats;
 mod editor_redact_overlay;
 mod word_offsets;
 mod rotated_lines;
+mod font_reparse;
+mod form_images_reread;
+#[cfg(feature = "rendering")]
+mod caller_face_reads;

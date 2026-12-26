@@ -175,6 +175,30 @@ const RUNNING_ARTIFACT_BAND_FRACTION: f32 = 0.12;
 const ARTIFACT_POS_TOL_X: f32 = 40.0;
 const ARTIFACT_POS_TOL_Y: f32 = 24.0;
 
+// ── pdf_manipulator patch: one hold of large fonts for a page, shared by every read of it ──
+/// Ends a page's hold of its large fonts when the extraction that took it does.
+struct PageHold<'a> {
+    document: &'a PdfDocument,
+    thread: std::thread::ThreadId,
+    page_index: usize,
+}
+
+impl Drop for PageHold<'_> {
+    fn drop(&mut self) {
+        let mut holds = self.document.page_holds.lock_or_recover();
+        if let Some(at) = holds.iter().rposition(|(of, page, _)| (*of, *page) == (self.thread, self.page_index)) {
+            holds.remove(at);
+        }
+    }
+}
+// ── end pdf_manipulator patch ──
+
+// ── pdf_manipulator patch: the large forms one page's image walk holds ──
+/// The images of the forms over the document's budget that the page being read
+/// has drawn, dropped with the walk.
+type PageForms = crate::host::font_budget::ByteCache<ObjectRef, Vec<crate::extractors::PdfImage>>;
+// ── end pdf_manipulator patch ──
+
 // Re-export BoundedEntryCache from cache module for local use and backward compatibility
 pub(crate) use crate::cache::BoundedEntryCache;
 // ── pdf_manipulator patch: the font caches are bounded by bytes ──
@@ -582,7 +606,16 @@ pub struct PdfDocument {
     /// `FontInfo::from_dict()` when a structurally identical font was already parsed.
     /// Bounded at `DOCUMENT_FONT_BYTES`.
     font_identity_cache: Mutex<ByteCache<u64, Arc<crate::fonts::FontInfo>>>,
+    /// The font parses a proof counts.
+    #[cfg(test)]
+    font_parses: std::sync::atomic::AtomicUsize,
+    /// The form image reads a proof counts.
+    #[cfg(test)]
+    form_image_reads: std::sync::atomic::AtomicUsize,
     // ── end pdf_manipulator patch ──
+    /// The hold of large fonts of each page an extraction has in progress, by
+    /// the thread reading it.
+    page_holds: Mutex<Vec<(std::thread::ThreadId, usize, crate::extractors::text::PageFonts)>>,
     /// Per-object `font_identity_hash_cheap`, memoized. An object's content is
     /// fixed within a document, so the Layer-4 cache guard (#408) need not
     /// re-load and re-hash each font's `/Widths` on every page.
@@ -1288,6 +1321,13 @@ impl PdfDocument {
             font_fingerprint_cache,
             font_name_set_cache,
             font_identity_cache,
+            // Empty outside an extraction.
+            page_holds: _,
+            // Counts the proofs read, not caches.
+            #[cfg(test)]
+            font_parses: _,
+            #[cfg(test)]
+            form_image_reads: _,
             font_id_hash_cache,
             structure_tree_cache,
             structure_page_cache,
@@ -1564,12 +1604,17 @@ impl PdfDocument {
             xref_repaired: xref_reconstructed,
             // ── end pdf_manipulator patch ──
             // ── pdf_manipulator patch: the font caches are bounded by the bytes their fonts take ──
-            font_cache: Mutex::new(ByteCache::lru(DOCUMENT_FONT_BYTES)),
+            font_cache: Mutex::new(ByteCache::keeping_two(DOCUMENT_FONT_BYTES)),
             font_set_cache: Mutex::new(ByteCache::lru(DOCUMENT_FONT_BYTES)),
             font_fingerprint_cache: Mutex::new(ByteCache::lru(DOCUMENT_FONT_BYTES)),
             font_name_set_cache: Mutex::new(ByteCache::lru(DOCUMENT_FONT_BYTES)),
-            font_identity_cache: Mutex::new(ByteCache::lru(DOCUMENT_FONT_BYTES)),
+            font_identity_cache: Mutex::new(ByteCache::keeping_two(DOCUMENT_FONT_BYTES)),
+            #[cfg(test)]
+            font_parses: Default::default(),
+            #[cfg(test)]
+            form_image_reads: Default::default(),
             // ── end pdf_manipulator patch ──
+            page_holds: Mutex::new(Vec::new()),
             font_id_hash_cache: Mutex::new(HashMap::new()),
             structure_tree_cache: Mutex::new(None),
             structure_page_cache: Mutex::new(None),
@@ -4613,6 +4658,23 @@ impl PdfDocument {
     #[cfg(test)]
     pub(crate) fn object_is_cached(&self, r: ObjectRef) -> bool {
         self.object_cache.lock_or_recover().get(&r).is_some()
+    }
+
+    /// How many times a Form XObject of this document was read for its images.
+    #[cfg(test)]
+    pub(crate) fn form_image_reads(&self) -> usize {
+        self.form_image_reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many fonts of this document have been parsed.
+    #[cfg(test)]
+    pub(crate) fn font_parses(&self) -> usize {
+        self.font_parses.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count_font_parse(&self) {
+        self.font_parses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The bytes the object cache charges for what it holds.
@@ -13789,6 +13851,7 @@ impl PdfDocument {
         if let Some(cached) = self.page_spans_cache.lock_or_recover().get(&page_index) {
             return Ok(std::sync::Arc::clone(cached));
         }
+        let _hold = self.hold_page_fonts(page_index);
         let spans = self.extract_spans_impl(
             page_index,
             crate::extractors::TextExtractionConfig::default(),
@@ -13881,6 +13944,7 @@ impl PdfDocument {
         excluded_layers: HashSet<String>,
         excluded_inks: HashSet<String>,
     ) -> Result<Vec<crate::layout::TextSpan>> {
+        let _hold = self.hold_page_fonts(page_index);
         let spans = self.extract_spans_raw_filtered(page_index, excluded_layers, excluded_inks)?;
         // ── pdf_manipulator patch: no cancel on this path ──
         self.postprocess_spans(page_index, spans, &crate::cancel::CancelCheck::none())
@@ -18602,6 +18666,9 @@ impl PdfDocument {
         // by default; Form XObject Do invocations push their own scope
         // on top of the stack inside the extractor.
         extractor.set_page_index(page_index as u32);
+        // ── pdf_manipulator patch: the page's reads share one hold of its large fonts ──
+        extractor.set_page_fonts(self.page_fonts(page_index));
+        // ── end pdf_manipulator patch ──
         if !excluded_layers.is_empty() {
             extractor.set_excluded_layers(excluded_layers);
         }
@@ -19758,6 +19825,8 @@ impl PdfDocument {
         // would make the wrong call on any document whose pages differ in size.
         // Harmless before this change only because the clip never ran here.
         extractor.set_page_index(page_index as u32);
+        // The page's reads share one hold of its large fonts.
+        extractor.set_page_fonts(self.page_fonts(page_index));
         if !excluded_layers.is_empty() {
             extractor.set_excluded_layers(excluded_layers);
         }
@@ -22906,6 +22975,27 @@ impl PdfDocument {
         }
     }
 
+    /// The hold of page `page_index`'s large fonts: the one in progress on
+    /// this thread, or one of its own.
+    fn page_fonts(&self, page_index: usize) -> crate::extractors::text::PageFonts {
+        let thread = std::thread::current().id();
+        self.page_holds
+            .lock_or_recover()
+            .iter()
+            .find(|(of, page, _)| (*of, *page) == (thread, page_index))
+            .map(|(_, _, fonts)| fonts.clone())
+            .unwrap_or_default()
+    }
+
+    /// Makes every read of page `page_index` on this thread share one hold of
+    /// its large fonts, until the guard goes.
+    fn hold_page_fonts(&self, page_index: usize) -> PageHold<'_> {
+        let thread = std::thread::current().id();
+        let fonts = self.page_fonts(page_index);
+        self.page_holds.lock_or_recover().push((thread, page_index, fonts));
+        PageHold { document: self, thread, page_index }
+    }
+
     /// The font a page's resources name `name` and left unread, read now.
     pub(crate) fn deferred_font(
         &self,
@@ -23105,10 +23195,12 @@ impl PdfDocument {
                             extractor.defer_font((*name).clone(), font_ref);
                             continue;
                         }
-                        match self.font_for_ref(name, font_ref)? {
+                        let held = extractor.page_fonts().get(font_ref).map(|font| (font, true));
+                        match held.map_or_else(|| self.font_for_ref(name, font_ref), |held| Ok(Some(held)))? {
                             Some((font, from_cache)) => {
                                 all_from_cache &= from_cache;
                                 loaded_bytes += font_bytes(&font);
+                                extractor.page_fonts().keep(font_ref, &font);
                                 extractor.add_font_shared((*name).clone(), font);
                             },
                             None => all_from_cache = false,
@@ -25972,6 +26064,9 @@ impl PdfDocument {
         // This must persist across all Do operator calls to detect circular references
         // (e.g., Form X0 references X1 which references X0).
         let mut xobject_stack = Vec::new();
+        // ── pdf_manipulator patch: the large forms this page has drawn, held until it ends ──
+        let mut held = PageForms::fifo(crate::host::font_budget::PAGE_HELD_FORM_BYTES);
+        // ── end pdf_manipulator patch ──
 
         // Pre-resolve XObject dictionary once (avoids re-resolving per Do operator)
         let xobject_dict = if let Some(ref res) = resources {
@@ -26034,6 +26129,7 @@ impl PdfDocument {
                             resources.as_ref(),
                             current_ctm,
                             &mut xobject_stack,
+                            &mut held,
                             filter,
                         ) {
                             images.append(&mut xobj_images);
@@ -26070,6 +26166,7 @@ impl PdfDocument {
         resources: Option<&Object>,
         ctm: crate::content::Matrix,
         xobject_stack: &mut Vec<ObjectRef>,
+        held: &mut PageForms,
         filter: &ImageExtractFilter,
     ) -> Result<Vec<crate::extractors::PdfImage>> {
         use crate::extractors::extract_image_from_xobject;
@@ -26203,6 +26300,7 @@ impl PdfDocument {
                         parent_res,
                         ctm,
                         xobject_stack,
+                        held,
                         filter,
                     ) {
                         images.append(&mut form_images);
@@ -26227,6 +26325,7 @@ impl PdfDocument {
         parent_resources: &Object,
         parent_ctm: crate::content::Matrix,
         xobject_stack: &mut Vec<ObjectRef>,
+        held: &mut PageForms,
         filter: &ImageExtractFilter,
     ) -> Result<Vec<crate::extractors::PdfImage>> {
         use crate::content::Operator;
@@ -26239,11 +26338,10 @@ impl PdfDocument {
         // Check image result cache — images stored with Form's own Matrix only.
         // Scope the borrow to ensure it's dropped before potential recursion.
         {
-            if let Some(cached_images) = self
-                .form_xobject_images_cache
-                .lock_or_recover()
-                .get(&xobject_ref)
-            {
+            let mut shared = self.form_xobject_images_cache.lock_or_recover();
+            // ── pdf_manipulator patch: a large form the page drew before is held by the page ──
+            if let Some(cached_images) = shared.get(&xobject_ref).or_else(|| held.peek(&xobject_ref)) {
+            // ── end pdf_manipulator patch ──
                 let images = cached_images
                     .iter()
                     .map(|img| {
@@ -26258,6 +26356,10 @@ impl PdfDocument {
             }
         }
 
+        // ── pdf_manipulator patch: the form image reads a proof counts ──
+        #[cfg(test)]
+        self.form_image_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // ── end pdf_manipulator patch ──
         xobject_stack.push(xobject_ref);
 
         let xobj_dict = xobject.as_dict().ok_or_else(|| Error::ParseError {
@@ -26356,6 +26458,7 @@ impl PdfDocument {
                             Some(&form_resources),
                             current_ctm,
                             xobject_stack,
+                            held,
                             filter,
                         ) {
                             raw_images.append(&mut xobj_images);
@@ -26380,11 +26483,13 @@ impl PdfDocument {
         xobject_stack.pop();
 
         // Cache the raw images (with Form's own Matrix applied, but no parent CTM)
-        self.form_xobject_images_cache
-            .lock_or_recover()
-            // ── pdf_manipulator patch: the cache is bounded by bytes, so the entry is charged ──
-            .put(xobject_ref, raw_images.clone());
-            // ── end pdf_manipulator patch ──
+        // ── pdf_manipulator patch: the document keeps a form within its budget; a larger one is the page's ──
+        if crate::host::font_budget::Charge::charge(&raw_images) <= FORM_IMAGES_BYTES {
+            self.form_xobject_images_cache.lock_or_recover().put(xobject_ref, raw_images.clone());
+        } else {
+            held.put_if_room(xobject_ref, raw_images.clone());
+        }
+        // ── end pdf_manipulator patch ──
 
         // Apply parent_ctm to produce final images for this call
         let images = raw_images
