@@ -920,6 +920,9 @@ const ELEMENT_STRINGS: [&str; 5] = ["ActualText", "Alt", "E", "T", "AF"];
 /// The entries of an attribute object that hold text of the element.
 const ATTRIBUTE_STRINGS: [&str; 2] = ["Summary", "Desc"];
 
+/// How deep elements written inside each other are read.
+const MAX_INLINE_ELEMENTS: usize = 64;
+
 /// The marked content of a page: its `/MCID`s belong to the page's own content
 /// or to the form with that object id.
 type ContentKey = (u32, Option<u32>);
@@ -935,13 +938,29 @@ struct Owners {
 struct StructureStrip<'a> {
     source: &'a PdfDocument,
     root: &'a HashMap<String, Object>,
+    /// The root's own reference, when the catalog names it by one.
+    root_ref: Option<ObjectRef>,
     /// The page objects whose owners [`Self::owners`] lists.
     page_ids: HashSet<u32>,
     /// Read once, and only when the parent tree does not name an owner.
     owners: Option<Owners>,
     /// The elements stripped so far; those above each are too.
     visited: HashSet<u32>,
+    /// By element, what under it lost something: an element written inside it
+    /// stands between the two, and holds text of it too.
+    below: BTreeMap<u32, HashSet<Lost>>,
     out: HashMap<u32, Object>,
+}
+
+/// What an element owns that was removed or stripped.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Lost {
+    /// Marked content of a page, or of the form with the second id.
+    Content(ContentKey, u32),
+    /// An annotation, by object id.
+    Annotation(u32),
+    /// An element that is an object of its own.
+    Element(u32),
 }
 
 impl StructureStrip<'_> {
@@ -978,7 +997,7 @@ impl StructureStrip<'_> {
                 None => self.owners()?.content.get(&key).and_then(|c| c.get(mcid)).copied(),
             };
             if let Some(owner) = owner {
-                self.upward(owner)?;
+                self.upward(owner, Some(Lost::Content(key, *mcid)))?;
             }
         }
         Ok(())
@@ -996,15 +1015,17 @@ impl StructureStrip<'_> {
             (None, None) => None,
         };
         match owner {
-            Some(owner) => self.upward(owner),
+            Some(owner) => self.upward(owner, annotation.id.map(Lost::Annotation)),
             None => Ok(()),
         }
     }
 
-    /// Strips `element` and every element above it.
-    fn upward(&mut self, element: ObjectRef) -> Result<()> {
+    /// Strips `element`, which owns `lost`, and every element above it.
+    fn upward(&mut self, element: ObjectRef, mut lost: Option<Lost>) -> Result<()> {
         let mut at = Some(element);
         while let Some(reference) = at {
+            self.below.entry(reference.id).or_default().extend(lost);
+            lost = Some(Lost::Element(reference.id));
             if !self.visited.insert(reference.id) {
                 return Ok(());
             }
@@ -1015,22 +1036,136 @@ impl StructureStrip<'_> {
             }
             at = fields.get("P").and_then(Object::as_reference);
             let mut fields = fields.clone();
-            let before = fields.len();
-            for key in ELEMENT_STRINGS {
-                fields.remove(key);
-            }
-            let mut changed = fields.len() != before;
-            if let Some(attributes) = fields.get("A").cloned() {
-                if let Some(attributes) = attributes_without(self.source, &attributes, 0)? {
-                    fields.insert("A".to_string(), attributes);
-                    changed = true;
-                }
-            }
-            if changed {
+            if element_without(self.source, &mut fields)? {
                 self.out.insert(reference.id, Object::Dictionary(fields));
             }
         }
         Ok(())
+    }
+
+    /// Strips the elements written inside the ones [`Self::upward`] met, on the
+    /// way down to what each of those lost, and returns every stripped object.
+    fn finish(mut self) -> Result<HashMap<u32, Object>> {
+        for (id, lost) in std::mem::take(&mut self.below) {
+            crate::cancel::poll()?;
+            let Object::Dictionary(mut element) = self.read(id)? else { continue };
+            let Some(kids) = element.get("K").cloned() else { continue };
+            let page = element.get("Pg").and_then(Object::as_reference).map(|page| page.id);
+            if let (Some(kids), _) = self.kids_without(&kids, page, &lost, 0)? {
+                element.insert("K".to_string(), kids);
+                self.out.insert(id, Object::Dictionary(element));
+            }
+        }
+        Ok(self.out)
+    }
+
+    /// The object `id`, as stripped so far.
+    fn read(&self, id: u32) -> Result<Object> {
+        match self.out.get(&id) {
+            Some(object) => Ok(object.clone()),
+            None => self.source.load_object(ObjectRef::new(id, 0)),
+        }
+    }
+
+    /// `kids`, the `/K` of an element or a part of it, with the elements
+    /// written inside it that stand above one of `lost` stripped, `None` when
+    /// nothing changes there; and whether one of `lost` is under it. A list
+    /// that is an object is rewritten as that object.
+    fn kids_without(
+        &mut self,
+        kids: &Object,
+        page: Option<u32>,
+        lost: &HashSet<Lost>,
+        depth: usize,
+    ) -> Result<(Option<Object>, bool)> {
+        if depth > MAX_INLINE_ELEMENTS {
+            return Err(Error::Unsupported(
+                "the structure tree nests elements deeper than can be read; refusing to leave \
+                 the text they hold of what is redacted"
+                    .to_string(),
+            ));
+        }
+        let owned = |page: Option<u32>, form: Option<u32>, mcid: i64| {
+            u32::try_from(mcid).is_ok_and(|mcid| match page {
+                Some(page) => lost.contains(&Lost::Content((page, form), mcid)),
+                None => lost.iter().any(|lost| {
+                    matches!(lost, Lost::Content((_, within), at) if *at == mcid && *within == form)
+                }),
+            })
+        };
+        match kids {
+            Object::Integer(mcid) => Ok((None, owned(page, None, *mcid))),
+            Object::Reference(r) => {
+                if lost.contains(&Lost::Element(r.id)) {
+                    return Ok((None, true));
+                }
+                match self.read(r.id)? {
+                    list @ Object::Array(_) => {
+                        let (without, under) = self.kids_without(&list, page, lost, depth + 1)?;
+                        if let Some(without) = without {
+                            self.out.insert(r.id, without);
+                        }
+                        Ok((None, under))
+                    },
+                    // An element that is an object is stripped as one.
+                    Object::Dictionary(dict)
+                        if !matches!(
+                            dict.get("Type").and_then(Object::as_name),
+                            Some("MCR" | "OBJR")
+                        ) =>
+                    {
+                        Ok((None, false))
+                    },
+                    Object::Dictionary(mark) => {
+                        self.kids_without(&Object::Dictionary(mark), page, lost, depth + 1)
+                    },
+                    _ => Ok((None, false)),
+                }
+            },
+            Object::Array(items) => {
+                let mut items = items.clone();
+                let (mut changed, mut any) = (false, false);
+                for item in &mut items {
+                    crate::cancel::poll()?;
+                    let (without, under) = self.kids_without(item, page, lost, depth + 1)?;
+                    any |= under;
+                    if let Some(without) = without {
+                        *item = without;
+                        changed = true;
+                    }
+                }
+                Ok((changed.then_some(Object::Array(items)), any))
+            },
+            Object::Dictionary(dict) => {
+                let id = |key: &str| dict.get(key).and_then(Object::as_reference).map(|r| r.id);
+                let page = id("Pg").or(page);
+                match dict.get("Type").and_then(Object::as_name) {
+                    Some("MCR") => {
+                        let mcid = dict.get("MCID").and_then(Object::as_integer);
+                        Ok((None, mcid.is_some_and(|mcid| owned(page, id("Stm"), mcid))))
+                    },
+                    Some("OBJR") => Ok((
+                        None,
+                        id("Obj").is_some_and(|id| lost.contains(&Lost::Annotation(id))),
+                    )),
+                    _ => {
+                        let Some(kids) = dict.get("K") else { return Ok((None, false)) };
+                        let (without, under) = self.kids_without(kids, page, lost, depth + 1)?;
+                        if !under {
+                            return Ok((None, false));
+                        }
+                        let mut element = dict.clone();
+                        let mut changed = element_without(self.source, &mut element)?;
+                        if let Some(without) = without {
+                            element.insert("K".to_string(), without);
+                            changed = true;
+                        }
+                        Ok((changed.then_some(Object::Dictionary(element)), true))
+                    },
+                }
+            },
+            _ => Ok((None, false)),
+        }
     }
 
     /// Who owns the marks and annotations of the redacted pages, from a walk of
@@ -1047,7 +1182,7 @@ impl StructureStrip<'_> {
         let mut seen = HashSet::new();
         // Each kid, the element it hangs under and the page that element is on.
         let mut stack: Vec<(Object, Option<ObjectRef>, Option<u32>)> =
-            self.root.get("K").map(|kids| (kids.clone(), None, None)).into_iter().collect();
+            self.root.get("K").map(|kids| (kids.clone(), self.root_ref, None)).into_iter().collect();
         while let Some((kid, owner, page)) = stack.pop() {
             crate::cancel::poll()?;
             let reference = kid.as_reference();
@@ -1097,6 +1232,22 @@ impl StructureStrip<'_> {
     }
 }
 
+/// Takes the text out of the structure element `fields`; whether it held any.
+fn element_without(source: &PdfDocument, fields: &mut HashMap<String, Object>) -> Result<bool> {
+    let before = fields.len();
+    for key in ELEMENT_STRINGS {
+        fields.remove(key);
+    }
+    let mut changed = fields.len() != before;
+    if let Some(attributes) = fields.get("A").cloned() {
+        if let Some(attributes) = attributes_without(source, &attributes, 0)? {
+            fields.insert("A".to_string(), attributes);
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
 /// The attributes `value` without [`ATTRIBUTE_STRINGS`], or `None` when they
 /// hold none: a dictionary, a stream, or an array of them and their revisions.
 fn attributes_without(source: &PdfDocument, value: &Object, depth: usize) -> Result<Option<Object>> {
@@ -1131,6 +1282,7 @@ impl DocumentEditor {
         let Some(root) = catalog.as_dict().and_then(|c| c.get("StructTreeRoot")) else {
             return Ok(HashMap::new());
         };
+        let root_ref = root.as_reference();
         let root = self.source.resolve_object(root)?;
         let Some(root) = root.as_dict() else { return Ok(HashMap::new()) };
         let mut pages: Vec<usize> = self.redacted_pages.keys().copied().collect();
@@ -1143,9 +1295,11 @@ impl DocumentEditor {
         let mut strip = StructureStrip {
             source: &self.source,
             root,
+            root_ref,
             page_ids,
             owners: None,
             visited: HashSet::new(),
+            below: BTreeMap::new(),
             out: HashMap::new(),
         };
         for src in pages {
@@ -1159,7 +1313,7 @@ impl DocumentEditor {
                 strip.annotation(&annotation)?;
             }
         }
-        Ok(strip.out)
+        strip.finish()
     }
 
     fn strip_forms(

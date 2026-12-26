@@ -132,6 +132,80 @@ const STRINGS: &str = "/ActualText (SECRETACTUAL) /Alt (SECRETALT) /E (SECRETE) 
     /A << /O /Table /Summary (SECRETSUMMARY) >>";
 const SECRETS: [&str; 5] = ["SECRETACTUAL", "SECRETALT", "SECRETE", "SECRETT", "SECRETSUMMARY"];
 
+/// The strings of an element written inside its parent go when a mark below it
+/// goes: in the parent's `/K`, in a list that is an object, below another such
+/// element, above an element that is an object, and in the tree's root. Its
+/// neighbour outside the box keeps its own.
+#[test]
+fn an_element_written_inside_its_parent_loses_its_strings() {
+    let kid = format!("<< /S /Span /K 0 {STRINGS} >>");
+    let near = "<< /S /Span /K 1 /Alt (NEARALT) >>";
+    let element = |k: &str| obj(8, &format!("<< /Type /StructElem /S /P /P 7 0 R /Pg 3 0 R /K {k} >>"));
+    let root = |k: &str| obj(7, &format!("<< /Type /StructTreeRoot /K {k} >>"));
+    let marked = format!(
+        "<< /S /Span /K << /Type /MCR /Pg 3 0 R /MCID 0 >> {STRINGS} >>"
+    );
+    for (case, objects) in [
+        ("in the parent", vec![root("8 0 R"), element(&format!("[{kid} {near}]"))]),
+        ("alone", vec![root("8 0 R"), element(&format!("[<< /S /L /K {kid} /Alt (SECRETALT) >> {near}]"))]),
+        ("a marked content reference", vec![root("8 0 R"), element(&format!("[{marked} {near}]"))]),
+        (
+            "in a list object",
+            vec![root("8 0 R"), element("9 0 R"), obj(9, &format!("[{kid} {near}]"))],
+        ),
+        (
+            "above an element object",
+            vec![
+                root("8 0 R"),
+                element(&format!("[<< /S /Sect /K [10 0 R] {STRINGS} >> {near}]")),
+                obj(10, "<< /Type /StructElem /S /Span /P 8 0 R /Pg 3 0 R /K 0 >>"),
+            ],
+        ),
+        (
+            "in the root",
+            vec![root(&format!("[<< /S /P /Pg 3 0 R /K [{kid} {near}] /Alt (SECRETALT) >>]"))],
+        ),
+    ] {
+        let source = pages("/StructTreeRoot 7 0 R", "", &[(FONT, MARKED)], objects);
+        assert_left(case, &source, &[0], &SECRETS, &["NEARALT"]);
+    }
+    // The parent tree names the element that is an object.
+    let source = pages(
+        "/StructTreeRoot 7 0 R",
+        "",
+        &[(&format!("{FONT} /StructParents 0"), MARKED)],
+        vec![
+            obj(7, "<< /Type /StructTreeRoot /K 8 0 R /ParentTree << /Nums [0 [8 0 R 8 0 R]] >> >>"),
+            element(&format!("[{kid} {near}]")),
+        ],
+    );
+    assert_left("named by the parent tree", &source, &[0], &SECRETS, &["NEARALT"]);
+}
+
+/// An element written inside its parent that owns a dropped annotation loses
+/// its strings too.
+#[test]
+fn an_element_inside_its_parent_that_owns_a_dropped_annotation_loses_its_strings() {
+    let link = format!("<< /Type /Annot /Subtype /Link {UNDER} >>");
+    let source = pages(
+        "/StructTreeRoot 7 0 R",
+        "",
+        &[(&format!("{FONT} /Annots [9 0 R]"), TEXT)],
+        vec![
+            obj(7, "<< /Type /StructTreeRoot /K 8 0 R >>"),
+            obj(
+                8,
+                &format!(
+                    "<< /Type /StructElem /S /P /P 7 0 R /Pg 3 0 R \
+                     /K [<< /S /Link /K << /Type /OBJR /Obj 9 0 R >> {STRINGS} >>] >>"
+                ),
+            ),
+            obj(9, &link),
+        ],
+    );
+    assert_left("a dropped link", &source, &[0], &SECRETS, &[]);
+}
+
 /// Each page shows its own secret in its own marked content, whose list both
 /// pages hold.
 fn listed(at: usize) -> String {
