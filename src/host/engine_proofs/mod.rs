@@ -177,6 +177,8 @@ mod redact_beside_content;
 #[cfg(feature = "rendering")]
 mod redact_glyph_names;
 #[cfg(feature = "rendering")]
+mod redact_judged;
+#[cfg(feature = "rendering")]
 mod redact_leftovers;
 #[cfg(feature = "rendering")]
 mod sanitize_places;

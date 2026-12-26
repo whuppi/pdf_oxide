@@ -13,7 +13,8 @@ use crate::host::content::parts::decoded_reader;
 use crate::host::content::{Mode, Operators};
 use crate::host::state_fonts::number;
 use crate::object::Object;
-use crate::redaction::engine::{ShownFont, Type3Glyphs};
+use crate::redaction::engine::{ShownFont, Type3Glyphs, UnlistedWidth};
+use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
 
 /// How many operators of a glyph procedure are read to find its `d0` or `d1`,
@@ -35,18 +36,54 @@ pub(crate) fn shown_font(source: &PdfDocument, object: &Object, boxes: bool) -> 
             return None;
         }
     }
-    let missing_width = dict
-        .get("FontDescriptor")
-        .and_then(|descriptor| source.resolve_object(descriptor).ok())
-        .and_then(|descriptor| {
-            number(source, descriptor.as_dict()?.get("MissingWidth")?)
-        });
+    let unlisted = unlisted_width(source, dict, &info.base_font)?;
     let type3 = if info.subtype == "Type3" {
         Some(type3_glyphs(source, dict, &info, boxes)?)
     } else {
         None
     };
-    Some(ShownFont::new(info, missing_width, type3))
+    Some(ShownFont::new(info, unlisted, type3))
+}
+
+/// The fourteen fonts whose metrics every reader has.
+const STANDARD_FONTS: [&str; 14] = [
+    "Courier",
+    "Courier-Bold",
+    "Courier-Oblique",
+    "Courier-BoldOblique",
+    "Helvetica",
+    "Helvetica-Bold",
+    "Helvetica-Oblique",
+    "Helvetica-BoldOblique",
+    "Times-Roman",
+    "Times-Bold",
+    "Times-Italic",
+    "Times-BoldItalic",
+    "Symbol",
+    "ZapfDingbats",
+];
+
+/// Where the font `dict`, named `name`, says the width of a code it does not
+/// list. `None` when its descriptor cannot be read.
+fn unlisted_width(
+    source: &PdfDocument,
+    dict: &HashMap<String, Object>,
+    name: &str,
+) -> Option<UnlistedWidth> {
+    let descriptor = match dict.get("FontDescriptor") {
+        Some(descriptor) => source.resolve_object(descriptor).ok()?,
+        None => Object::Null,
+    };
+    let descriptor = descriptor.as_dict();
+    if let Some(width) = descriptor.and_then(|d| d.get("MissingWidth")) {
+        return Some(number(source, width).map_or(UnlistedWidth::Unknown, UnlistedWidth::Stated));
+    }
+    let embedded = descriptor.is_some_and(|d| {
+        ["FontFile", "FontFile2", "FontFile3"].iter().any(|key| d.contains_key(*key))
+    });
+    let standard =
+        !embedded && !dict.contains_key("Widths") && STANDARD_FONTS.contains(&name);
+    Some(if standard { UnlistedWidth::Standard } else { UnlistedWidth::Unknown })
 }
 
 fn numbers<const N: usize>(source: &PdfDocument, object: &Object) -> Option<[f32; N]> {

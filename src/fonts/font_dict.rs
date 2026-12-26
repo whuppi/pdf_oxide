@@ -3093,17 +3093,19 @@ impl FontInfo {
     /// `/Widths` or `/W`, the `/DW` of a CID font (1000 when it is left out),
     /// or the metrics of a standard font.
     pub(crate) fn stated_width(&self, char_code: u16) -> Option<f32> {
+        self.listed_width(char_code).or_else(|| self.get_standard_font_width(char_code))
+    }
+
+    /// The width the font's own dictionary lists for `char_code`: the entry of
+    /// `/Widths` or `/W`, or the `/DW` of a CID font. `None` for a code it
+    /// leaves out, whatever the font is named like.
+    pub(crate) fn listed_width(&self, char_code: u16) -> Option<f32> {
         if self.subtype == "Type0" {
             let listed = self.cid_widths.as_ref().and_then(|widths| widths.get(&char_code));
             return Some(listed.copied().unwrap_or(self.cid_default_width));
         }
-        if let Some(widths) = &self.widths {
-            let index = u32::from(char_code).checked_sub(self.first_char?);
-            if let Some(width) = index.and_then(|index| widths.get(index as usize)) {
-                return Some(*width);
-            }
-        }
-        self.get_standard_font_width(char_code)
+        let index = u32::from(char_code).checked_sub(self.first_char?)?;
+        self.widths.as_ref()?.get(index as usize).copied()
     }
     // ── end pdf_manipulator patch ──
 
