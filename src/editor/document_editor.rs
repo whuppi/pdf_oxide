@@ -12677,6 +12677,25 @@ impl DocumentEditor {
         Ok(annots + prog)
     }
 
+    /// The regions applied to source page `src`, and their padding.
+    fn redacted_regions(&self, src: usize) -> Option<(&crate::redaction::RegionSet, f32)> {
+        self.redacted_pages.get(&src).map(|page| (&page.regions, page.opts.edge_padding))
+    }
+
+    /// `error`, a refusal to redact the source page `src`, with the index of the
+    /// page as the caller counts it now.
+    fn refused_on(&self, src: usize, error: Error) -> Error {
+        let page = self
+            .page_order
+            .iter()
+            .position(|slot| slot.key() == PageKey::Source(src))
+            .unwrap_or(src);
+        match error {
+            Error::Unsupported(why) => Error::Unsupported(format!("page {page}: {why}")),
+            other => other,
+        }
+    }
+
     // ── pdf_manipulator patch: the annotations a redaction drops ──
     /// Every annotation id the queued redactions drop, across the redacted pages.
     fn redacted_annotation_ids(&self) -> Result<std::collections::HashSet<u32>> {

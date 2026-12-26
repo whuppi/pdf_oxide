@@ -324,6 +324,43 @@ fn a_refusal_names_its_page() {
     assert!(refused.to_string().contains("page 1"), "{refused}");
 }
 
+/// The page's images as the session lists them after a redaction are those the
+/// saved file has.
+#[test]
+fn the_images_of_a_redacted_page_are_those_that_are_left() {
+    let content = format!("q 100 0 0 20 20 145 cm /Im0 Do Q q 100 0 0 200 20 0 cm /Im1 Do Q q 9 0 0 9 200 20 cm /Im2 Do Q {TEXT}");
+    let keys = "/Resources << /Font << /F1 5 0 R >> /XObject << /Im0 8 0 R /Im1 9 0 R /Im2 9 0 R >> >>";
+    let source = pages("", "", &[(keys, &content)], vec![data(8, IMAGE, b"SECRETIMAG"), data(9, IMAGE, b"PUBLICIMAG")]);
+    let mut editor = open_editor_from_bytes(&source, "redact_judged");
+    let places = |editor: &mut DocumentEditor| {
+        let images = editor.get_page_image_placements(0).unwrap();
+        images.iter().map(|image| image.bounds.map(|v| v.round() as i32)).collect::<Vec<_>>()
+    };
+    assert_eq!(places(&mut editor).len(), 3);
+    editor.add_redaction(0, BOX, Some(RED)).unwrap();
+    editor.apply_redactions_destructive(Default::default()).unwrap();
+    let shown = places(&mut editor);
+    let mut saved = open_editor_from_bytes(&save(&mut editor, true), "redact_judged");
+    assert_eq!(shown, places(&mut saved));
+    assert_eq!(shown, [[20, 0, 100, 200], [200, 20, 9, 9]]);
+}
+
+/// An edit that draws under the box after the redaction does not cost the
+/// session its save: what it drew there goes with the rest.
+#[test]
+fn an_edit_that_draws_under_the_box_later_can_be_saved() {
+    let source = pages("", "", &[("/Resources << /Font << /F1 5 0 R >> >>", TEXT)], vec![]);
+    for layer in ["background", "foreground"] {
+        let mut editor = open_editor_from_bytes(&source, "redact_judged");
+        editor.add_redaction(0, [0.0, 100.0, 300.0, 200.0], Some(RED)).unwrap();
+        editor.apply_redactions_destructive(Default::default()).unwrap();
+        crate::host::dispatch::edit_watermark(&mut editor, None, "DRAFT", 24.0, 0.0, 1.0, 0.5, 0.5, 0.5, layer, crate::host::dispatch::WatermarkPosition::Centre).unwrap();
+        let out = editor.save_to_bytes().unwrap_or_else(|e| panic!("{layer}: {e}"));
+        let text = PdfDocument::from_bytes(out).unwrap().extract_text(0).unwrap();
+        assert!(text.contains("PUBLIC") && !text.contains("QXZ"), "{layer}: {text:?}");
+    }
+}
+
 /// The `/Redact` annotations a redaction applies are those the page has now: one
 /// an edit of the session took out is not applied, and does not fail the call.
 #[test]

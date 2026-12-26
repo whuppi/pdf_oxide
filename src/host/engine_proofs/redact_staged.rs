@@ -265,8 +265,9 @@ fn a_mark_under_the_box_goes_with_it() {
     assert!(text.contains("PUBLIC") && !text.contains("DRAFT"), "{text:?}");
 }
 
-/// A mark added after the redaction is drawn too, even where it crosses the box:
-/// the box took what the page held when it was applied.
+/// A mark added after the redaction, away from the box, is drawn. One that
+/// crosses the box loses what is under it when the page is saved: see
+/// `an_edit_that_draws_under_the_box_later_can_be_saved`.
 #[test]
 fn a_mark_added_after_a_redaction_is_drawn() {
     for garbage_collect in [true, false] {

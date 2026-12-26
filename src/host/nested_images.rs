@@ -278,8 +278,26 @@ impl DocumentEditor {
             page: self.image_modifications.get(&source_page),
             forms: self.nested_image_edits.get(&source_page).map(|edits| &edits.mods),
         };
-        Ok(walk_edited(&self.source, source_page, staged)?
-            .placements
+        let mut placements = walk_edited(&self.source, source_page, staged)?.placements;
+        // What a redaction applied takes out is gone for the session too, though
+        // the page is written without it only at the save. It is decided where
+        // the image stood before it was moved, as the save decides it.
+        if let Some((regions, padding)) = self.redacted_regions(source_page) {
+            use crate::redaction::image_prune::{classify_image_placement, ImageRedaction};
+            let before = walk(&self.source, source_page)?.placements;
+            let mut at = before.iter();
+            placements.retain(|_| {
+                at.next().is_none_or(|placed| {
+                    let [a, b, c, d, e, f] = placed.matrix;
+                    let matrix = crate::content::graphics_state::Matrix { a, b, c, d, e, f };
+                    !matches!(
+                        classify_image_placement(&matrix, regions, padding),
+                        ImageRedaction::DeleteFull
+                    )
+                })
+            });
+        }
+        Ok(placements
             .into_iter()
             .map(|p| ImagePlacement {
                 form_path: p.path,
