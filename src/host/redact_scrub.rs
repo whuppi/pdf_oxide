@@ -925,16 +925,23 @@ impl DocumentEditor {
                 removed: Default::default(),
                 added: Default::default(),
             };
+            // ── pdf_manipulator patch: backport of upstream 0.3.81: a flattened appearance takes a name the page does not use ──
+            let taken = crate::host::page_resources::category(
+                &Self::inherited_resources(&self.source, src)?.as_dict().cloned().unwrap_or_default(),
+                "XObject",
+                |r| self.source.load_object(r),
+            )?;
+            // ── end pdf_manipulator patch ──
             if annots {
                 let drawn = self.get_annotation_appearances(src, &acro_form, &Default::default())?;
                 flat.removed.extend(drawn.removed);
                 flat.added.extend(drawn.added);
-                self.push_flat_set(&mut flat, drawn.appearances, "FlatAnnot");
+                self.push_flat_set(&mut flat, drawn.appearances, "FlatAnnot", &taken);
             }
             if widgets {
                 let drawn = self.get_widget_appearances(src, &acro_form)?;
                 flat.removed.extend(drawn.removed);
-                self.push_flat_set(&mut flat, drawn.appearances, "FlatForm");
+                self.push_flat_set(&mut flat, drawn.appearances, "FlatForm", &taken);
             }
             let flat = (!flat.sets.is_empty()).then_some(flat);
             let outcome = {
@@ -979,6 +986,7 @@ impl DocumentEditor {
         flat: &mut FlatPage,
         #[allow(unused_mut)] mut appearances: Vec<AnnotationAppearance>,
         stem: &str,
+        taken: &HashMap<String, Object>,
     ) {
         if appearances.is_empty() {
             return;
@@ -988,8 +996,9 @@ impl DocumentEditor {
             let extras = crate::host::flat_extras_seam::TEST_FLAT_EXTRAS.with(|extras| extras.take());
             first.extra_objects.extend(extras);
         }
-        let xobjects: Vec<(u32, String)> = (0..appearances.len())
-            .map(|at| (self.allocate_object_id(), format!("{stem}{at}")))
+        let xobjects: Vec<(u32, String)> = crate::host::page_resources::unused_names(taken, stem, appearances.len())
+            .into_iter()
+            .map(|name| (self.allocate_object_id(), name))
             .collect();
         let names: Vec<String> = xobjects.iter().map(|(_, name)| name.clone()).collect();
         flat.overlay.extend(self.generate_flatten_overlay(&appearances, &names));

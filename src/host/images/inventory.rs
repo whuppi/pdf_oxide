@@ -92,23 +92,12 @@ pub(crate) fn inherited_resources(
     source: &PdfDocument,
     page_ref: ObjectRef,
 ) -> Result<Option<HashMap<String, Object>>> {
-    let mut node = source.load_object(page_ref)?;
-    // A cycle in /Parent is malformed; the page tree is never deeper than
-    // this in practice, and the bound keeps a hostile file finite.
-    for _ in 0..64 {
-        let Some(dict) = node.as_dict() else {
-            return Ok(None);
-        };
-        if let Some(resources) = dict.get("Resources") {
-            let resolved = source.resolve_object(resources)?;
-            return Ok(resolved.as_dict().cloned());
-        }
-        match dict.get("Parent").and_then(|p| p.as_reference()) {
-            Some(parent) => node = source.load_object(parent)?,
-            None => return Ok(None),
-        }
-    }
-    Ok(None)
+    let page = source.load_object(page_ref)?;
+    let Some(page) = page.as_dict() else {
+        return Ok(None);
+    };
+    let resources = crate::host::page_resources::effective(page, |r| source.load_object(r))?;
+    Ok((!resources.is_empty()).then_some(resources))
 }
 
 pub(crate) fn xobject_dict(source: &PdfDocument, value: &Object) -> Option<HashMap<String, Object>> {

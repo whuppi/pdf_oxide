@@ -4811,6 +4811,19 @@ impl DocumentEditor {
     }
     // ── end pdf_manipulator patch ──
 
+    // ── pdf_manipulator patch: backport of upstream 0.3.81: a flattened appearance takes a name the page does not use ──
+    /// `count` names of `stem` that no XObject `page` can draw goes by.
+    pub(crate) fn unused_xobject_names(&self, page: &Object, stem: &str, count: usize) -> Result<Vec<String>> {
+        let load = |r| self.load_staged_or_source(r);
+        let resources = match page.as_dict() {
+            Some(page) => crate::host::page_resources::effective(page, load)?,
+            None => HashMap::new(),
+        };
+        let taken = crate::host::page_resources::category(&resources, "XObject", load)?;
+        Ok(crate::host::page_resources::unused_names(&taken, stem, count))
+    }
+    // ── end pdf_manipulator patch ──
+
     // ── pdf_manipulator patch: the image XObjects a page's redaction decides from ──
     /// The /Resources `page` has, own or inherited (ISO 32000-1 §7.7.3.4),
     /// resolved; `Null` when none is found.
@@ -6529,16 +6542,14 @@ impl DocumentEditor {
                                     None
                                 } else {
                                     let appearances = annotation_flat.appearances;
+                                    // ── pdf_manipulator patch: backport of upstream 0.3.81: a flattened appearance takes a name the page does not use ──
+                                    let names = self.unused_xobject_names(&page_obj, "FlatAnnot", appearances.len())?;
+                                    // ── end pdf_manipulator patch ──
                                     // Allocate object IDs for each XObject and one for the overlay
                                     let overlay_id = self.allocate_object_id();
-                                    let xobj_ids: Vec<(u32, String)> = appearances
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(i, _)| {
-                                            let id = self.allocate_object_id();
-                                            let name = format!("FlatAnnot{}", i);
-                                            (id, name)
-                                        })
+                                    let xobj_ids: Vec<(u32, String)> = names
+                                        .into_iter()
+                                        .map(|name| (self.allocate_object_id(), name))
                                         .collect();
                                     Some((appearances, overlay_id, xobj_ids))
                                 };
@@ -6610,15 +6621,13 @@ impl DocumentEditor {
                                     None
                                 } else {
                                     let appearances = form_flat.appearances;
+                                    // ── pdf_manipulator patch: backport of upstream 0.3.81: a flattened appearance takes a name the page does not use ──
+                                    let names = self.unused_xobject_names(&page_obj, "FlatForm", appearances.len())?;
+                                    // ── end pdf_manipulator patch ──
                                     let overlay_id = self.allocate_object_id();
-                                    let xobj_ids: Vec<(u32, String)> = appearances
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(i, _)| {
-                                            let id = self.allocate_object_id();
-                                            let name = format!("FlatForm{}", i);
-                                            (id, name)
-                                        })
+                                    let xobj_ids: Vec<(u32, String)> = names
+                                        .into_iter()
+                                        .map(|name| (self.allocate_object_id(), name))
                                         .collect();
                                     Some((appearances, overlay_id, xobj_ids))
                                 };
@@ -6809,94 +6818,16 @@ impl DocumentEditor {
                                 if !overlay_font_ids.is_empty() {
                                     if let Some(page_dict) = final_page_obj.as_dict() {
                                         let mut new_dict = page_dict.clone();
-
-                                        let resolve_dict = |obj: &Object,
-                                                             src: &PdfDocument|
-                                         -> HashMap<String, Object> {
-                                            match obj {
-                                                Object::Dictionary(d) => d.clone(),
-                                                Object::Reference(r) => src
-                                                    .load_object(*r)
-                                                    .ok()
-                                                    .and_then(|o| o.as_dict().cloned())
-                                                    .unwrap_or_default(),
-                                                _ => HashMap::new(),
-                                            }
-                                        };
-
-                                        // /Resources is an inheritable attribute (ISO 32000-1
-                                        // §7.7.3.4): a page may legally omit its own /Resources
-                                        // and inherit it from an ancestor in the /Pages chain.
-                                        // Writing a fresh font-only /Resources here would shadow
-                                        // that inherited dict and drop the page's real fonts, so
-                                        // when the page has no own /Resources we seed from the
-                                        // inherited one.
-                                        //
-                                        // SECURITY (destructive redaction): we seed the page's
-                                        // materialised /Resources with ONLY the inherited /Font
-                                        // sub-dictionary, never the whole inherited dict. An
-                                        // ancestor /Resources can carry /XObject, /Pattern, etc.
-                                        // that reference content-bearing streams unrelated to
-                                        // this page; copying them wholesale onto the page would
-                                        // make them freshly reachable and thus survive the
-                                        // orphan-drop backstop — re-introducing exactly the kind
-                                        // of stray reference destructive redaction must not
-                                        // resurrect. /Font is the only sub-dict the overlay `Tf`
-                                        // resolution needs, and font programs are not a redaction
-                                        // leak surface here (the secret lives in content streams,
-                                        // which are rewritten). A page that genuinely renders an
-                                        // inherited XObject still inherits it at render time via
-                                        // the /Pages chain — we are not removing that path, only
-                                        // declining to inline-copy it onto the page.
-                                        let mut resources_dict: HashMap<String, Object> =
-                                            match new_dict.get("Resources") {
-                                                Some(obj) => resolve_dict(obj, &self.source),
-                                                None => {
-                                                    let mut node = new_dict
-                                                        .get("Parent")
-                                                        .and_then(|p| p.as_reference())
-                                                        .and_then(|r| {
-                                                            self.load_source_object(r).ok()
-                                                        });
-                                                    let mut inherited_font: Option<Object> = None;
-                                                    let mut guard = 0;
-                                                    while let Some(obj) = node {
-                                                        guard += 1;
-                                                        if guard > 64 {
-                                                            break; // cyclic /Parent — bail
-                                                        }
-                                                        let Some(dict) = obj.as_dict() else {
-                                                            break;
-                                                        };
-                                                        if let Some(res) = dict.get("Resources") {
-                                                            // Found the inherited /Resources:
-                                                            // take ONLY its /Font sub-dict.
-                                                            let res_dict =
-                                                                resolve_dict(res, &self.source);
-                                                            inherited_font =
-                                                                res_dict.get("Font").cloned();
-                                                            break;
-                                                        }
-                                                        node = dict
-                                                            .get("Parent")
-                                                            .and_then(|p| p.as_reference())
-                                                            .and_then(|r| {
-                                                                self.load_source_object(r).ok()
-                                                            });
-                                                    }
-                                                    let mut seeded: HashMap<String, Object> =
-                                                        HashMap::new();
-                                                    if let Some(font) = inherited_font {
-                                                        seeded.insert("Font".to_string(), font);
-                                                    }
-                                                    seeded
-                                                },
-                                            };
-                                        let mut font_dict: HashMap<String, Object> =
-                                            match resources_dict.get("Font") {
-                                                Some(obj) => resolve_dict(obj, &self.source),
-                                                None => HashMap::new(),
-                                            };
+                                        // ── pdf_manipulator patch: backport of upstream 0.3.81: a page's own /Resources starts from the inherited one ──
+                                        // A redacted page's dictionary is
+                                        // replaced by the redaction's own
+                                        // below.
+                                        let load = |r| self.load_staged_or_source(r);
+                                        let mut resources_dict =
+                                            crate::host::page_resources::effective(&new_dict, load)?;
+                                        let mut font_dict =
+                                            crate::host::page_resources::category(&resources_dict, "Font", load)?;
+                                        // ── end pdf_manipulator patch ──
                                         for (name, id) in &overlay_font_ids {
                                             font_dict.insert(
                                                 name.clone(),
@@ -6952,30 +6883,13 @@ impl DocumentEditor {
                                         // ── end pdf_manipulator patch ──
                                     }
 
-                                    // Add XObjects to Resources
-                                    let resources = new_dict.get("Resources").cloned();
-                                    let mut resources_dict = match resources {
-                                        Some(Object::Dictionary(d)) => d,
-                                        Some(Object::Reference(res_ref)) => {
-                                            match self.load_staged_or_source(res_ref) {
-                                                Ok(Object::Dictionary(d)) => d,
-                                                _ => HashMap::new(),
-                                            }
-                                        },
-                                        _ => HashMap::new(),
-                                    };
-
-                                    // Get or create XObject subdictionary
-                                    let mut xobject_dict = match resources_dict.get("XObject") {
-                                        Some(Object::Dictionary(d)) => d.clone(),
-                                        Some(Object::Reference(xobj_ref)) => {
-                                            match self.load_staged_or_source(*xobj_ref) {
-                                                Ok(Object::Dictionary(d)) => d,
-                                                _ => HashMap::new(),
-                                            }
-                                        },
-                                        _ => HashMap::new(),
-                                    };
+                                    // ── pdf_manipulator patch: backport of upstream 0.3.81: a page's own /Resources starts from the inherited one ──
+                                    let load = |r| self.load_staged_or_source(r);
+                                    let mut resources_dict =
+                                        crate::host::page_resources::effective(&new_dict, load)?;
+                                    let mut xobject_dict =
+                                        crate::host::page_resources::category(&resources_dict, "XObject", load)?;
+                                    // ── end pdf_manipulator patch ──
 
                                     // Add our flattened annotation XObjects
                                     for (obj_id, name) in xobj_ids {
@@ -7122,30 +7036,13 @@ impl DocumentEditor {
                                         // ── end pdf_manipulator patch ──
                                     }
 
-                                    // Add XObjects to Resources
-                                    let resources = new_dict.get("Resources").cloned();
-                                    let mut resources_dict = match resources {
-                                        Some(Object::Dictionary(d)) => d,
-                                        Some(Object::Reference(res_ref)) => {
-                                            match self.load_staged_or_source(res_ref) {
-                                                Ok(Object::Dictionary(d)) => d,
-                                                _ => HashMap::new(),
-                                            }
-                                        },
-                                        _ => HashMap::new(),
-                                    };
-
-                                    // Get or create XObject subdictionary
-                                    let mut xobject_dict = match resources_dict.get("XObject") {
-                                        Some(Object::Dictionary(d)) => d.clone(),
-                                        Some(Object::Reference(xobj_ref)) => {
-                                            match self.load_staged_or_source(*xobj_ref) {
-                                                Ok(Object::Dictionary(d)) => d,
-                                                _ => HashMap::new(),
-                                            }
-                                        },
-                                        _ => HashMap::new(),
-                                    };
+                                    // ── pdf_manipulator patch: backport of upstream 0.3.81: a page's own /Resources starts from the inherited one ──
+                                    let load = |r| self.load_staged_or_source(r);
+                                    let mut resources_dict =
+                                        crate::host::page_resources::effective(&new_dict, load)?;
+                                    let mut xobject_dict =
+                                        crate::host::page_resources::category(&resources_dict, "XObject", load)?;
+                                    // ── end pdf_manipulator patch ──
 
                                     // Add flattened form XObjects
                                     for (obj_id, name) in form_xobj_ids {
@@ -17312,17 +17209,16 @@ mod tests {
         [body, xref, trailer].concat()
     }
 
-    /// Adversarial-review regression: when overlay text forces the page's
-    /// `/Resources` to be materialised and the page inherits `/Resources`
-    /// from an ancestor, the materialised dict must seed ONLY the inherited
-    /// `/Font` — never the inherited `/XObject` (or other content-bearing
-    /// resources). Inlining an inherited Form XObject reference onto the
-    /// page would make that stream freshly reachable and let it survive a
-    /// later destructive-redaction orphan-drop, re-introducing a stray
-    /// reference. The overlay font must still be registered so the added
-    /// text's `Tf` does not dangle.
+    // ── pdf_manipulator patch: backport of upstream 0.3.81: a page's own /Resources starts from the inherited one ──
+    /// When overlay text forces the page's `/Resources` to be materialised
+    /// and the page inherits `/Resources` from an ancestor, the materialised
+    /// dict takes every inherited category, `/XObject` included: §7.7.3.4
+    /// makes a page's own `/Resources` replace the inherited one, so a
+    /// Font-only copy left the page's `Do` naming nothing. Nothing becomes
+    /// newly reachable: the ancestor already reaches the XObject. The overlay
+    /// font is registered too, so the added `Tf` resolves.
     #[test]
-    fn overlay_does_not_inline_inherited_xobject_into_page_resources() {
+    fn overlay_keeps_inherited_xobject_in_page_resources() {
         let mut editor =
             open_editor_from_bytes(&inherited_resources_with_xobject_pdf_bytes(), "inherit_xobj");
 
@@ -17374,12 +17270,11 @@ mod tests {
             res_dict.contains_key("Font"),
             "materialised /Resources must carry a /Font sub-dict for the overlay"
         );
-        // ...but the inherited /XObject must NOT have been inlined onto the page.
+        // ...and the inherited /XObject is kept, so the page's `Do` resolves.
         assert!(
-            !res_dict.contains_key("XObject"),
-            "inherited /XObject must not be copied into the page's /Resources — \
-             doing so re-references the Form XObject and would defeat a later \
-             destructive-redaction orphan-drop"
+            res_dict.contains_key("XObject"),
+            "the page's own /Resources replaces the inherited one, so it must \
+             carry the inherited /XObject"
         );
 
         // The overlay text still extracts.
@@ -17389,4 +17284,5 @@ mod tests {
             "overlay text must survive with its font registered"
         );
     }
+    // ── end pdf_manipulator patch ──
 }
