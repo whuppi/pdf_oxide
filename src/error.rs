@@ -95,6 +95,13 @@ pub enum Error {
     #[error("Image error: {0}")]
     Image(String),
 
+    // ── pdf_manipulator patch: a limit of the engine, which no fault in the file's data is ──
+    /// A size or a count past a limit of the engine. The message names the
+    /// limit and its number.
+    #[error("Resource limit: {0}")]
+    ResourceLimit(String),
+    // ── end pdf_manipulator patch ──
+
     /// ML model error
     #[cfg(feature = "ml")]
     #[error("ML error: {0}")]
