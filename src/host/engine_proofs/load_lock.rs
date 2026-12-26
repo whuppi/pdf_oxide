@@ -105,6 +105,7 @@ fn flag(object: &Object, name: &str) -> Option<bool> {
     object.as_dict()?.get(name)?.as_bool()
 }
 
+/// No Dart battery can observe it: it counts the sweeps, which no result shows.
 #[test]
 fn a_free_object_of_a_healthy_table_is_null_and_no_stream_is_swept() {
     let answered = answers(|| {
@@ -115,6 +116,7 @@ fn a_free_object_of_a_healthy_table_is_null_and_no_stream_is_swept() {
     assert_eq!(answered, ((Object::Null, Object::Null), 0));
 }
 
+/// No Dart battery can observe it: it counts the sweeps, which no result shows.
 #[test]
 fn a_rebuilt_table_is_recovered_from_its_object_streams() {
     let answered = answers(|| {
@@ -153,6 +155,7 @@ fn many_free_objects_are_one_sweep_and_what_it_found_is_found_again() {
     assert_eq!(answered, (10_000, Some(true), 1));
 }
 
+/// No Dart battery can observe it: it cancels at the first poll of the sweep.
 #[test]
 fn a_cancel_ends_the_sweep_and_a_later_load_runs_it() {
     let answered = answers(|| {
