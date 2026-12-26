@@ -33,6 +33,26 @@ pub(super) fn stream(id: u32, data: &[u8]) -> (u32, Vec<u8>) {
     (id, stream_object(id, "", data))
 }
 
+/// The `TJ` offset that goes back over an acute accent of `font` at `size` and
+/// 0.11 em more, so that the letter after it is set under the accent, as TeX
+/// sets it. It is read from the accent's advance, not written down.
+pub(super) fn back_under_acute(font: &str, size: f32) -> f32 {
+    let page = write_pdf(&[
+        obj(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+        obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+        obj(
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R \
+             /Resources << /Font << /F1 5 0 R >> >> >>",
+        ),
+        stream(4, format!("BT /F1 {size} Tf 100 700 Td (\\302) Tj ET").as_bytes()),
+        obj(5, &format!("<< /Type /Font /Subtype /Type1 /BaseFont /{font} >>")),
+    ]);
+    let doc = crate::PdfDocument::from_bytes(page).expect("the fixture parses");
+    let acute = doc.extract_chars(0).expect("the accent reads")[0].advance_width;
+    ((acute / size + 0.11) * 1000.0).round()
+}
+
 /// Writes objects by their ids in order. The ids need not be consecutive.
 pub(super) fn write_pdf(objs: &[(u32, Vec<u8>)]) -> Vec<u8> {
     let mut sorted: Vec<&(u32, Vec<u8>)> = objs.iter().collect();

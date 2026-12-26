@@ -1,7 +1,7 @@
 //! A line set in two shows that space their words by `TJ` offsets, as TeX
 //! sets a justified line, reads as its words at the places they are drawn.
 
-use super::support::{obj, stream, write_pdf};
+use super::support::{back_under_acute, obj, stream, write_pdf};
 use crate::document::PdfDocument;
 use unicode_normalization::UnicodeNormalization;
 
@@ -128,12 +128,7 @@ fn misplaced(doc: &PdfDocument) -> Vec<(String, char, f32)> {
 /// starts before it. Stamped positions are not on the wire.
 #[test]
 fn a_letter_wider_than_its_accent_keeps_its_place() {
-    // The letter goes back the accent's advance and 1.1 pt more.
-    let acute = page_of("Helvetica", "BT /F1 10 Tf 100 700 Td (\\302) Tj ET")
-        .extract_chars(0)
-        .unwrap()[0]
-        .advance_width;
-    let back = ((acute + 1.1) * 100.0).round();
+    let back = back_under_acute("Helvetica", 10.0);
     let doc = page_of(
         "Helvetica",
         &format!("BT /F1 10 Tf 100 700 Td [(Bal\\302) {back} (azs)-328(B\\302) {back} (anhelyi)] TJ ET"),

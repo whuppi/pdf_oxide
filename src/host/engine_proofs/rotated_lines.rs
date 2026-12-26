@@ -1,7 +1,7 @@
 //! Two lines on a turned page are two lines in its text, their words whole,
 //! for every `/Rotate` and for upright and turned content.
 
-use super::support::{obj, stream, write_pdf};
+use super::support::{back_under_acute, obj, stream, write_pdf};
 use crate::cancel::CancelCheck;
 use crate::document::PdfDocument;
 use crate::host::dispatch::{search_text, SearchMode};
@@ -56,10 +56,14 @@ fn upright_lines_of_a_half_turned_page_keep_their_order() {
 /// does unturned. A Dart battery cannot draw either with the builder.
 #[test]
 fn a_turned_page_reads_as_the_unturned_one() {
-    let content = "BT /F1 9 Tf 0 1 -1 0 30 40 Tm (stamped along the margin of the page) Tj ET \
-                   BT /F1 12 Tf 1 0 0 1 60 180 Tm [(Bal\\302) 660 (azs wrote the first line of it)] TJ \
+    // The `a` is set under its accent, as TeX sets it.
+    let back = back_under_acute("Helvetica", 12.0);
+    let content = format!(
+        "BT /F1 9 Tf 0 1 -1 0 30 40 Tm (stamped along the margin of the page) Tj ET \
+                   BT /F1 12 Tf 1 0 0 1 60 180 Tm [(Bal\\302) {back} (azs wrote the first line of it)] TJ \
                    1 0 0 1 60 165.6 Tm (and then the second line of the same) Tj \
-                   1 0 0 1 60 151.2 Tm (paragraph ran on to a third one) Tj ET";
+                   1 0 0 1 60 151.2 Tm (paragraph ran on to a third one) Tj ET"
+    );
     let text = |rotate: i32| {
         let source = write_pdf(&[
             obj(1, "<< /Type /Catalog /Pages 2 0 R >>"),
