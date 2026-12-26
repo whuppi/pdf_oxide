@@ -133,19 +133,33 @@ impl PageFacts {
 
 // ── pdf_manipulator patch: the page tree is an index of refs ──
 /// Where every page sits in the page tree: a leaf's ref and its nearest
-/// `/Pages` ancestor (an index into `nodes`), and for each `/Pages` node the
-/// value of each inheritable attribute for the pages under it: the nearest of
+/// `/Pages` ancestor (an index into `nodes`), and for each `/Pages` node where
+/// each inheritable attribute of the pages under it comes from: the nearest of
 /// its own and its ancestors' (PDF spec §7.7.3.4). A page dictionary is
 /// rebuilt from these on demand, however deep or wide the tree.
 #[derive(Debug, Default)]
 pub(crate) struct PageTreeIndex {
-    nodes: Vec<[Option<Arc<Object>>; INHERITABLE.len()]>,
+    nodes: Vec<[Option<Handed>; INHERITABLE.len()]>,
     pages: Vec<(ObjectRef, Option<usize>)>,
 }
 // ── end pdf_manipulator patch ──
 
 // ── pdf_manipulator patch: the page attributes a /Pages node hands down ──
 const INHERITABLE: [&str; 4] = ["Resources", "MediaBox", "CropBox", "Rotate"];
+
+/// What a node hands down for one attribute: the value while it is small, else
+/// the node that holds it, which is read again when a page takes it. The file
+/// decides the size of a direct value (a generator's inline `/Resources`), and
+/// no budget would hold it.
+#[derive(Debug, Clone)]
+enum Handed {
+    Value(Arc<Object>),
+    InNode(ObjectRef),
+}
+
+/// The most the index keeps of one direct inheritable value: a box and a
+/// rotation are far below it.
+const KEPT_INHERITABLE_BYTES: usize = 1024;
 // ── end pdf_manipulator patch ──
 
 // ── pdf_manipulator patch: the engine proofs compare the object cache's size estimate ──
@@ -5916,11 +5930,15 @@ impl PdfDocument {
         let mut page_dict = leaf.as_dict()?.clone();
         if let Some(handed) = parent.and_then(|node| index.nodes.get(node)) {
             for (name, value) in INHERITABLE.into_iter().zip(handed) {
-                if let Some(value) = value {
-                    if !page_dict.contains_key(name) {
-                        page_dict.insert(name.to_string(), Object::clone(value));
-                    }
+                let Some(value) = value else { continue };
+                if page_dict.contains_key(name) {
+                    continue;
                 }
+                let value = match value {
+                    Handed::Value(value) => Object::clone(value),
+                    Handed::InNode(node) => self.load_object(*node).ok()?.as_dict()?.get(name)?.clone(),
+                };
+                page_dict.insert(name.to_string(), value);
             }
         }
         Some(Object::Dictionary(page_dict))
@@ -6060,7 +6078,8 @@ impl PdfDocument {
                     let mut handed = parent.map_or_else(Default::default, |node| index.nodes[node].clone());
                     for (name, value) in INHERITABLE.into_iter().zip(&mut handed) {
                         if let Some(own) = node_dict.get(name) {
-                            *value = Some(Arc::new(own.clone()));
+                            let small = BoundedObjectCache::estimate_size(own) <= KEPT_INHERITABLE_BYTES;
+                            *value = Some(if small { Handed::Value(Arc::new(own.clone())) } else { Handed::InNode(node_ref) });
                         }
                     }
                     let this = index.nodes.len();

@@ -143,6 +143,7 @@ mod pdfa_appearances;
 mod pdfa_one_walk;
 #[cfg(all(feature = "pdfa", feature = "rendering"))]
 mod pdfa_fonts_by_name;
+mod page_tree_inherited;
 mod page_tree_reads;
 #[cfg(feature = "pdfa")]
 mod pdfa_appearance_fonts;
