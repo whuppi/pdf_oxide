@@ -24,7 +24,7 @@ fn data(id: u32, dict: &str, body: &[u8]) -> (u32, Vec<u8>) {
 
 /// Every string, name and decoded stream of the saved file, read on a thread
 /// with a bound, so a read that never ends fails the proof.
-fn everything(pdf: Vec<u8>) -> std::result::Result<String, &'static str> {
+pub(super) fn everything(pdf: Vec<u8>) -> std::result::Result<String, &'static str> {
     let (send, receive) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         fn walk(o: &Object, out: &mut Vec<u8>) {
@@ -56,6 +56,18 @@ fn everything(pdf: Vec<u8>) -> std::result::Result<String, &'static str> {
         let _ = send.send(String::from_utf8_lossy(&out).into_owned());
     });
     receive.recv_timeout(Duration::from_secs(40)).map_err(|_| "no answer in 40 s")
+}
+
+/// The file as the package's own save writes it: packed into object streams.
+fn packed(editor: &mut DocumentEditor) -> Vec<u8> {
+    editor
+        .save_to_bytes_with_options(SaveOptions {
+            compress: true,
+            garbage_collect: true,
+            object_streams: true,
+            ..SaveOptions::full_rewrite()
+        })
+        .unwrap()
 }
 
 fn save(editor: &mut DocumentEditor) -> Result<Vec<u8>> {
@@ -265,6 +277,7 @@ fn each_switch_strips_what_it_names_and_nothing_else() {
             expected.retain(|mark| mark != "META-XFAXMP");
         }
         assert_eq!(marks(&save(&mut editor).unwrap()), expected, "{switches:?}");
+        assert_eq!(marks(&packed(&mut editor)), expected, "{switches:?}, packed");
     }
 }
 
@@ -296,6 +309,7 @@ fn a_field_is_filled_before_or_after_a_sanitize() {
         }
         let out = save(&mut editor).unwrap_or_else(|e| panic!("{order}: {e}"));
         assert_eq!(marks(&out), expected, "{order}");
+        assert_eq!(marks(&packed(&mut editor)), expected, "{order}, packed");
         assert!(value_of(&out, "g").contains("typed"), "{order}");
     }
 }
@@ -317,6 +331,7 @@ fn pages_merged_before_or_after_a_sanitize_are_clean() {
                 }
             }
             let left = marks(&save(&mut editor).unwrap());
+            assert_eq!(marks(&packed(&mut editor)), left, "{switches:?}, {order}, packed");
             let allowed = promised(&source, switches);
             for mark in &left {
                 assert!(allowed.contains(mark), "{switches:?}, {order}: {mark}");

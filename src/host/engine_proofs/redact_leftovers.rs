@@ -7,7 +7,10 @@
 
 use super::redact_path_save::{assert_absent_everywhere, save, RED};
 use super::redact_save::{obj, stream, write_pdf};
+use super::sanitize_places::everything;
 use super::support::{contains, open_editor_from_bytes, stream_object};
+use crate::editor::SaveOptions;
+use crate::object::{Object, ObjectRef};
 use crate::PdfDocument;
 
 const BOX: [f32; 4] = [15.0, 135.0, 130.0, 170.0];
@@ -47,6 +50,24 @@ fn redact(source: &[u8], redacted: &[usize], garbage_collect: bool) -> Vec<u8> {
     save(&mut editor, garbage_collect)
 }
 
+/// The redacted file as the package's own save writes it: its objects packed
+/// into object streams.
+fn packed(source: &[u8], redacted: &[usize]) -> Vec<u8> {
+    let mut editor = open_editor_from_bytes(source, "redact_leftovers");
+    for &page in redacted {
+        editor.add_redaction(page, BOX, Some(RED)).unwrap();
+    }
+    editor.apply_redactions_destructive(Default::default()).unwrap();
+    editor
+        .save_to_bytes_with_options(SaveOptions {
+            compress: true,
+            garbage_collect: true,
+            object_streams: true,
+            ..SaveOptions::full_rewrite()
+        })
+        .unwrap()
+}
+
 fn assert_left(case: &str, source: &[u8], redacted: &[usize], gone: &[&str], kept: &[&str]) {
     for garbage_collect in [true, false] {
         let out = redact(source, redacted, garbage_collect);
@@ -62,6 +83,14 @@ fn assert_left(case: &str, source: &[u8], redacted: &[usize], gone: &[&str], kep
             let text = doc.extract_text(page).unwrap();
             assert!(text.contains("PUBLIC"), "{case}, page {page}: {text:?}");
         }
+    }
+    // Every object of the packed file, those in its object streams included.
+    let all = everything(packed(source, redacted)).expect("the packed file is read in time");
+    for secret in gone {
+        assert!(!all.contains(secret), "{case}, packed: {secret} is left");
+    }
+    for public in kept {
+        assert!(all.contains(public), "{case}, packed: {public} went");
     }
 }
 
@@ -234,6 +263,43 @@ fn two_redacted_pages_carry_no_property_list_of_each_other() {
         let source = pages("", tree, &[(keys, &listed(0)), (keys, &listed(1))], extra);
         assert_left(case, &source, &[0, 1], &["SECRETONE", "SECRETTWO"], &[]);
     }
+}
+
+/// What becomes of the objects themselves in a packed save, none of them a
+/// stream: a field that goes leaves its number to nothing, a structure element
+/// is written again under its own, and the shared resources stay under theirs
+/// only for a page that still names them, without the list.
+#[test]
+fn an_object_that_held_a_secret_goes_or_is_written_again_under_its_number() {
+    let annot = widget(&format!("/Parent 7 0 R {UNDER}"));
+    let source = pages(
+        "/AcroForm << /Fields [7 0 R] >> /StructTreeRoot 9 0 R",
+        "",
+        &[
+            (&format!("/Resources 8 0 R /Annots [{annot}]"), &format!("{MARKED}{}", listed(0))),
+            ("/Resources 8 0 R", &listed(1)),
+        ],
+        vec![
+            obj(7, "<< /FT /Tx /T (name) /V (SECRETV) >>"),
+            obj(8, &format!("<< {LISTS} >>")),
+            obj(9, "<< /Type /StructTreeRoot /K 10 0 R >>"),
+            obj(
+                10,
+                "<< /Type /StructElem /S /P /P 9 0 R /Pg 3 0 R /K [<< /S /Span /K 0 /Alt (SECRETALT) >>] >>",
+            ),
+        ],
+    );
+    let object = |saved: &[u8], id: u32| {
+        let doc = PdfDocument::from_bytes(saved.to_vec()).unwrap();
+        doc.load_object(ObjectRef::new(id, 0)).unwrap_or(Object::Null)
+    };
+    let one = packed(&source, &[0]);
+    assert_eq!(object(&one, 7), Object::Null, "the field");
+    let element = format!("{:?}", object(&one, 10));
+    assert!(element.contains("Span") && !element.contains("Alt"), "{element}");
+    let resources = format!("{:?}", object(&one, 8));
+    assert!(resources.contains("MC1") && !resources.contains("MC0"), "{resources}");
+    assert_eq!(object(&packed(&source, &[0, 1]), 8), Object::Null, "resources no page names");
 }
 
 const IMAGE: &str =
