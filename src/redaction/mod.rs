@@ -35,6 +35,6 @@ pub use classify::Classification;
 // ── pdf_manipulator patch: the whole-buffer redaction entry is gone; the metrics stay ──
 pub use engine::FontInfoMetrics;
 // ── end pdf_manipulator patch ──
-pub use options::{OcgPolicy, RedactionOptions, RedactionReport};
+pub use options::{RedactionOptions, RedactionReport};
 pub use region::{RedactionRegion, RegionSet, DEFAULT_EDGE_PADDING};
 pub use sanitize::{sanitize_catalog, CatalogScrub, SanitizeCounts};

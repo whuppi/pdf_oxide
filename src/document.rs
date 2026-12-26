@@ -566,6 +566,10 @@ pub struct PdfDocument {
     /// Bounded at [`DEFAULT_OBJECT_CACHE_MAX_BYTES`] with FIFO eviction to
     /// prevent unbounded heap growth during multi-page extraction.
     object_cache: Mutex<BoundedObjectCache>,
+    // ── pdf_manipulator patch: a redaction reads the page as the edits left it ──
+    /// The objects an editor laid over the file for the work in hand.
+    pub(crate) staged: Arc<crate::host::staged_view::Overlay>,
+    // ── end pdf_manipulator patch ──
     /// Parser configuration options for error handling and recovery
     #[allow(dead_code)]
     options: ParserOptions,
@@ -1292,6 +1296,7 @@ impl PdfDocument {
             options: _,
             header_offset: _,
             xref_repaired: _,
+            staged: _,
             // Counters, the caller's own edits and the warnings to report.
             page_walks: _,
             #[cfg(test)]
@@ -1590,6 +1595,7 @@ impl PdfDocument {
             xref,
             trailer,
             object_cache: Mutex::new(BoundedObjectCache::new(DEFAULT_OBJECT_CACHE_MAX_BYTES)),
+            staged: Default::default(),
             options: ParserOptions::default(),
             header_offset,
             // ── pdf_manipulator patch: the incremental save refuses a repaired file ──
@@ -3029,6 +3035,12 @@ impl PdfDocument {
         log::debug!("Loading object {} gen {}", obj_ref.id, obj_ref.gen);
         #[cfg(test)]
         self.object_loads.fetch_add(1, Ordering::Relaxed);
+
+        // ── pdf_manipulator patch: a redaction reads the page as the edits left it ──
+        if let Some(staged) = self.staged.get(obj_ref.id) {
+            return Ok(staged);
+        }
+        // ── end pdf_manipulator patch ──
 
         // Check recursion depth (per-thread counter; no lock needed)
         {
@@ -11098,6 +11110,7 @@ impl PdfDocument {
             rtl_draw_logical: false,
             mirrored: false,
             page_rotation_applied: 0,
+            ink: None,
         }
     }
     // ── end pdf_manipulator patch ──
@@ -11397,6 +11410,7 @@ impl PdfDocument {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             });
         }
 
@@ -16463,6 +16477,7 @@ impl PdfDocument {
                 merged.text.push(' ');
             }
             merged.text.push_str(&s.text);
+            merged.ink = crate::fonts::ink::InkExtent::joined(merged.ink, s.ink);
             x_max = x_max.max(s.bbox.x + s.bbox.width);
             merged.bbox.y = merged.bbox.y.min(s.bbox.y);
         }
@@ -20854,7 +20869,13 @@ impl PdfDocument {
         page_index: usize,
     ) -> Result<crate::host::content::Operators<crate::host::content::PartsReader, N>> {
         self.ensure_encryption_initialized()?;
-        let page = self.get_page(page_index)?;
+        // The cached page is the file's; under staged objects the page is read
+        // again. `/Contents` is not inherited, so the leaf has it.
+        let page = if self.staged.is_on() {
+            self.load_object(self.get_page_ref(page_index)?)?
+        } else {
+            self.get_page(page_index)?
+        };
         let page_dict = page.as_dict().ok_or_else(|| Error::ParseError {
             offset: 0,
             reason: "Page is not a dictionary".to_string(),
@@ -20941,6 +20962,11 @@ impl PdfDocument {
         use crate::host::content::parts::{decoded_reader, SharedBytes, Tee};
         use crate::host::content::{Mode, Operators};
 
+        // The cache holds the file's content, never a staged stream's.
+        if let Some(staged) = self.staged.get(r.id) {
+            let decoded: Box<dyn std::io::Read> = Box::new(decoded_reader(&staged)?);
+            return Ok(Operators::of(decoded, Mode::Full));
+        }
         let hit = self.content_cache.lock_or_recover().get(r);
         let source: Box<dyn std::io::Read> = match hit {
             Some(data) => Box::new(std::io::Cursor::new(SharedBytes(data))),
@@ -21545,6 +21571,7 @@ impl PdfDocument {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             })
             .collect())
     }
@@ -29151,6 +29178,7 @@ mod tests {
             rtl_draw_logical: false,
             mirrored: false,
             page_rotation_applied: 0,
+            ink: None,
         }
     }
 
@@ -29687,6 +29715,7 @@ mod tests {
             rtl_draw_logical: false,
             mirrored: false,
             page_rotation_applied: 0,
+            ink: None,
         }
     }
 
@@ -33783,6 +33812,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             }
         }
 
@@ -33844,6 +33874,7 @@ mod tests {
                 text_rise: 0.0,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
                 artifact_type: None,
                 text: label.to_string(),
                 bbox: Rect::new(x, y, 80.0, 12.0),
@@ -33925,6 +33956,7 @@ mod tests {
                 text_rise: 0.0,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
                 artifact_type: None,
                 text: label.to_string(),
                 bbox: Rect::new(x, y, 80.0, 12.0),
@@ -34025,6 +34057,7 @@ mod tests {
             rtl_draw_logical: false,
             mirrored: false,
             page_rotation_applied: 0,
+            ink: None,
         }
     }
 
@@ -34754,6 +34787,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             }
         }
 
@@ -34817,6 +34851,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             }
         }
 
@@ -34894,6 +34929,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             }
         }
 
@@ -34970,6 +35006,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             }
         }
 
@@ -36041,6 +36078,7 @@ mod soft_hyphen_seam_tests {
             rtl_draw_logical: false,
             mirrored: false,
             page_rotation_applied: 0,
+            ink: None,
         }
     }
 

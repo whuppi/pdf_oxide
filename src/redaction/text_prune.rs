@@ -71,6 +71,30 @@ pub struct TextPruneResult {
     pub glyphs_removed: usize,
 }
 
+// ── pdf_manipulator patch: a show of several strings is one result ──
+impl TextPruneResult {
+    /// Appends the result of the next string of the same show.
+    pub fn absorb(&mut self, next: TextPruneResult) {
+        if self.removed_codes.is_empty() && self.surviving_codes.is_empty() {
+            *self = next;
+            return;
+        }
+        for code in next.removed_codes {
+            if !self.removed_codes.contains(&code) {
+                self.removed_codes.push(code);
+            }
+        }
+        for code in next.surviving_codes {
+            if !self.surviving_codes.contains(&code) {
+                self.surviving_codes.push(code);
+            }
+        }
+        self.glyphs_removed += next.glyphs_removed;
+        self.runs.extend(next.runs);
+    }
+}
+// ── end pdf_manipulator patch ──
+
 /// Prune one glyph sequence against the page's regions.
 ///
 /// Conservative (feature plan §4.3 / §9 risk 6): a glyph is removed if

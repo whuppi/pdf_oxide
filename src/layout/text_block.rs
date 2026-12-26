@@ -242,6 +242,14 @@ pub struct TextSpan {
     /// left-to-right path.
     #[serde(skip_serializing_if = "is_zero_u8", default)]
     pub wmode: u8,
+    // ── pdf_manipulator patch: how far the glyphs of a span ink above and below its baseline ──
+    /// The lowest and highest ink of the glyphs the span shows, in ems from its
+    /// baseline before the text rise. `None` for a span that inks nothing (a
+    /// space, or one made up for a gap) and for one whose text is the
+    /// `/ActualText` of its glyphs: take `InkExtent::EM` where a box is needed.
+    #[serde(skip)]
+    pub ink: Option<crate::fonts::ink::InkExtent>,
+    // ── end pdf_manipulator patch ──
     /// Baseline shift of this run as a ratio of font size (`Ts ÷ font_size`),
     /// from the text-rise text-state parameter (ISO 32000-1 §9.3.7). `Ts > 0`
     /// raises the baseline (superscript), `Ts < 0` lowers it (subscript); `0.0`
@@ -346,6 +354,7 @@ impl Default for TextSpan {
             rtl_draw_logical: false,
             mirrored: false,
             page_rotation_applied: 0,
+            ink: None,
             provenance: None,
         }
     }

@@ -807,7 +807,7 @@ fn a_span_costs_what_its_fields_and_its_buffers_hold() {
             mcid_scope, sequence, split_boundary_before, offset_semantic, char_spacing, word_spacing,
             horizontal_scaling, primary_detected, artifact_type, char_widths, char_x_offsets,
             heading_level, rotation_degrees, wmode, text_rise, rtl_draw_logical, mirrored,
-            page_rotation_applied, provenance,
+            page_rotation_applied, provenance, ink,
         );
         fields.sort_by_key(|f| f.1);
         let record = std::mem::size_of::<TextSpan>();

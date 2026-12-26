@@ -10,9 +10,11 @@ use crate::color::cmyk_to_rgb;
 use crate::config::ExtractionProfile;
 use crate::content::graphics_state::{GraphicsStateStack, Matrix};
 use crate::content::operators::{Operator, TextElement};
+use crate::host::state_fonts::{is_state_font_key, state_font_key, state_fonts};
 use crate::error::Result;
 use crate::extract_log_debug;
 use crate::fonts::unicode_decode::{fallback_char_to_unicode, DecodePolicy, TextCharIter};
+use crate::fonts::ink::InkExtent;
 use crate::fonts::FontInfo;
 use crate::geometry::Rect;
 
@@ -2002,6 +2004,8 @@ struct TjBuffer {
     is_monospace: bool,
     /// Per-character advance widths in text-space units (before user_h_scale).
     char_widths: Vec<f32>,
+    /// The ink of the glyphs shown so far.
+    ink: Option<InkExtent>,
     /// Pre-computed user-space position (CTM applied to text matrix origin).
     /// Avoids two transform_point calls per flush.
     user_pos_x: f32,
@@ -2147,6 +2151,7 @@ impl TjBuffer {
             is_italic,
             is_monospace,
             char_widths: Vec::new(),
+            ink: None,
             user_pos_x: user_pos.x,
             user_pos_y: user_pos.y,
             user_h_scale,
@@ -2160,6 +2165,15 @@ impl TjBuffer {
             },
             render_mode: state.render_mode,
         }
+    }
+
+    /// Joins the ink of the glyphs `text` shows in `font`.
+    fn note_ink(&mut self, font: Option<&FontInfo>, text: &[u8]) {
+        let shown = match font {
+            Some(font) => font.ink_of_text(text),
+            None => Some(InkExtent::EM),
+        };
+        self.ink = InkExtent::joined(self.ink, shown);
     }
 
     /// Check if the buffer is empty.
@@ -2460,6 +2474,10 @@ pub struct TextExtractor<'doc> {
     /// Cached XObject name → ObjectRef mapping for current resources context.
     /// Avoids expensive repeated resolution of the resources/XObject dict chain.
     cached_xobject_refs: HashMap<String, Option<ObjectRef>>,
+    // ── pdf_manipulator patch: a font is selected by its name or by an ExtGState ──
+    /// The fonts the ExtGStates of [`Self::resources`] set, once a `gs` asked.
+    state_fonts: Option<HashMap<String, (ObjectRef, f32)>>,
+    // ── end pdf_manipulator patch ──
     /// Current XObject recursion depth (0 = page level)
     xobject_depth: u32,
     // ── pdf_manipulator patch: the page's operator source, for the placed-PDF count ──
@@ -2675,6 +2693,7 @@ impl<'doc> TextExtractor<'doc> {
             document: None,
             processed_xobjects: HashSet::new(),
             cached_xobject_refs: HashMap::new(),
+            state_fonts: None,
             xobject_depth: 0,
             // ── pdf_manipulator patch: the page's operator source, for the placed-PDF count ──
             page_source: None,
@@ -3802,8 +3821,10 @@ impl<'doc> TextExtractor<'doc> {
             .map(|s| {
                 // ── pdf_manipulator patch: a font the page names is read when its content selects it ──
                 self.base_font_named(&s.font_name)
-                    // ── end pdf_manipulator patch ──
                     .filter(|b| !b.is_empty())
+                    // The key of a font an ExtGState set is no name to give out.
+                    .or_else(|| is_state_font_key(&s.font_name).then(String::new))
+                    // ── end pdf_manipulator patch ──
             })
             .collect();
         // ── pdf_manipulator patch: the spans of one font hold its name once ──
@@ -5639,6 +5660,8 @@ impl<'doc> TextExtractor<'doc> {
                     current.text.len()
                 );
 
+                current.ink = InkExtent::joined(current.ink, span.ink);
+
                 // Put modified current back
                 // ── pdf_manipulator patch: the open span's character count and script are kept ──
                 current_chars = merged_char_count;
@@ -5941,44 +5964,50 @@ impl<'doc> TextExtractor<'doc> {
         }
     }
 
+    // ── pdf_manipulator patch: a font is selected by its name or by an ExtGState ──
+    /// Selects the font `name` at `size`, as `Tf` and the `/Font` of an
+    /// ExtGState do.
+    fn select_font(&mut self, name: String, size: f32) -> Result<()> {
+        // Many PDFs set the font that is set already (e.g. after q/Q).
+        let state = self.state_stack.current();
+        if state.font_size == size && state.font_name.as_deref() == Some(name.as_str()) {
+            return Ok(());
+        }
+        // The buffer decodes bytes with the font set when it was created, so
+        // another font needs a new one.
+        self.flush_tj_span_buffer()?;
+        self.cached_current_font = self.font_named(&name);
+        // The writing mode is kept on the graphics state, where the advance
+        // reads it for every glyph.
+        let wmode = self.cached_current_font.as_deref().map_or(0, |font| font.wmode);
+        let state = self.state_stack.current_mut();
+        state.font_name = Some(name);
+        state.font_size = size;
+        state.text_wmode = wmode;
+        Ok(())
+    }
+
+    /// The font and size the ExtGState `name` of the resources in force sets.
+    /// The states are read once for each content stream's resources.
+    fn state_font_named(&mut self, name: &str) -> Option<(ObjectRef, f32)> {
+        if self.state_fonts.is_none() {
+            let found = match (self.document, &self.resources) {
+                (Some(document), Some(resources)) => state_fonts(document, resources),
+                _ => HashMap::new(),
+            };
+            self.state_fonts = Some(found);
+        }
+        self.state_fonts.as_ref()?.get(name).copied()
+    }
+    // ── end pdf_manipulator patch ──
+
     /// Execute a single operator.
     ///
     /// Updates the graphics state and extracts text as appropriate.
     fn execute_operator(&mut self, op: Operator) -> Result<()> {
         match op {
             // Text state operators
-            Operator::Tf { font, size } => {
-                // Skip flush + lookup when font name AND size haven't changed.
-                // Many PDFs redundantly set the same font (e.g., Tf after q/Q).
-                let same_font = {
-                    let state = self.state_stack.current();
-                    state.font_size == size && state.font_name.as_deref() == Some(font.as_str())
-                };
-                if !same_font {
-                    // Flush Tj buffer before changing font — the buffer decodes bytes
-                    // using the font set at creation time, so a font change requires a
-                    // new buffer to avoid decoding with the wrong ToUnicode CMap.
-                    self.flush_tj_span_buffer()?;
-
-                    // Cache font reference for advance_position_for_string
-                    // ── pdf_manipulator patch: a font the page names is read when its content selects it ──
-                    self.cached_current_font = self.font_named(&font);
-                    // ── end pdf_manipulator patch ──
-                    // Cache wmode on the graphics state so the advance hot
-                    // path branches on a single primitive read instead of
-                    // dereferencing the FontInfo every glyph.
-                    let new_wmode = self
-                        .cached_current_font
-                        .as_deref()
-                        .map(|f| f.wmode)
-                        .unwrap_or(0);
-
-                    let state = self.state_stack.current_mut();
-                    state.font_name = Some(font);
-                    state.font_size = size;
-                    state.text_wmode = new_wmode;
-                }
-            },
+            Operator::Tf { font, size } => self.select_font(font, size)?,
 
             // Text positioning operators
             Operator::Tm { a, b, c, d, e, f } => {
@@ -6097,45 +6126,14 @@ impl<'doc> TextExtractor<'doc> {
                     self.flush_tj_span_buffer()?;
                 }
 
-                let state = self.state_stack.current_mut();
-                state.text_matrix = Matrix { a, b, c, d, e, f };
-                state.text_line_matrix = state.text_matrix;
+                self.state_stack
+                    .current_mut()
+                    .apply_text(&Operator::Tm { a, b, c, d, e, f });
             },
-            Operator::Td { tx, ty } => {
+            Operator::Td { .. } | Operator::TD { .. } | Operator::TStar => {
                 // Flush Tj buffer before changing text position
                 self.flush_tj_span_buffer()?;
-                let state = self.state_stack.current_mut();
-                // Per ISO 32000-1:2008 §9.4.2, Table 108:
-                // Tlm_new = T(tx,ty) × Tlm_old
-                // The translation is in text-line space, so it must be
-                // pre-multiplied to be scaled by the existing Tlm transform.
-                let tm = Matrix::translation(tx, ty);
-                state.text_line_matrix = tm.multiply(&state.text_line_matrix);
-                state.text_matrix = state.text_line_matrix;
-            },
-            Operator::TD { tx, ty } => {
-                // Flush Tj buffer before changing text position
-                self.flush_tj_span_buffer()?;
-
-                // TD is like Td but also sets leading
-                let state = self.state_stack.current_mut();
-                state.leading = -ty;
-                // Per ISO 32000-1:2008 §9.4.2: Tlm_new = T(tx,ty) × Tlm_old
-                let tm = Matrix::translation(tx, ty);
-                state.text_line_matrix = tm.multiply(&state.text_line_matrix);
-                state.text_matrix = state.text_line_matrix;
-            },
-            Operator::TStar => {
-                // Flush Tj buffer before moving to next line
-                self.flush_tj_span_buffer()?;
-
-                // Move to start of next line (using leading)
-                let leading = self.state_stack.current().leading;
-                let state = self.state_stack.current_mut();
-                // Per ISO 32000-1:2008 §9.4.2: Tlm_new = T(0,-TL) × Tlm_old
-                let tm = Matrix::translation(0.0, -leading);
-                state.text_line_matrix = tm.multiply(&state.text_line_matrix);
-                state.text_matrix = state.text_line_matrix;
+                self.state_stack.current_mut().apply_text(&op);
             },
 
             // Text showing operators
@@ -6425,14 +6423,7 @@ impl<'doc> TextExtractor<'doc> {
                 // Flush any pending span buffer before line break
                 self.flush_tj_span_buffer()?;
 
-                let leading = self.state_stack.current().leading;
-                {
-                    let state = self.state_stack.current_mut();
-                    // Per ISO 32000-1:2008 §9.4.2: Tlm_new = T(0,-TL) × Tlm_old
-                    let tm = Matrix::translation(0.0, -leading);
-                    state.text_line_matrix = tm.multiply(&state.text_line_matrix);
-                    state.text_matrix = state.text_line_matrix;
-                }
+                self.state_stack.current_mut().next_line();
 
                 if self.extract_spans {
                     if self.tj_span_buffer.is_none() {
@@ -6460,11 +6451,7 @@ impl<'doc> TextExtractor<'doc> {
                     let state = self.state_stack.current_mut();
                     state.word_space = word_space;
                     state.char_space = char_space;
-                    let leading = state.leading;
-                    // Per ISO 32000-1:2008 §9.4.2: Tlm_new = T(0,-TL) × Tlm_old
-                    let tm = Matrix::translation(0.0, -leading);
-                    state.text_line_matrix = tm.multiply(&state.text_line_matrix);
-                    state.text_matrix = state.text_line_matrix;
+                    state.next_line();
                 }
 
                 if self.extract_spans {
@@ -6482,23 +6469,13 @@ impl<'doc> TextExtractor<'doc> {
             },
 
             // Text state parameters
-            Operator::Tc { char_space } => {
-                self.state_stack.current_mut().char_space = char_space;
-            },
-            Operator::Tw { word_space } => {
-                self.state_stack.current_mut().word_space = word_space;
-            },
-            Operator::Tz { scale } => {
-                self.state_stack.current_mut().horizontal_scaling = scale;
-            },
-            Operator::TL { leading } => {
-                self.state_stack.current_mut().leading = leading;
-            },
-            Operator::Ts { rise } => {
-                self.state_stack.current_mut().text_rise = rise;
-            },
-            Operator::Tr { render } => {
-                self.state_stack.current_mut().render_mode = render;
+            Operator::Tc { .. }
+            | Operator::Tw { .. }
+            | Operator::Tz { .. }
+            | Operator::TL { .. }
+            | Operator::Ts { .. }
+            | Operator::Tr { .. } => {
+                self.state_stack.current_mut().apply_text(&op);
             },
 
             // Graphics state operators
@@ -7066,27 +7043,13 @@ impl<'doc> TextExtractor<'doc> {
                 self.state_stack.current_mut().flatness = tolerance;
             },
             Operator::SetExtGState { dict_name } => {
-                // ExtGState operator - set graphics state from resource dictionary
-                // PDF Spec: ISO 32000-1:2008, Section 8.4.5
-                //
-                // This operator references an ExtGState dictionary in the page resources
-                // that contains transparency, blend modes, and other graphics state parameters.
-                //
-                // For now, we log the usage. Full implementation would require:
-                // 1. Access to page resources (/ExtGState dictionary)
-                // 2. Loading the named dictionary
-                // 3. Extracting /CA (fill alpha), /ca (stroke alpha), /BM (blend mode), etc.
-                // 4. Updating graphics state accordingly
-                //
-                // Future enhancement: Pass resources to text extractor for full support
-                log::debug!(
-                    "ExtGState '{}' referenced (transparency/blend modes not yet fully supported)",
-                    dict_name
-                );
-
-                // Apply default transparency values for now
-                // In a full implementation, we would look up dict_name in resources
-                // and apply the actual values from the ExtGState dictionary
+                // Of what the state sets, the text read here depends on the font
+                // alone; transparency and blend modes change no text.
+                if let Some((font, size)) = self.state_font_named(&dict_name) {
+                    let key = state_font_key(font);
+                    self.deferred_fonts.insert(key.clone(), font);
+                    self.select_font(key, size)?;
+                }
             },
             Operator::PaintShading { name } => {
                 // Shading operator - paint gradient/shading pattern
@@ -7148,9 +7111,7 @@ impl<'doc> TextExtractor<'doc> {
             // "At the beginning of a text object, Tm and Tlm shall be
             // initialized to the identity matrix."
             Operator::BeginText => {
-                let state = self.state_stack.current_mut();
-                state.text_matrix = Matrix::identity();
-                state.text_line_matrix = Matrix::identity();
+                self.state_stack.current_mut().apply_text(&op);
             },
             Operator::EndText => {
                 // Flush any pending text buffer at end of text object
@@ -7540,8 +7501,8 @@ impl<'doc> TextExtractor<'doc> {
                 log::debug!("Processing Form XObject: {}", name);
 
                 // Pre-decode resource check: if the XObject's own /Resources has
-                // neither /Font nor /XObject entries, it cannot render text directly
-                // and cannot invoke nested XObjects. Skip it without decoding the
+                // neither /Font nor /XObject entries, and no ExtGState that sets a font,
+                // it cannot render text directly and cannot invoke nested XObjects. Skip it without decoding the
                 // stream, which avoids expensive FlateDecode decompression.
                 if let Some(xobj_resources) = xobject_dict.get("Resources") {
                     let xobj_res = if let Some(res_ref) = xobj_resources.as_reference() {
@@ -7554,7 +7515,7 @@ impl<'doc> TextExtractor<'doc> {
                         if let Some(res_dict) = res_obj.as_dict() {
                             let has_font = res_dict.contains_key("Font");
                             let has_xobject = res_dict.contains_key("XObject");
-                            if !has_font && !has_xobject {
+                            if !has_font && !has_xobject && state_fonts(doc, res_obj).is_empty() {
                                 log::debug!(
                                     "Skipping Form XObject '{}': no Font/XObject in Resources",
                                     name
@@ -7650,6 +7611,7 @@ impl<'doc> TextExtractor<'doc> {
                 let saved_fonts;
                 let saved_resources;
                 let saved_xobj_cache;
+                let saved_state_fonts;
 
                 if has_own_resources {
                     // ── pdf_manipulator patch: the deferred fonts are saved with the loaded ones ──
@@ -7657,6 +7619,7 @@ impl<'doc> TextExtractor<'doc> {
                     // ── end pdf_manipulator patch ──
                     saved_resources = self.resources.clone();
                     saved_xobj_cache = Some(std::mem::take(&mut self.cached_xobject_refs));
+                    saved_state_fonts = self.state_fonts.take();
 
                     // Safety: has_own_resources was set by contains_key("Resources")
                     // so get("Resources") will always return Some here
@@ -7685,6 +7648,7 @@ impl<'doc> TextExtractor<'doc> {
                     saved_fonts = None;
                     saved_resources = None;
                     saved_xobj_cache = None;
+                    saved_state_fonts = None;
                 }
 
                 // Track span count for result caching
@@ -7907,7 +7871,11 @@ impl<'doc> TextExtractor<'doc> {
                 // ── pdf_manipulator patch: the deferred fonts come back with the loaded ones ──
                 if let Some((fonts, deferred)) = saved_fonts {
                     self.fonts = fonts;
-                    self.deferred_fonts = deferred;
+                    // The spans of the form go on naming the fonts its ExtGStates
+                    // set, whose names mean the same everywhere.
+                    let set = std::mem::replace(&mut self.deferred_fonts, deferred);
+                    self.deferred_fonts
+                        .extend(set.into_iter().filter(|(name, _)| is_state_font_key(name)));
                 }
                 // ── end pdf_manipulator patch ──
                 if let Some(res) = saved_resources {
@@ -7915,6 +7883,7 @@ impl<'doc> TextExtractor<'doc> {
                 }
                 if let Some(cache) = saved_xobj_cache {
                     self.cached_xobject_refs = cache;
+                    self.state_fonts = saved_state_fonts;
                 }
                 // Re-evaluate ink exclusion against the restored color space
                 // and resources. The XObject may have set an excluded ink that
@@ -8063,6 +8032,7 @@ impl<'doc> TextExtractor<'doc> {
             rtl_draw_logical: false,
             mirrored: buffer.mirrored,
             page_rotation_applied: 0,
+            ink: buffer.ink,
         };
         self.span_sequence_counter += 1;
 
@@ -8451,6 +8421,15 @@ impl<'doc> TextExtractor<'doc> {
             height,
         };
 
+        let ink = state
+            .font_name
+            .as_ref()
+            .and_then(|name| self.font_named(name))
+            .and_then(|font| {
+                let codes = cluster.iter().filter_map(|shown| u16::try_from(shown.code).ok());
+                crate::fonts::ink::ink_extent(&font, codes)
+            });
+
         // Step 3: Convert characters to Unicode string
         // Use same decoding as existing code
         let mut unicode_text = if let Some(font_name) = state.font_name.as_ref() {
@@ -8612,6 +8591,7 @@ impl<'doc> TextExtractor<'doc> {
             rtl_draw_logical: false,
             mirrored: run_is_mirrored(&state.ctm.multiply(&state.text_matrix)),
             page_rotation_applied: 0,
+            ink,
         };
 
         // Step 6: Increment sequence counter and add to spans
@@ -8744,9 +8724,6 @@ impl<'doc> TextExtractor<'doc> {
     fn advance_position_for_string(&mut self, text: &[u8]) -> Result<f32> {
         let state = self.state_stack.current();
         let font_size = state.font_size;
-        let horizontal_scaling = state.horizontal_scaling;
-        let char_space = state.char_space;
-        let word_space = state.word_space;
         let wmode = state.text_wmode;
 
         let font = self.cached_current_font.as_deref();
@@ -8758,10 +8735,7 @@ impl<'doc> TextExtractor<'doc> {
         // Assumes FontMatrix[1] = 0 (no glyph-axis rotation), which holds for all
         // standard fonts and virtually all Type3 fonts encountered in practice.
         let font_matrix_a = font.map(|f| f.font_matrix_a).unwrap_or(0.001);
-        let fs_factor = font_size * font_matrix_a;
-        let hs_factor = horizontal_scaling / 100.0;
-        let cs_hs = char_space * hs_factor;
-        let ws_hs = word_space * hs_factor;
+        let advance = state.show_advance(font_matrix_a);
 
         let total_width = if let Some(font) = font {
             if font.subtype != "Type0" {
@@ -8769,11 +8743,7 @@ impl<'doc> TextExtractor<'doc> {
                 let width_table = font.get_byte_to_width_table();
                 let mut w_sum = 0.0f32;
                 for &byte in text {
-                    let mut w = width_table[byte as usize] * fs_factor * hs_factor;
-                    w += cs_hs;
-                    if byte == 0x20 {
-                        w += ws_hs;
-                    }
+                    let w = advance.horizontal(width_table[byte as usize], byte == 0x20);
                     w_sum += w;
                 }
                 w_sum
@@ -8783,17 +8753,13 @@ impl<'doc> TextExtractor<'doc> {
                 // codespace, not hardcoded to 2. Per ISO 32000-1:2008 §9.7.6.2.
                 let mut w_sum = 0.0f32;
                 for (cid, nbytes) in TextCharIter::new(text, Some(font)) {
-                    let mut w = font.get_glyph_width(cid) * fs_factor * hs_factor;
-                    w += cs_hs;
                     // Per ISO 32000-1:2008 §9.3.3: Tw applies ONLY to the
                     // single-byte character code 32, never to the byte value 32
                     // inside a multi-byte code. `TextCharIter` yields the raw
                     // code plus its byte width, so gate on a single-byte 32 — a
                     // 2-byte CID #32 (0x0020) in an Identity-H/CJK font must not
                     // take Tw (it would over-advance and mis-position the run).
-                    if nbytes == 1 && cid == 32 {
-                        w += ws_hs;
-                    }
+                    let w = advance.horizontal(font.get_glyph_width(cid), nbytes == 1 && cid == 32);
                     w_sum += w;
                 }
                 w_sum
@@ -8809,19 +8775,15 @@ impl<'doc> TextExtractor<'doc> {
                 let mut w_sum = 0.0f32;
                 for (cid, nbytes) in TextCharIter::new(text, Some(font)) {
                     let w1y = font.get_vertical_metrics(cid).w1y;
-                    let mut w = w1y * fs_factor;
-                    w += char_space;
-                    if nbytes == 1 && cid == 32 {
-                        w += word_space;
-                    }
+                    let w = advance.vertical(w1y, nbytes == 1 && cid == 32);
                     w_sum += w;
                 }
                 w_sum
             }
         } else {
             // No font: use default width
-            let default_w = 500.0 * fs_factor * hs_factor + cs_hs;
-            let space_w = default_w + ws_hs;
+            let default_w = advance.horizontal(500.0, false);
+            let space_w = advance.horizontal(500.0, true);
             let mut w_sum = 0.0f32;
             for &byte in text {
                 w_sum += if byte == 0x20 { space_w } else { default_w };
@@ -8851,9 +8813,6 @@ impl<'doc> TextExtractor<'doc> {
 
         let state = self.state_stack.current();
         let font_size = state.font_size;
-        let horizontal_scaling = state.horizontal_scaling;
-        let char_space = state.char_space;
-        let word_space = state.word_space;
         let wmode = state.text_wmode;
 
         // Disjoint field borrows: cached_current_font (immutable) + tj_span_buffer (mutable)
@@ -8864,15 +8823,13 @@ impl<'doc> TextExtractor<'doc> {
         // Assumes FontMatrix[1] = 0 (no glyph-axis rotation), which holds for all
         // standard fonts and virtually all Type3 fonts encountered in practice.
         let font_matrix_a = font.map(|f| f.font_matrix_a).unwrap_or(0.001);
-        let fs_factor = font_size * font_matrix_a;
-        let hs_factor = horizontal_scaling / 100.0;
-        let cs_hs = char_space * hs_factor;
-        let ws_hs = word_space * hs_factor;
+        let advance = state.show_advance(font_matrix_a);
         // Safety: tj_span_buffer is always initialized via begin_text_object()
         let buffer = self
             .tj_span_buffer
             .as_mut()
             .expect("tj_span_buffer initialized in begin_text_object");
+        buffer.note_ink(font, text);
 
         let total_width = if let Some(font) = font {
             if font.subtype != "Type0" {
@@ -8892,11 +8849,7 @@ impl<'doc> TextExtractor<'doc> {
                                 let width_table = font.get_byte_to_width_table();
                                 let mut w_sum = 0.0f32;
                                 for &byte in text {
-                                    let mut w = width_table[byte as usize] * fs_factor * hs_factor;
-                                    w += cs_hs;
-                                    if byte == 0x20 {
-                                        w += ws_hs;
-                                    }
+                                    let w = advance.horizontal(width_table[byte as usize], byte == 0x20);
                                     w_sum += w;
                                 }
                                 let char_count = decoded.chars().count();
@@ -8949,11 +8902,7 @@ impl<'doc> TextExtractor<'doc> {
                         }
                     }
                     // Width calculation
-                    let mut w = width_table[byte as usize] * fs_factor * hs_factor;
-                    w += cs_hs;
-                    if byte == 0x20 {
-                        w += ws_hs;
-                    }
+                    let w = advance.horizontal(width_table[byte as usize], byte == 0x20);
                     w_sum += w;
                     // Track per-character advance widths
                     // Count the characters this code produced, not the bytes.
@@ -8988,14 +8937,10 @@ impl<'doc> TextExtractor<'doc> {
                 buffer.append(text)?;
                 let mut w_sum = 0.0f32;
                 for (char_code, nbytes) in TextCharIter::new(text, Some(font)) {
-                    let mut w = font.get_glyph_width(char_code) * fs_factor * hs_factor;
-                    w += cs_hs;
                     // Per ISO 32000-1:2008 §9.3.3: Tw applies only to the
                     // single-byte character code 32 — a 2-byte CID 32 inside
                     // an Identity-H/CJK font must not take Tw.
-                    if nbytes == 1 && char_code == 32 {
-                        w += ws_hs;
-                    }
+                    let w = advance.horizontal(font.get_glyph_width(char_code), nbytes == 1 && char_code == 32);
                     w_sum += w;
                     buffer.char_widths.push(w);
                 }
@@ -9011,13 +8956,9 @@ impl<'doc> TextExtractor<'doc> {
                 let mut w_sum = 0.0f32;
                 for (char_code, nbytes) in TextCharIter::new(text, Some(font)) {
                     let w1y = font.get_vertical_metrics(char_code).w1y;
-                    let mut w = w1y * fs_factor;
-                    w += char_space;
                     // Per ISO 32000-1:2008 §9.3.3: Tw applies only to the
                     // single-byte character code 32.
-                    if nbytes == 1 && char_code == 32 {
-                        w += word_space;
-                    }
+                    let w = advance.vertical(w1y, nbytes == 1 && char_code == 32);
                     w_sum += w;
                     buffer.char_widths.push(w);
                 }
@@ -9026,8 +8967,8 @@ impl<'doc> TextExtractor<'doc> {
         } else {
             // No font: decode as ASCII + use default widths
             buffer.append(text)?;
-            let default_w = 500.0 * fs_factor * hs_factor + cs_hs;
-            let space_w = default_w + ws_hs;
+            let default_w = advance.horizontal(500.0, false);
+            let space_w = advance.horizontal(500.0, true);
             let mut w_sum = 0.0f32;
             for &byte in text {
                 let w = if byte == 0x20 { space_w } else { default_w };
@@ -9060,9 +9001,6 @@ impl<'doc> TextExtractor<'doc> {
 
         let state = self.state_stack.current();
         let font_size = state.font_size;
-        let horizontal_scaling = state.horizontal_scaling;
-        let char_space = state.char_space;
-        let word_space = state.word_space;
         let wmode = state.text_wmode;
 
         let font = self.cached_current_font.as_deref();
@@ -9072,10 +9010,8 @@ impl<'doc> TextExtractor<'doc> {
         // Assumes FontMatrix[1] = 0 (no glyph-axis rotation), which holds for all
         // standard fonts and virtually all Type3 fonts encountered in practice.
         let font_matrix_a = font.map(|f| f.font_matrix_a).unwrap_or(0.001);
-        let fs_factor = font_size * font_matrix_a;
-        let hs_factor = horizontal_scaling / 100.0;
-        let cs_hs = char_space * hs_factor;
-        let ws_hs = word_space * hs_factor;
+        let advance = state.show_advance(font_matrix_a);
+        buffer.note_ink(font, text);
 
         let total_width = if let Some(font) = font {
             if font.subtype != "Type0" {
@@ -9104,11 +9040,7 @@ impl<'doc> TextExtractor<'doc> {
                                 let width_table = font.get_byte_to_width_table();
                                 let mut w_sum = 0.0f32;
                                 for &byte in text {
-                                    let mut w = width_table[byte as usize] * fs_factor * hs_factor;
-                                    w += cs_hs;
-                                    if byte == 0x20 {
-                                        w += ws_hs;
-                                    }
+                                    let w = advance.horizontal(width_table[byte as usize], byte == 0x20);
                                     w_sum += w;
                                 }
                                 let char_count = decoded.chars().count();
@@ -9170,11 +9102,7 @@ impl<'doc> TextExtractor<'doc> {
                             }
                         }
                     }
-                    let mut w = width_table[byte as usize] * fs_factor * hs_factor;
-                    w += cs_hs;
-                    if byte == 0x20 {
-                        w += ws_hs;
-                    }
+                    let w = advance.horizontal(width_table[byte as usize], byte == 0x20);
                     w_sum += w;
                     // Count the characters this code produced, not the bytes.
                     // `unicode` is a `String`, so its `len()` is a byte count:
@@ -9211,11 +9139,7 @@ impl<'doc> TextExtractor<'doc> {
                 // codespace range (§9.7.5).
                 let mut w_sum = 0.0f32;
                 for (cid, nbytes) in TextCharIter::new(text, Some(font)) {
-                    let mut w = font.get_glyph_width(cid) * fs_factor * hs_factor;
-                    w += cs_hs;
-                    if nbytes == 1 && cid == 32 {
-                        w += ws_hs;
-                    }
+                    let w = advance.horizontal(font.get_glyph_width(cid), nbytes == 1 && cid == 32);
                     w_sum += w;
                     buffer.char_widths.push(w);
                 }
@@ -9230,11 +9154,7 @@ impl<'doc> TextExtractor<'doc> {
                 let mut w_sum = 0.0f32;
                 for (cid, nbytes) in TextCharIter::new(text, Some(font)) {
                     let w1y = font.get_vertical_metrics(cid).w1y;
-                    let mut w = w1y * fs_factor;
-                    w += char_space;
-                    if nbytes == 1 && cid == 32 {
-                        w += word_space;
-                    }
+                    let w = advance.vertical(w1y, nbytes == 1 && cid == 32);
                     w_sum += w;
                     buffer.char_widths.push(w);
                 }
@@ -9242,8 +9162,8 @@ impl<'doc> TextExtractor<'doc> {
             }
         } else {
             buffer.append(text)?;
-            let default_w = 500.0 * fs_factor * hs_factor + cs_hs;
-            let space_w = default_w + ws_hs;
+            let default_w = advance.horizontal(500.0, false);
+            let space_w = advance.horizontal(500.0, true);
             let mut w_sum = 0.0f32;
             for &byte in text {
                 let w = if byte == 0x20 { space_w } else { default_w };
@@ -9378,6 +9298,7 @@ impl<'doc> TextExtractor<'doc> {
             rtl_draw_logical: false,
             mirrored: run_is_mirrored(&state.ctm.multiply(&state.text_matrix)),
             page_rotation_applied: 0,
+            ink: None,
         };
         self.span_sequence_counter += 1;
 
@@ -9408,17 +9329,7 @@ impl<'doc> TextExtractor<'doc> {
     /// not apply in vertical mode. The matrix-side axis-swap lives in
     /// `advance_text_matrix`.
     fn advance_position_for_offset(&mut self, offset: f32) -> Result<()> {
-        let state = self.state_stack.current();
-        let font_size = state.font_size;
-        let horizontal_scaling = state.horizontal_scaling;
-        let wmode = state.text_wmode;
-
-        let tx = if wmode == 0 {
-            -offset / 1000.0 * font_size * horizontal_scaling / 100.0
-        } else {
-            -offset / 1000.0 * font_size
-        };
-
+        let tx = self.state_stack.current().offset_advance(offset);
         self.state_stack.current_mut().advance_text_matrix(tx);
 
         Ok(())
@@ -9438,12 +9349,7 @@ impl<'doc> TextExtractor<'doc> {
         let Some(last) = buffer.char_widths.last_mut() else {
             return;
         };
-        let state = self.state_stack.current();
-        let adv = if state.text_wmode == 0 {
-            -offset / 1000.0 * state.font_size * state.horizontal_scaling / 100.0
-        } else {
-            -offset / 1000.0 * state.font_size
-        };
+        let adv = self.state_stack.current().offset_advance(offset);
         *last += adv;
         buffer.accumulated_width += adv;
     }
@@ -9637,6 +9543,7 @@ impl<'doc> TextExtractor<'doc> {
                     rtl_draw_logical: false,
                     mirrored: buffer.mirrored,
                     page_rotation_applied: 0,
+                    ink: buffer.ink,
                 };
                 self.span_sequence_counter += 1;
 
@@ -9673,9 +9580,6 @@ impl<'doc> TextExtractor<'doc> {
         // Get current state values
         let state = self.state_stack.current();
         let font_size = state.font_size;
-        let horizontal_scaling = state.horizontal_scaling;
-        let char_space = state.char_space;
-        let word_space = state.word_space;
         let fill_color_rgb = state.fill_color_rgb;
         let ctm = state.ctm;
         let wmode = state.text_wmode;
@@ -9720,9 +9624,8 @@ impl<'doc> TextExtractor<'doc> {
             // Assumes FontMatrix[1] = 0 (no glyph-axis rotation), which holds for all
             // standard fonts and virtually all Type3 fonts encountered in practice.
             let font_matrix_a = font.map(|f| f.font_matrix_a).unwrap_or(0.001);
-            let fs_factor = font_size * font_matrix_a;
-            let hs_factor = horizontal_scaling / 100.0;
-            let glyph_width_user_space = glyph_width_font_units * fs_factor * hs_factor;
+            let advance = state.show_advance(font_matrix_a);
+            let glyph_width_user_space = advance.glyph(glyph_width_font_units);
 
             // Advance along the active writing axis per ISO 32000-1 §9.4.4:
             //   horizontal: tx = (w0 * Tfs + Tc + Tw) * Th
@@ -9734,18 +9637,12 @@ impl<'doc> TextExtractor<'doc> {
             // happens to be 32.
             let ws_applies = char_code == 32 && nbytes == 1;
             let mut tx = if wmode == 0 {
-                glyph_width_user_space
-                    + char_space * hs_factor
-                    + if ws_applies {
-                        word_space * hs_factor
-                    } else {
-                        0.0
-                    }
+                advance.horizontal(glyph_width_font_units, ws_applies)
             } else {
                 let w1y = font
                     .map(|f| f.get_vertical_metrics(char_code).w1y)
                     .unwrap_or(crate::fonts::VerticalMetrics::SPEC_DEFAULT.w1y);
-                w1y * fs_factor + char_space + if ws_applies { word_space } else { 0.0 }
+                advance.vertical(w1y, ws_applies)
             };
 
             // For TextChar, we use the device-space width
@@ -10223,6 +10120,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -10905,6 +10803,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -10942,6 +10841,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -11834,6 +11734,7 @@ mod tests {
             rtl_draw_logical: false,
             mirrored: false,
             page_rotation_applied: 0,
+            ink: None,
         }
     }
 
@@ -12861,6 +12762,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -12893,6 +12795,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -12950,6 +12853,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             };
 
         // (glyph, Helvetica per-em advance width)
@@ -13015,6 +12919,7 @@ mod tests {
             rtl_draw_logical: false,
             mirrored: false,
             page_rotation_applied: 0,
+            ink: None,
         };
 
         // Stroke pass + fill pass at ~2 % of advance apart.
@@ -13076,6 +12981,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             });
         }
 
@@ -13279,6 +13185,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -13311,6 +13218,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -13340,6 +13248,7 @@ mod tests {
                 text_rise: 0.0,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
                 artifact_type: None,
                 text: "Hello".to_string(),
                 bbox: Rect::new(100.0, 700.0, 30.0, 12.0),
@@ -13372,6 +13281,7 @@ mod tests {
                 text_rise: 0.0,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
                 artifact_type: None,
                 text: "World".to_string(),
                 bbox: Rect::new(131.0, 700.0, 30.0, 12.0), // 1pt gap
@@ -13447,6 +13357,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -13479,6 +13390,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -13530,6 +13442,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -13562,6 +13475,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -13606,6 +13520,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -13638,6 +13553,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -13670,6 +13586,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -16108,6 +16025,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -16140,6 +16058,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -16182,6 +16101,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -16214,6 +16134,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -16316,6 +16237,7 @@ mod tests {
             rtl_draw_logical: false,
             mirrored: false,
             page_rotation_applied: 0,
+            ink: None,
         }];
 
         extractor.split_fused_words();
@@ -16359,6 +16281,7 @@ mod tests {
             rtl_draw_logical: false,
             mirrored: false,
             page_rotation_applied: 0,
+            ink: None,
         }];
 
         extractor.split_fused_words();
@@ -16549,6 +16472,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -16581,6 +16505,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -16669,6 +16594,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -16701,6 +16627,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -17009,6 +16936,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -17041,6 +16969,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -17256,6 +17185,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -17288,6 +17218,7 @@ mod tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -17837,6 +17768,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -17869,6 +17801,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -17920,6 +17853,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -17952,6 +17886,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -18003,6 +17938,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -18035,6 +17971,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -18092,6 +18029,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -18124,6 +18062,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -18173,6 +18112,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -18205,6 +18145,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -18251,6 +18192,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -18283,6 +18225,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -18333,6 +18276,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -18365,6 +18309,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -18410,6 +18355,7 @@ mod profile_based_space_tests {
             rtl_draw_logical: false,
             mirrored: false,
             page_rotation_applied: 0,
+            ink: None,
         }
     }
 
@@ -18546,6 +18492,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -18578,6 +18525,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 
@@ -18637,6 +18585,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
             TextSpan {
                 provenance: None,
@@ -18669,6 +18618,7 @@ mod profile_based_space_tests {
                 rtl_draw_logical: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                ink: None,
             },
         ];
 

@@ -173,6 +173,24 @@ mod redact_random;
 #[cfg(feature = "rendering")]
 mod redact_save;
 #[cfg(feature = "rendering")]
+mod redact_beside_content;
+#[cfg(feature = "rendering")]
+mod redact_glyph_names;
+#[cfg(feature = "rendering")]
+mod redact_line_boxes;
+#[cfg(feature = "rendering")]
+mod redact_overhang;
+#[cfg(feature = "rendering")]
+mod redact_shared_content;
+#[cfg(feature = "rendering")]
+mod redact_staged;
+#[cfg(feature = "rendering")]
+mod redact_type1;
+#[cfg(feature = "rendering")]
+mod redact_text_random;
+#[cfg(feature = "rendering")]
+mod redact_text_state;
+#[cfg(feature = "rendering")]
 mod render_fit_crop;
 #[cfg(feature = "rendering")]
 mod render_gaps;
@@ -182,6 +200,8 @@ mod render_region_crop;
 mod render_resampling;
 #[cfg(feature = "rendering")]
 mod render_stream;
+#[cfg(feature = "rendering")]
+mod render_text_advance;
 mod scan_proof;
 mod row_snapping_same;
 #[cfg(feature = "extract")]
@@ -198,6 +218,11 @@ mod text_dense_baseline;
 #[cfg(feature = "rendering")]
 mod text_render_modes;
 mod text_search_agree;
+#[cfg(feature = "rendering")]
+mod text_standard_widths;
+mod text_state_font;
+#[cfg(feature = "rendering")]
+mod text_symbol_codes;
 mod text_tj_chunks;
 #[cfg(feature = "rendering")]
 mod watermark_positions;

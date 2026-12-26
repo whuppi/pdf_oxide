@@ -367,6 +367,10 @@ fn redaction_report(report: &dispatch::RedactionReportRow) -> Vec<u8> {
     w.put_i32("imagesRemoved", report.images_removed as i32);
     w.put_i32("pathsPruned", report.paths_pruned as i32);
     w.put_i32("xobjectsSpecialized", report.xobjects_specialized as i32);
+    w.put_bool("hasBookmarks", report.has_bookmarks);
+    w.put_bool("hasMetadata", report.has_metadata);
+    w.put_bool("hasAttachments", report.has_attachments);
+    w.put_bool("hasFormValues", report.has_form_values);
     w.finish()
 }
 

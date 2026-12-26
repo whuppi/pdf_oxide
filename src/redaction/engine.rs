@@ -1,29 +1,104 @@
 //! Font metrics for the redaction pass: glyph widths and encodings come from
-//! the page's own `FontInfo`, the same source the text extractor reads, so the
-//! redactor's geometry cannot diverge from extraction.
+//! the page's own `FontInfo`, the same source the text extractor reads, and
+//! the text state and advances from the graphics state both keep, so the
+//! redactor's geometry cannot diverge from extraction. They part in one place:
+//! where the file states no width the extractor guesses one, and the redactor
+//! says it does not know.
 
 use super::text_engine::FontMetrics;
+use crate::content::graphics_state::Matrix;
+use crate::fonts::ink::GlyphInk;
 use crate::fonts::{Encoding, FontInfo};
+use crate::geometry::Rect;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 // ── pdf_manipulator patch: the font metrics the redaction pass reads ──
 
-/// [`FontMetrics`] over the real per-page `FontInfo` map (resource name
-/// → font). The single source of glyph widths is `FontInfo`
-/// (`get_glyph_width`) — the *same* metric the text extractor uses, so
-/// the redactor's geometry cannot diverge from extraction (DRY; feature
-/// plan §9 risk 1). An unknown font, or any composite/Type0 font, is
+/// A font as the redaction pass places its glyphs.
+#[derive(Clone)]
+pub struct ShownFont {
+    /// The font the text extractor reads.
+    pub info: Arc<FontInfo>,
+    /// The descriptor's `/MissingWidth`, when it states one.
+    pub missing_width: Option<f32>,
+    /// The glyph geometry of a Type 3 font.
+    pub type3: Option<Type3Glyphs>,
+    /// The width and the ink of each single-byte code, worked out when the
+    /// code is first shown.
+    codes: OnceLock<Box<[OnceLock<(Option<f32>, Option<GlyphInk>)>; 256]>>,
+}
+
+impl ShownFont {
+    /// A font of the metrics `info`, with what the pass reads beside them.
+    pub fn new(info: FontInfo, missing_width: Option<f32>, type3: Option<Type3Glyphs>) -> Self {
+        Self { info: Arc::new(info), missing_width, type3, codes: OnceLock::new() }
+    }
+
+    /// The width the file states for `code`, and the ink of its glyph: `None`
+    /// when the embedded program cannot be read, and in a Type 3 font.
+    fn glyph(&self, code: u32) -> (Option<f32>, Option<GlyphInk>) {
+        match u8::try_from(code) {
+            Ok(byte) if self.info.subtype != "Type0" => {
+                let codes = self.codes.get_or_init(|| Box::new([const { OnceLock::new() }; 256]));
+                *codes[usize::from(byte)].get_or_init(|| self.read_glyph(code))
+            },
+            _ => self.read_glyph(code),
+        }
+    }
+
+    fn read_glyph(&self, code: u32) -> (Option<f32>, Option<GlyphInk>) {
+        let Ok(code) = u16::try_from(code) else { return (None, Some(GlyphInk::EM)) };
+        let ink = match self.type3 {
+            Some(_) => None,
+            None => self.info.glyph_band(code).ok(),
+        };
+        (self.info.stated_width(code).or(self.missing_width), ink)
+    }
+}
+
+/// The glyph geometry of a Type 3 font, whose glyph space is its own.
+#[derive(Clone)]
+pub struct Type3Glyphs {
+    /// The font's `/FontMatrix`: glyph space to text space.
+    pub matrix: Matrix,
+    /// The font's `/FontBBox` in glyph space, `None` when it states no area.
+    pub font_box: Option<Rect>,
+    /// By code, the box in glyph space the glyph's `d1` declares.
+    pub code_boxes: HashMap<u8, Rect>,
+}
+
+impl Type3Glyphs {
+    /// The box of `code` in glyph space. Along the baseline it is the glyph's
+    /// own, since the font's box would take in the neighbours of every glyph;
+    /// across it the font's box joins it, so a declared box that is too low
+    /// hides no ink.
+    fn glyph_box(&self, code: u32) -> Option<Rect> {
+        let own = u8::try_from(code).ok().and_then(|code| self.code_boxes.get(&code));
+        match (own, &self.font_box) {
+            (Some(own), Some(font)) => Some(Rect::from_points(
+                own.left(),
+                own.top().min(font.top()),
+                own.right(),
+                own.bottom().max(font.bottom()),
+            )),
+            (Some(only), None) | (None, Some(only)) => Some(*only),
+            (None, None) => None,
+        }
+    }
+}
+
+/// [`FontMetrics`] over a page's fonts (resource name → font). An unknown
+/// font, or any composite/Type0 font but the horizontal identity one, is
 /// reported non-simple so the engine refuses rather than under-redacts.
 #[derive(Clone)]
 pub struct FontInfoMetrics {
-    fonts: HashMap<String, Arc<FontInfo>>,
+    fonts: HashMap<String, ShownFont>,
 }
 
 impl FontInfoMetrics {
-    /// Build from a page's resolved `/Font` resources (resource name
-    /// → parsed [`FontInfo`]).
-    pub fn new(fonts: HashMap<String, Arc<FontInfo>>) -> Self {
+    /// Build from the fonts of a content stream's resources, by resource name.
+    pub fn new(fonts: HashMap<String, ShownFont>) -> Self {
         Self { fonts }
     }
 
@@ -38,28 +113,63 @@ impl FontInfoMetrics {
     /// custom CMaps (their code lengths and code→CID mapping are not
     /// reconstructable here), so those stay fail-closed.
     fn is_identity_h(&self, font: &str) -> bool {
-        self.fonts.get(font).is_some_and(|fi| {
-            fi.subtype == "Type0" && matches!(fi.encoding, Encoding::Identity) && fi.wmode == 0
+        self.fonts.get(font).is_some_and(|font| {
+            font.info.subtype == "Type0"
+                && matches!(font.info.encoding, Encoding::Identity)
+                && font.info.wmode == 0
         })
     }
 }
 
 impl FontMetrics for FontInfoMetrics {
-    fn width(&self, font: &str, code: u32) -> f32 {
-        match self.fonts.get(font) {
-            // `get_glyph_width` returns /1000 glyph-space units.
-            Some(fi) => fi.get_glyph_width(code.min(u32::from(u16::MAX)) as u16),
-            // Unknown font: full-em over-estimate (the show is refused
-            // anyway via `is_simple`, but never under-size a box).
-            None => 1000.0,
+    fn width(&self, font: &str, code: u32) -> Option<f32> {
+        self.fonts.get(font)?.glyph(code).0
+    }
+
+    fn measure(
+        &self,
+        font: &str,
+        codes: &[(u32, Vec<u8>)],
+        each: &mut dyn FnMut(Option<f32>, Option<GlyphInk>),
+    ) {
+        let font = self.fonts.get(font);
+        for (code, _) in codes {
+            match font {
+                Some(font) => {
+                    let (width, ink) = font.glyph(*code);
+                    each(width, ink);
+                },
+                None => each(None, None),
+            }
         }
+    }
+
+    fn glyph_to_text(&self, font: &str) -> f32 {
+        self.fonts
+            .get(font)
+            .and_then(|font| font.type3.as_ref())
+            .map_or(0.001, |glyphs| glyphs.matrix.a)
+    }
+
+    fn glyph_box(&self, font: &str, code: u32, advance: f32) -> Option<Rect> {
+        let font = self.fonts.get(font)?;
+        let Some(glyphs) = &font.type3 else {
+            return Some(font.glyph(code).1?.placed(advance));
+        };
+        let ink = super::classify::transform_bbox(&glyphs.glyph_box(code)?, &glyphs.matrix);
+        Some(Rect::from_points(
+            ink.left().min(advance).min(0.0),
+            ink.top(),
+            ink.right().max(advance).max(0.0),
+            ink.bottom(),
+        ))
     }
 
     fn is_simple(&self, font: &str) -> bool {
         // Only single-byte simple fonts have a reliable byte→code→width
         // path here. Type0/CID and unknown ⇒ refuse (fail closed).
         match self.fonts.get(font) {
-            Some(fi) => fi.subtype != "Type0",
+            Some(font) => font.info.subtype != "Type0",
             None => false,
         }
     }
@@ -93,7 +203,7 @@ impl FontMetrics for FontInfoMetrics {
         // single-byte code 32. It never applies to a byte value of 32 that
         // is part of a multi-byte code, so Identity-H glyphs never trigger
         // it. Simple fonts keep the single-byte-32 rule.
-        !self.is_identity_h(font) && code == 32
+        code == 32 && !self.is_identity_h(font)
     }
 
     fn redaction_safe_show(&self, font: &str, bytes: &[u8]) -> bool {

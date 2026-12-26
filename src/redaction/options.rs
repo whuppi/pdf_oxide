@@ -8,35 +8,17 @@
 
 use super::region::DEFAULT_EDGE_PADDING;
 
-/// What to do with Optional Content Groups (layers) during sanitization
-/// (ISO 32000-1:2008 §8.11; feature plan §4.6).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[non_exhaustive]
-pub enum OcgPolicy {
-    /// Keep all OCGs as-is (only geometric redaction is applied).
-    Keep,
-    /// Remove OFF-by-default groups and their `BDC … EMC` spans so a
-    /// hidden layer cannot be toggled back on. The default — a hidden
-    /// layer is the classic redaction leak.
-    #[default]
-    StripHidden,
-    /// Flatten to the default-visible configuration and discard the rest
-    /// of `/OCProperties`.
-    Flatten,
-}
-
 /// Options controlling a destructive redaction / sanitization pass.
 ///
 /// Defaults are *safe*: metadata, JavaScript and embedded files are
-/// scrubbed, hidden layers stripped, and an opaque overlay is drawn even
+/// scrubbed, and an opaque overlay is drawn even
 /// when the source `/Redact` annotation had no `/IC` (a transparent
 /// "removed" area is visually confusing and risks operator error —
 /// feature plan §4.2 step 4).
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct RedactionOptions {
-    /// Scrub document/XMP/image metadata (`/Info`, `/Metadata`,
-    /// `/PieceInfo`). Default `true`.
+    /// Scrub document/XMP/image metadata (`/Info`, `/Metadata`). Default `true`.
     pub scrub_metadata: bool,
     /// Remove document/field JavaScript and `/OpenAction`/`/AA`.
     /// Default `true`.
@@ -44,8 +26,6 @@ pub struct RedactionOptions {
     /// Remove `/EmbeddedFiles`, file annotations and `/AF` arrays.
     /// Default `true`.
     pub remove_embedded_files: bool,
-    /// Optional-content (layer) handling. Default [`OcgPolicy::StripHidden`].
-    pub optional_content: OcgPolicy,
     /// Minimum region edge padding in points. Default
     /// [`DEFAULT_EDGE_PADDING`]; the effective padding is
     /// `max(this, 0.02 * region_height)` (feature plan §4.1).
@@ -56,9 +36,6 @@ pub struct RedactionOptions {
     /// Draw a solid overlay even when no `/IC` was supplied.
     /// Default `true`.
     pub draw_overlay_when_no_ic: bool,
-    /// Emit ISO 32000-2 `Redaction` artifact tags when a structure tree
-    /// is present. Default `false`.
-    pub emit_redaction_artifacts: bool,
 }
 
 impl Default for RedactionOptions {
@@ -67,11 +44,9 @@ impl Default for RedactionOptions {
             scrub_metadata: true,
             remove_javascript: true,
             remove_embedded_files: true,
-            optional_content: OcgPolicy::StripHidden,
             edge_padding: DEFAULT_EDGE_PADDING,
             default_fill: [0.0, 0.0, 0.0],
             draw_overlay_when_no_ic: true,
-            emit_redaction_artifacts: false,
         }
     }
 }
@@ -108,6 +83,17 @@ pub struct RedactionReport {
     pub fonts_scrubbed: usize,
     /// Total bytes removed from the document (best-effort estimate).
     pub bytes_removed: u64,
+    // ── pdf_manipulator patch: the places a redaction leaves ──
+    /// The document has bookmarks.
+    pub has_bookmarks: bool,
+    /// The document has an XMP packet, or an `/Info` entry other than who made
+    /// the file and when.
+    pub has_metadata: bool,
+    /// The document lists attached files.
+    pub has_attachments: bool,
+    /// A form field that is left has a text value.
+    pub has_form_values: bool,
+    // ── end pdf_manipulator patch ──
 }
 
 #[cfg(test)]
@@ -120,16 +106,9 @@ mod tests {
         assert!(o.scrub_metadata);
         assert!(o.remove_javascript);
         assert!(o.remove_embedded_files);
-        assert_eq!(o.optional_content, OcgPolicy::StripHidden);
         assert_eq!(o.edge_padding, DEFAULT_EDGE_PADDING);
         assert_eq!(o.default_fill, [0.0, 0.0, 0.0]);
         assert!(o.draw_overlay_when_no_ic);
-        assert!(!o.emit_redaction_artifacts);
-    }
-
-    #[test]
-    fn default_ocg_policy_strips_hidden() {
-        assert_eq!(OcgPolicy::default(), OcgPolicy::StripHidden);
     }
 
     #[test]
@@ -151,12 +130,10 @@ mod tests {
     fn options_overridable_field_by_field() {
         let o = RedactionOptions {
             scrub_metadata: false,
-            optional_content: OcgPolicy::Keep,
             edge_padding: 3.0,
             ..RedactionOptions::default()
         };
         assert!(!o.scrub_metadata);
-        assert_eq!(o.optional_content, OcgPolicy::Keep);
         assert_eq!(o.edge_padding, 3.0);
         // untouched fields keep safe defaults
         assert!(o.remove_javascript);

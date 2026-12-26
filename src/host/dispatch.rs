@@ -1801,6 +1801,14 @@ pub struct RedactionReportRow {
     pub paths_pruned: usize,
     /// Shared XObjects/patterns/Type3 fonts cloned-and-specialized.
     pub xobjects_specialized: usize,
+    /// The document has bookmarks.
+    pub has_bookmarks: bool,
+    /// The document has metadata about its content.
+    pub has_metadata: bool,
+    /// The document lists attached files.
+    pub has_attachments: bool,
+    /// A form field that is left has a text value.
+    pub has_form_values: bool,
 }
 
 impl From<crate::redaction::RedactionReport> for RedactionReportRow {
@@ -1812,6 +1820,10 @@ impl From<crate::redaction::RedactionReport> for RedactionReportRow {
             images_removed: r.images_removed,
             paths_pruned: r.paths_pruned,
             xobjects_specialized: r.xobjects_specialized,
+            has_bookmarks: r.has_bookmarks,
+            has_metadata: r.has_metadata,
+            has_attachments: r.has_attachments,
+            has_form_values: r.has_form_values,
         }
     }
 }

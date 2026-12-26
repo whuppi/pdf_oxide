@@ -33,6 +33,8 @@ pub mod engine_state;
 /// Per-op dispatch units (entry + handler + linker anchor).
 pub mod ops;
 pub(crate) mod page_prune;
+pub(crate) mod redact_fonts;
+pub(crate) mod state_fonts;
 pub(crate) mod sanitize_objects;
 #[cfg(feature = "rendering")]
 pub(crate) mod chunked;
@@ -95,6 +97,7 @@ pub(crate) mod appearance_fill;
 pub mod images;
 pub mod image_embed;
 pub(crate) mod staged;
+pub(crate) mod staged_view;
 pub(crate) mod incremental;
 #[cfg(feature = "rendering")]
 pub(crate) mod named_glyphs;

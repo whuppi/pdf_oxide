@@ -351,7 +351,7 @@ pub use layout::PageText;
 pub use outline::{Destination, OutlineItem};
 // ── pdf_manipulator patch: the cosmetic-free redaction surface, without the whole-buffer entry ──
 pub use redaction::{
-    Classification, FontInfoMetrics, OcgPolicy, RedactionOptions,
+    Classification, FontInfoMetrics, RedactionOptions,
     RedactionRegion, RedactionReport, RegionSet,
 };
 // ── end pdf_manipulator patch ──

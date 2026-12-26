@@ -24,6 +24,8 @@ pub struct Std14Flags {
     pub is_courier: bool,
     /// Font is ZapfDingbats.
     pub is_zapf: bool,
+    /// Font is Symbol.
+    pub is_symbol: bool,
     /// Font name carries a Bold marker.
     pub is_bold: bool,
     /// Font name carries a BoldItalic marker.
@@ -163,6 +165,10 @@ pub struct FontInfo {
     /// is called per glyph and otherwise re-strips the subset prefix and
     /// re-scans a 15-name table every time.
     pub std14_memo: std::sync::OnceLock<Option<Std14Flags>>,
+    // ── pdf_manipulator patch: how far each glyph's ink reaches, worked out once ──
+    /// The ink of the glyphs asked for so far: [`FontInfo::ink_of`].
+    pub ink: super::ink::InkMemo,
+    // ── end pdf_manipulator patch ──
     /// Raw `/Differences` glyph names retained by character code (simple fonts).
     /// Populated alongside the `Encoding::Custom` map during `parse_encoding`,
     /// but unlike the Custom map (which stores the *resolved* char) this keeps the
@@ -1310,6 +1316,11 @@ impl FontInfo {
             let _ = truetype_cmap_lock.set(Some(desc_cmap));
         }
 
+        // ── pdf_manipulator patch: no bytes are no program ──
+        // A reference to an object the file does not have decodes to none.
+        let embedded_font_data = embedded_font_data.filter(|data| !data.is_empty());
+        // ── end pdf_manipulator patch ──
+
         // Parse CFF GID mapping ONLY for simple (non-Type0) fonts with embedded CFF data.
         // Type0/CID fonts use Identity-H encoding and CIDToGIDMap, not CFF Standard Encoding.
         //
@@ -1356,12 +1367,17 @@ impl FontInfo {
             None
         };
 
+        let ink = super::ink::InkMemo::of(
+            has_font_program && embedded_font_data.is_none() && Self::names_a_program(font_dict, doc),
+        );
+
         // Normalize ascent/descent from 1000ths-of-em to fraction-of-em.
         // PDF spec says these are in 1/1000 of em (glyph space units).
         // Fall back to standard font metrics for the 14 standard PDF fonts,
         // then to Poppler-compatible defaults (0.95 / -0.35).
         let (default_ascent, default_descent) =
-            standard_font_metrics(&base_font).unwrap_or((0.95, -0.35));
+            super::ink::standard_vertical(&base_font)
+                .map_or((0.95, -0.35), |font| (font.ascent, font.descent));
         let ascent = raw_ascent.map(|v| v / 1000.0).unwrap_or(default_ascent);
         // PDF Descent should be ≤ 0 (below baseline). Some PDFs store it as a positive
         // magnitude; Poppler normalizes by negating. Mirror that here.
@@ -1528,6 +1544,7 @@ impl FontInfo {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink,
             diff_glyph_names,
             wmode,
             cid_vertical_metrics,
@@ -2038,6 +2055,31 @@ impl FontInfo {
         (read_f32("Ascent"), read_f32("Descent"))
     }
 
+    // ── pdf_manipulator patch: a reference to no object embeds nothing ──
+    /// Whether the descriptor of the font or of its descendant names a program
+    /// that is in the file. A reference to an object the file does not have is
+    /// null, and an entry whose value is null is no entry (ISO 32000-1 §7.3.9 and
+    /// §7.3.10).
+    fn names_a_program(font_dict: &HashMap<String, Object>, doc: &PdfDocument) -> bool {
+        let descendant = font_dict
+            .get("DescendantFonts")
+            .and_then(|fonts| doc.resolve_object(fonts).ok())
+            .and_then(|fonts| doc.resolve_object(fonts.as_array()?.first()?).ok());
+        let descriptor = |font: &HashMap<String, Object>| {
+            font.get("FontDescriptor").and_then(|descriptor| doc.resolve_object(descriptor).ok())
+        };
+        [descriptor(font_dict), descendant.as_ref().and_then(Object::as_dict).and_then(descriptor)]
+            .iter()
+            .flatten()
+            .filter_map(Object::as_dict)
+            .flat_map(|descriptor| ["FontFile", "FontFile2", "FontFile3"].map(|key| descriptor.get(key)))
+            .flatten()
+            .any(|program| {
+                !matches!(doc.resolve_object(program), Ok(Object::Null) | Err(Error::ObjectNotFound(..)))
+            })
+    }
+    // ── end pdf_manipulator patch ──
+
     /// Extract embedded font data from a font dictionary's /FontDescriptor.
     /// Checks FontFile2 (TrueType), FontFile3 (CFF/OpenType), and FontFile (Type 1).
     fn extract_embedded_font_from_descriptor(
@@ -2070,20 +2112,12 @@ impl FontInfo {
             .any(|key| desc_dict.contains_key(*key));
         for key in &font_file_keys {
             if let Some(ff_obj) = desc_dict.get(*key) {
-                let ff_ref = match ff_obj.as_reference() {
-                    Some(r) => r,
-                    None => continue,
-                };
-                let ff_stream = match doc.load_object(ff_ref) {
+                // ── pdf_manipulator patch: a font not yet written has its program inline ──
+                let ff_stream = match doc.resolve_object(ff_obj) {
+                // ── end pdf_manipulator patch ──
                     Ok(obj) => obj,
                     Err(e) => {
-                        log::warn!(
-                            "Font '{}': Failed to load {} {:?}: {}",
-                            base_font,
-                            key,
-                            ff_ref,
-                            e
-                        );
+                        log::warn!("Font '{}': Failed to load {}: {}", base_font, key, e);
                         continue;
                     },
                 };
@@ -3045,27 +3079,59 @@ impl FontInfo {
                 }
             }
         }
-        // For standard 14 fonts without /Widths, use built-in metrics
-        if let Some(w) = self.get_standard_font_width(char_code) {
-            return w;
+        // ── pdf_manipulator patch: one width for a code, whoever asks ──
+        match u8::try_from(char_code) {
+            Ok(byte) if self.subtype != "Type0" => self.get_byte_to_width_table()[usize::from(byte)],
+            _ => self.default_width,
         }
-        self.default_width
+        // ── end pdf_manipulator patch ──
     }
 
-    /// The mark a `/Differences` glyph name of ZapfDingbats puts at `char_code`.
-    /// Whether this font is ZapfDingbats: asked for every glyph, so it is
-    /// answered from the memoized classification.
+    // ── pdf_manipulator patch: the width the file gives a code, never a guess ──
+    /// The width the file gives `char_code`, or `None` when it gives none and
+    /// [`Self::get_glyph_width`] answers with a typical one: the entry of
+    /// `/Widths` or `/W`, the `/DW` of a CID font (1000 when it is left out),
+    /// or the metrics of a standard font.
+    pub(crate) fn stated_width(&self, char_code: u16) -> Option<f32> {
+        if self.subtype == "Type0" {
+            let listed = self.cid_widths.as_ref().and_then(|widths| widths.get(&char_code));
+            return Some(listed.copied().unwrap_or(self.cid_default_width));
+        }
+        if let Some(widths) = &self.widths {
+            let index = u32::from(char_code).checked_sub(self.first_char?);
+            if let Some(width) = index.and_then(|index| widths.get(index as usize)) {
+                return Some(*width);
+            }
+        }
+        self.get_standard_font_width(char_code)
+    }
+    // ── end pdf_manipulator patch ──
+
+    // ── pdf_manipulator patch: the glyph names of the two symbol fonts ──
+    /// Whether this font is ZapfDingbats, from the memoized classification.
     fn is_zapf(&self) -> bool {
         self.std14_memo.get_or_init(|| self.classify_std14()).is_some_and(|font| font.is_zapf)
     }
 
-    fn zapf_named_char(&self, char_code: u32) -> Option<char> {
-        if !self.is_zapf() {
+    /// The character a `/Differences` glyph name puts at `char_code` in
+    /// ZapfDingbats or Symbol. Asked for every glyph of every font, so a font
+    /// without `/Differences` is answered first.
+    fn symbol_font_named_char(&self, char_code: u32) -> Option<char> {
+        if self.diff_glyph_names.is_empty() {
+            return None;
+        }
+        let font = (*self.std14_memo.get_or_init(|| self.classify_std14()))?;
+        if !font.is_zapf && !font.is_symbol {
             return None;
         }
         let name = self.diff_glyph_names.get(&u8::try_from(char_code).ok()?)?;
-        crate::fonts::zapf_names::zapf_glyph_name_to_char(name)
+        if font.is_zapf {
+            crate::fonts::zapf_names::zapf_glyph_name_to_char(name)
+        } else {
+            symbol_glyph_name_to_char(name)
+        }
     }
+    // ── end pdf_manipulator patch ──
 
     /// Look up width from standard 14 font metrics when /Widths array is absent
     /// or the char code falls outside the [FirstChar, LastChar] range.
@@ -3085,7 +3151,7 @@ impl FontInfo {
         if self.is_zapf() {
             // A glyph name of the font in `/Differences` moves its mark, and
             // its width with it, to this code.
-            let code = match self.zapf_named_char(u32::from(char_code)) {
+            let code = match self.symbol_font_named_char(u32::from(char_code)) {
                 Some(named) => (0x20..=0xFF).find(|&c| zapf_dingbats_encoding_lookup(c) == Some(named))?,
                 None => u8::try_from(char_code).ok()?,
             };
@@ -3095,91 +3161,42 @@ impl FontInfo {
         // The name classification below is a pure function of `base_font`, but
         // this runs once per glyph — so it is resolved once and memoized.
         let std14 = (*self.std14_memo.get_or_init(|| self.classify_std14()))?;
+        // ── pdf_manipulator patch: the metrics of Symbol ──
+        if std14.is_symbol {
+            let code = match self.symbol_font_named_char(u32::from(char_code)) {
+                Some(named) => (0x20..=0xFF).find(|&c| symbol_encoding_lookup(c) == Some(named))?,
+                None => u8::try_from(char_code).ok()?,
+            };
+            let at = usize::from(code).checked_sub(0x20)?;
+            return SYMBOL_WIDTHS.get(at).filter(|&&w| w != 0).map(|&w| f32::from(w));
+        }
+        // ── end pdf_manipulator patch ──
         let is_bold = std14.is_bold;
+        // ── pdf_manipulator patch: the metrics are the character's, not the code's ──
+        // An encoding or `/Differences` may put any glyph at a code, and the
+        // metrics belong to the glyph.
+        let byte = u8::try_from(char_code).ok()?;
+        let shown = match (self.diff_glyph_names.get(&byte), &self.encoding) {
+            (Some(name), _) => Some(glyph_name_to_unicode(name)?),
+            (None, Encoding::Standard(encoding)) => {
+                standard_encoding_lookup(encoding, byte).and_then(|text| text.chars().next())
+            },
+            (None, Encoding::Custom(map)) => map.get(&byte).copied(),
+            (None, Encoding::Identity) => None,
+        };
         if std14.is_courier {
             return Some(600.0); // Monospace
         }
-        let is_times = std14.is_times;
-        let code = char_code as u8;
-        if let Some(w) = self.winansi_punctuation_width(std14, is_times, is_bold, code) {
-            return Some(w);
-        }
-        self.std14_width(std14, is_times, is_bold, code)
-    }
-
-    /// Standard-14 widths for the WinAnsi punctuation above ASCII.
-    ///
-    /// The per-family tables in [`Self::std14_width`] run from 32 to 126 and
-    /// return `None` past that, so an en dash (150) or em dash (151) falls
-    /// through to the generic `default_width` of 550/1000 em. Helvetica advances
-    /// an em dash by a full em, so a caption reading
-    /// `TABLE 66.01-11(5)-COORDINATES` measured 3.648 pt narrower than its ink
-    /// — 3.600 from the em dash, 0.048 from the en dash — and the span ended
-    /// short of the run beside it.
-    ///
-    /// ISO 32000-1:2008 §9.6.2.2 (docs/spec/pdf.md:17706) has the reader supply
-    /// the metrics when a Standard-14 dictionary omits `/Widths`; §9.4.4
-    /// (:17433) then spends them on the text matrix. Annex D.2 gives the code
-    /// for each glyph. Values are the Adobe Core-14 AFM advances — the same
-    /// argument `5d711c2e` made for completing these tables across ASCII.
-    ///
-    /// WinAnsiEncoding names these glyphs at these codes. StandardEncoding is
-    /// admitted because Annex D.2 leaves 128..=159 unused there, so a byte in
-    /// that range against a Standard-14 font is a producer writing CP1252 and
-    /// the decoder already reads it that way. MacRomanEncoding *does* define
-    /// that range and keeps the previous behaviour, as does any `/Differences`.
-    fn winansi_punctuation_width(
-        &self,
-        std14: Std14Flags,
-        is_times: bool,
-        is_bold: bool,
-        code: u8,
-    ) -> Option<f32> {
-        // The two encodings put these glyphs at different codes, so which
-        // encoding is named decides which codes mean what. Annex D.2 lists
-        // both: WinAnsi has the em dash at 151, StandardEncoding at 208.
-        let is_italic = std14.is_italic || std14.is_bold_italic;
-        let endash = if is_times { 500.0 } else { 556.0 };
-        let emdash = if is_times && is_italic && !is_bold {
-            889.0
-        } else {
-            1000.0
+        let ascii = match shown {
+            Some(c) if !c.is_ascii() => {
+                let name = self.base_font.split_once('+').map_or(&*self.base_font, |(_, name)| name);
+                return super::standard_widths::above_ascii(name, c);
+            },
+            Some(c) => c as u8,
+            None => byte,
         };
-        let ellipsis = emdash;
-        let quotedbl = match (is_times, is_bold, is_italic) {
-            (true, false, true) => 556.0,
-            (true, true, true) => 500.0,
-            (true, _, _) => 444.0,
-            (false, true, _) => 500.0,
-            (false, false, _) => 333.0,
-        };
-        let quotesingle = if is_times {
-            333.0
-        } else if is_bold {
-            278.0
-        } else {
-            222.0
-        };
-        let Encoding::Standard(name) = &self.encoding else {
-            return None;
-        };
-        Some(match (name.as_str(), code) {
-            // WinAnsiEncoding: the CP1252 punctuation block.
-            ("WinAnsiEncoding", 150) => endash,
-            ("WinAnsiEncoding", 151) => emdash,
-            ("WinAnsiEncoding", 133) => ellipsis,
-            ("WinAnsiEncoding", 149) => 350.0,
-            ("WinAnsiEncoding", 145 | 146) => quotesingle,
-            ("WinAnsiEncoding", 147 | 148) => quotedbl,
-            // StandardEncoding places the same glyphs elsewhere entirely.
-            ("StandardEncoding", 177) => endash,
-            ("StandardEncoding", 208) => emdash,
-            ("StandardEncoding", 188) => ellipsis,
-            ("StandardEncoding", 183) => 350.0,
-            ("StandardEncoding", 170) => quotedbl,
-            ("StandardEncoding", 186) => quotedbl,
-            _ => return None,
-        })
+        self.std14_width(std14, std14.is_times, is_bold, ascii)
+        // ── end pdf_manipulator patch ──
     }
 
     /// Classify `base_font` against the Standard-14 set (ISO 32000-1 Annex D).
@@ -3231,7 +3248,8 @@ impl FontInfo {
         // ZapfDingbats has widths of its own, but it is classified here too, so
         // that asking whether a font is it costs one comparison a font.
         let is_zapf = is_zapf_dingbats(&self.base_font);
-        if !is_times && !is_helvetica && !is_courier && !is_zapf {
+        let is_symbol = name == "Symbol";
+        if !is_times && !is_helvetica && !is_courier && !is_zapf && !is_symbol {
             return None;
         }
 
@@ -3239,6 +3257,7 @@ impl FontInfo {
             is_times,
             is_courier,
             is_zapf,
+            is_symbol,
             is_bold: name.contains("Bold"),
             is_bold_italic: name.contains("BoldItalic"),
             is_helvetica,
@@ -3246,7 +3265,8 @@ impl FontInfo {
         })
     }
 
-    /// Standard-14 width tables, keyed off the memoized classification.
+    /// The widths of the ASCII characters in the standard text fonts: `code` is
+    /// the character, so 39 is the straight quote and 96 the grave accent.
     fn std14_width(
         &self,
         std14: Std14Flags,
@@ -3266,7 +3286,7 @@ impl FontInfo {
                     36 => 500.0,
                     37 => 833.0,
                     38 => 778.0,
-                    39 => 333.0,
+                    39 => 278.0,
                     40 => 333.0,
                     41 => 333.0,
                     42 => 500.0,
@@ -3314,7 +3334,7 @@ impl FontInfo {
                     93 => 333.0,
                     94 => 570.0,
                     95 => 500.0,
-                    96 => 333.0, // StandardEncoding: quoteleft, not grave
+                    96 => 333.0,
                     97 => 500.0,
                     98 => 500.0,
                     99 => 444.0,
@@ -3358,7 +3378,7 @@ impl FontInfo {
                     36 => 500.0,
                     37 => 1000.0,
                     38 => 833.0,
-                    39 => 333.0,
+                    39 => 278.0,
                     40 => 333.0,
                     41 => 333.0,
                     42 => 500.0,
@@ -3406,7 +3426,7 @@ impl FontInfo {
                     93 => 333.0,
                     94 => 581.0,
                     95 => 500.0,
-                    96 => 333.0, // StandardEncoding: quoteleft, not grave
+                    96 => 333.0,
                     97 => 500.0,
                     98 => 556.0,
                     99 => 444.0,
@@ -3450,7 +3470,7 @@ impl FontInfo {
                     36 => 500.0,
                     37 => 833.0,
                     38 => 778.0,
-                    39 => 333.0,
+                    39 => 214.0,
                     40 => 333.0,
                     41 => 333.0,
                     42 => 500.0,
@@ -3498,7 +3518,7 @@ impl FontInfo {
                     93 => 389.0,
                     94 => 422.0,
                     95 => 500.0,
-                    96 => 333.0, // StandardEncoding: quoteleft, not grave
+                    96 => 333.0,
                     97 => 500.0,
                     98 => 500.0,
                     99 => 444.0,
@@ -3540,7 +3560,7 @@ impl FontInfo {
                 36 => 500.0,
                 37 => 833.0,
                 38 => 778.0,
-                39 => 333.0,
+                39 => 180.0,
                 40 => 333.0,
                 41 => 333.0,
                 42 => 500.0,
@@ -3597,7 +3617,7 @@ impl FontInfo {
                 93 => 333.0,
                 94 => 469.0,
                 95 => 500.0,
-                96 => 333.0, // StandardEncoding: quoteleft, not grave
+                96 => 333.0,
                 97 => 444.0,
                 98 => 500.0,
                 99 => 444.0,
@@ -3644,7 +3664,7 @@ impl FontInfo {
                     36 => 556.0,
                     37 => 889.0,
                     38 => 722.0,
-                    39 => 278.0, // StandardEncoding: quoteright, not quotesingle
+                    39 => 238.0,
                     40 => 333.0,
                     41 => 333.0,
                     42 => 389.0,
@@ -3692,7 +3712,7 @@ impl FontInfo {
                     93 => 333.0,
                     94 => 584.0,
                     95 => 556.0,
-                    96 => 278.0, // StandardEncoding: quoteleft, not grave
+                    96 => 333.0,
                     97 => 556.0,
                     98 => 611.0,
                     99 => 556.0,
@@ -3734,7 +3754,7 @@ impl FontInfo {
                 36 => 556.0,
                 37 => 889.0,
                 38 => 667.0,
-                39 => 222.0, // StandardEncoding: quoteright, not quotesingle
+                39 => 191.0,
                 40 => 333.0,
                 41 => 333.0,
                 42 => 389.0,
@@ -3782,7 +3802,7 @@ impl FontInfo {
                 93 => 278.0,
                 94 => 469.0,
                 95 => 556.0,
-                96 => 222.0, // StandardEncoding: quoteleft, not grave
+                96 => 333.0,
                 97 => 556.0,
                 98 => 556.0,
                 99 => 500.0,
@@ -4197,28 +4217,20 @@ impl FontInfo {
     #[inline]
     pub fn get_byte_to_width_table(&self) -> &[f32; 256] {
         self.byte_to_width_table.get_or_init(|| {
+            // ── pdf_manipulator patch: one width for a code, whoever asks ──
+            // The entry of `/Widths`; for a code it leaves out, the metrics of a
+            // standard font (ISO 32000-1 §9.6.2.2), else the typical width.
+            let listed = |code: u16| {
+                let index = u32::from(code).checked_sub(self.first_char?)?;
+                self.widths.as_ref()?.get(index as usize).copied()
+            };
             let mut tbl = [self.default_width; 256];
-            if let Some(widths) = &self.widths {
-                if let Some(first_char) = self.first_char {
-                    for (idx, &w) in widths.iter().enumerate() {
-                        let code = first_char as usize + idx;
-                        if code < 256 {
-                            tbl[code] = w;
-                        }
-                    }
-                }
-            } else {
-                // Standard-14 fonts ship without /Widths arrays; per PDF
-                // spec (ISO 32000-1 §9.6.2.2) readers must use built-in
-                // metrics. get_standard_font_width returns Some(w) for
-                // Helvetica/Times/Courier variants and None otherwise,
-                // so non-standard fonts retain the default_width fallback.
-                for byte_code in 0..256u16 {
-                    if let Some(w) = self.get_standard_font_width(byte_code) {
-                        tbl[byte_code as usize] = w;
-                    }
+            for (code, width) in (0u16..).zip(&mut tbl) {
+                if let Some(known) = listed(code).or_else(|| self.get_standard_font_width(code)) {
+                    *width = known;
                 }
             }
+            // ── end pdf_manipulator patch ──
             tbl
         })
     }
@@ -4572,7 +4584,7 @@ impl FontInfo {
         // using their character codes to glyphs in the font."
         //
         // Common symbolic fonts: Symbol (Greek/math), ZapfDingbats (decorative)
-        if let Some(named) = self.zapf_named_char(char_code) {
+        if let Some(named) = self.symbol_font_named_char(char_code) {
             return Some(named.to_string());
         }
 
@@ -5651,191 +5663,80 @@ fn expand_ligature_char(c: char) -> Option<&'static str> {
 /// The expanded string if `char_code` is a ligature, None otherwise.
 ///
 /// # Examples
-/// Look up a character in the Adobe Symbol font encoding.
-///
-/// This function implements the Symbol font encoding table as defined in
-/// PDF Specification Appendix D.4 (ISO 32000-1:2008, pages 996-997).
-///
-/// Symbol font is used extensively in mathematical and scientific documents
-/// for Greek letters, mathematical operators, and special symbols.
-///
-/// # Arguments
-///
-/// * `code` - The character code (0-255)
-///
-/// # Returns
-///
-/// The corresponding Unicode character, or None if not in the encoding.
-///
-/// # References
-///
-/// - PDF 32000-1:2008, Appendix D.4 - Symbol Encoding
-///
-/// # Examples
-///
-/// ```ignore
-/// # use pdf_oxide::fonts::font_dict::symbol_encoding_lookup;
-/// assert_eq!(symbol_encoding_lookup(0x72), Some('ρ')); // rho
-/// assert_eq!(symbol_encoding_lookup(0x61), Some('α')); // alpha
-/// assert_eq!(symbol_encoding_lookup(0xF2), Some('∫')); // integral
-/// ```ignore
+// ── pdf_manipulator patch: Symbol's built-in encoding, from Adobe's files ──
+/// The characters of Symbol by code from 0x20; 0 where the encoding leaves a
+/// code empty. The glyph names are those of Adobe's Core 14 AFM file, the
+/// characters those of the Adobe Glyph List, except that Delta, Omega and mu
+/// are the Greek letters and not the signs, which look the same. The pieces of
+/// tall brackets have characters of Adobe's private use area.
+#[rustfmt::skip]
+const SYMBOL_CHARS: [u16; 224] = [
+    0x0020, 0x0021, 0x2200, 0x0023, 0x2203, 0x0025, 0x0026, 0x220B, // 0x20
+    0x0028, 0x0029, 0x2217, 0x002B, 0x002C, 0x2212, 0x002E, 0x002F, // 0x28
+    0x0030, 0x0031, 0x0032, 0x0033, 0x0034, 0x0035, 0x0036, 0x0037, // 0x30
+    0x0038, 0x0039, 0x003A, 0x003B, 0x003C, 0x003D, 0x003E, 0x003F, // 0x38
+    0x2245, 0x0391, 0x0392, 0x03A7, 0x0394, 0x0395, 0x03A6, 0x0393, // 0x40
+    0x0397, 0x0399, 0x03D1, 0x039A, 0x039B, 0x039C, 0x039D, 0x039F, // 0x48
+    0x03A0, 0x0398, 0x03A1, 0x03A3, 0x03A4, 0x03A5, 0x03C2, 0x03A9, // 0x50
+    0x039E, 0x03A8, 0x0396, 0x005B, 0x2234, 0x005D, 0x22A5, 0x005F, // 0x58
+    0xF8E5, 0x03B1, 0x03B2, 0x03C7, 0x03B4, 0x03B5, 0x03C6, 0x03B3, // 0x60
+    0x03B7, 0x03B9, 0x03D5, 0x03BA, 0x03BB, 0x03BC, 0x03BD, 0x03BF, // 0x68
+    0x03C0, 0x03B8, 0x03C1, 0x03C3, 0x03C4, 0x03C5, 0x03D6, 0x03C9, // 0x70
+    0x03BE, 0x03C8, 0x03B6, 0x007B, 0x007C, 0x007D, 0x223C, 0x0000, // 0x78
+    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, // 0x80
+    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, // 0x88
+    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, // 0x90
+    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, // 0x98
+    0x20AC, 0x03D2, 0x2032, 0x2264, 0x2044, 0x221E, 0x0192, 0x2663, // 0xA0
+    0x2666, 0x2665, 0x2660, 0x2194, 0x2190, 0x2191, 0x2192, 0x2193, // 0xA8
+    0x00B0, 0x00B1, 0x2033, 0x2265, 0x00D7, 0x221D, 0x2202, 0x2022, // 0xB0
+    0x00F7, 0x2260, 0x2261, 0x2248, 0x2026, 0xF8E6, 0xF8E7, 0x21B5, // 0xB8
+    0x2135, 0x2111, 0x211C, 0x2118, 0x2297, 0x2295, 0x2205, 0x2229, // 0xC0
+    0x222A, 0x2283, 0x2287, 0x2284, 0x2282, 0x2286, 0x2208, 0x2209, // 0xC8
+    0x2220, 0x2207, 0xF6DA, 0xF6D9, 0xF6DB, 0x220F, 0x221A, 0x22C5, // 0xD0
+    0x00AC, 0x2227, 0x2228, 0x21D4, 0x21D0, 0x21D1, 0x21D2, 0x21D3, // 0xD8
+    0x25CA, 0x2329, 0xF8E8, 0xF8E9, 0xF8EA, 0x2211, 0xF8EB, 0xF8EC, // 0xE0
+    0xF8ED, 0xF8EE, 0xF8EF, 0xF8F0, 0xF8F1, 0xF8F2, 0xF8F3, 0xF8F4, // 0xE8
+    0x0000, 0x232A, 0x222B, 0x2320, 0xF8F5, 0x2321, 0xF8F6, 0xF8F7, // 0xF0
+    0xF8F8, 0xF8F9, 0xF8FA, 0xF8FB, 0xF8FC, 0xF8FD, 0xF8FE, 0x0000, // 0xF8
+];
+
+/// The advances of Symbol by code from 0x20, in 1000ths of the em (Adobe's Core
+/// 14 metrics); 0 where the encoding leaves a code empty.
+#[rustfmt::skip]
+const SYMBOL_WIDTHS: [u16; 224] = [
+    250, 333, 713, 500, 549, 833, 778, 439, 333, 333, 500, 549, 250, 549, 250, 278, // 0x20
+    500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 278, 278, 549, 549, 549, 444, // 0x30
+    549, 722, 667, 722, 612, 611, 763, 603, 722, 333, 631, 722, 686, 889, 722, 722, // 0x40
+    768, 741, 556, 592, 611, 690, 439, 768, 645, 795, 611, 333, 863, 333, 658, 500, // 0x50
+    500, 631, 549, 549, 494, 439, 521, 411, 603, 329, 603, 549, 549, 576, 521, 549, // 0x60
+    549, 521, 549, 603, 439, 576, 713, 686, 493, 686, 494, 480, 200, 480, 549, 0, // 0x70
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0x80
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0x90
+    750, 620, 247, 549, 167, 713, 500, 753, 753, 753, 753, 1042, 987, 603, 987, 603, // 0xA0
+    400, 549, 411, 549, 549, 713, 494, 460, 549, 549, 549, 549, 1000, 603, 1000, 658, // 0xB0
+    823, 686, 795, 987, 768, 768, 823, 768, 768, 713, 713, 713, 713, 713, 713, 713, // 0xC0
+    768, 713, 790, 790, 890, 823, 549, 250, 713, 603, 603, 1042, 987, 603, 987, 603, // 0xD0
+    494, 329, 790, 790, 786, 713, 384, 384, 384, 384, 384, 384, 494, 494, 494, 494, // 0xE0
+    0, 329, 274, 686, 686, 686, 384, 384, 384, 384, 384, 384, 494, 494, 494, 0, // 0xF0
+];
+
+/// The character of `code` in the built-in encoding of Symbol.
 fn symbol_encoding_lookup(code: u8) -> Option<char> {
-    match code {
-        // Greek lowercase letters
-        0x61 => Some('α'), // alpha
-        0x62 => Some('β'), // beta
-        0x63 => Some('χ'), // chi
-        0x64 => Some('δ'), // delta
-        0x65 => Some('ε'), // epsilon
-        0x66 => Some('φ'), // phi
-        0x67 => Some('γ'), // gamma
-        0x68 => Some('η'), // eta
-        0x69 => Some('ι'), // iota
-        0x6A => Some('ϕ'), // phi1 (variant)
-        0x6B => Some('κ'), // kappa
-        0x6C => Some('λ'), // lambda
-        0x6D => Some('μ'), // mu
-        0x6E => Some('ν'), // nu
-        0x6F => Some('ο'), // omicron
-        0x70 => Some('π'), // pi
-        0x71 => Some('θ'), // theta
-        0x72 => Some('ρ'), // rho ← THE IMPORTANT ONE for Pearson's ρ!
-        0x73 => Some('σ'), // sigma
-        0x74 => Some('τ'), // tau
-        0x75 => Some('υ'), // upsilon
-        0x76 => Some('ϖ'), // omega1 (variant pi)
-        0x77 => Some('ω'), // omega
-        0x78 => Some('ξ'), // xi
-        0x79 => Some('ψ'), // psi
-        0x7A => Some('ζ'), // zeta
-
-        // Greek uppercase letters
-        0x41 => Some('Α'), // Alpha
-        0x42 => Some('Β'), // Beta
-        0x43 => Some('Χ'), // Chi
-        0x44 => Some('Δ'), // Delta
-        0x45 => Some('Ε'), // Epsilon
-        0x46 => Some('Φ'), // Phi
-        0x47 => Some('Γ'), // Gamma
-        0x48 => Some('Η'), // Eta
-        0x49 => Some('Ι'), // Iota
-        0x4B => Some('Κ'), // Kappa
-        0x4C => Some('Λ'), // Lambda
-        0x4D => Some('Μ'), // Mu
-        0x4E => Some('Ν'), // Nu
-        0x4F => Some('Ο'), // Omicron
-        0x50 => Some('Π'), // Pi
-        0x51 => Some('Θ'), // Theta
-        0x52 => Some('Ρ'), // Rho
-        0x53 => Some('Σ'), // Sigma
-        0x54 => Some('Τ'), // Tau
-        0x55 => Some('Υ'), // Upsilon
-        0x57 => Some('Ω'), // Omega
-        0x58 => Some('Ξ'), // Xi
-        0x59 => Some('Ψ'), // Psi
-        0x5A => Some('Ζ'), // Zeta
-
-        // Mathematical operators
-        0xB1 => Some('±'), // plusminus
-        0xB4 => Some('÷'), // divide
-        0xB5 => Some('∞'), // infinity
-        0xB6 => Some('∂'), // partialdiff
-        0xB7 => Some('•'), // bullet
-        0xB9 => Some('≠'), // notequal
-        0xBA => Some('≡'), // equivalence
-        0xBB => Some('≈'), // approxequal
-        0xBC => Some('…'), // ellipsis
-        0xBE => Some('⊥'), // perpendicular
-        0xBF => Some('⊙'), // circleplus
-
-        0xD0 => Some('°'), // degree
-        0xD1 => Some('∇'), // gradient (nabla)
-        0xD2 => Some('¬'), // logicalnot
-        0xD3 => Some('∧'), // logicaland
-        0xD4 => Some('∨'), // logicalor
-        0xD5 => Some('∏'), // product ← Product symbol!
-        0xD6 => Some('√'), // radical ← Square root!
-        0xD7 => Some('⋅'), // dotmath
-        0xD8 => Some('⊕'), // circleplus
-        0xD9 => Some('⊗'), // circletimes
-
-        0xDA => Some('∈'), // element
-        0xDB => Some('∉'), // notelement
-        0xDC => Some('∠'), // angle
-        0xDD => Some('∇'), // gradient
-        0xDE => Some('®'), // registered
-        0xDF => Some('©'), // copyright
-        0xE0 => Some('™'), // trademark
-
-        0xE1 => Some('∑'), // summation ← Summation symbol!
-        0xE2 => Some('⊂'), // propersubset
-        0xE3 => Some('⊃'), // propersuperset
-        0xE4 => Some('⊆'), // reflexsubset
-        0xE5 => Some('⊇'), // reflexsuperset
-        0xE6 => Some('∪'), // union
-        0xE7 => Some('∩'), // intersection
-        0xE8 => Some('∀'), // universal
-        0xE9 => Some('∃'), // existential
-        0xEA => Some('¬'), // logicalnot
-
-        0xF1 => Some('〈'), // angleleft
-        0xF2 => Some('∫'),  // integral ← Integral symbol!
-        0xF3 => Some('⌠'),  // integraltp
-        0xF4 => Some('⌡'),  // integralbt
-        0xF5 => Some('⊓'),  // square intersection
-        0xF6 => Some('⊔'),  // square union
-        0xF7 => Some('〉'), // angleright
-
-        // Basic punctuation and symbols (overlap with ASCII)
-        0x20 => Some(' '), // space
-        0x21 => Some('!'), // exclam
-        0x22 => Some('∀'), // universal (sometimes mapped here)
-        0x23 => Some('#'), // numbersign
-        0x24 => Some('∃'), // existential (sometimes mapped here)
-        0x25 => Some('%'), // percent
-        0x26 => Some('&'), // ampersand
-        0x27 => Some('∋'), // suchthat
-        0x28 => Some('('), // parenleft
-        0x29 => Some(')'), // parenright
-        0x2A => Some('∗'), // asteriskmath
-        0x2B => Some('+'), // plus
-        0x2C => Some(','), // comma
-        0x2D => Some('−'), // minus
-        0x2E => Some('.'), // period
-        0x2F => Some('/'), // slash
-
-        // Digits 0-9 (0x30-0x39) map to themselves
-        0x30..=0x39 => Some(code as char),
-
-        0x3A => Some(':'), // colon
-        0x3B => Some(';'), // semicolon
-        0x3C => Some('<'), // less
-        0x3D => Some('='), // equal
-        0x3E => Some('>'), // greater
-        0x3F => Some('?'), // question
-
-        0x40 => Some('≅'), // congruent
-
-        // Brackets and arrows
-        0x5B => Some('['), // bracketleft
-        0x5C => Some('∴'), // therefore
-        0x5D => Some(']'), // bracketright
-        0x5E => Some('⊥'), // perpendicular
-        0x5F => Some('_'), // underscore
-
-        0x7B => Some('{'), // braceleft
-        0x7C => Some('|'), // bar
-        0x7D => Some('}'), // braceright
-        0x7E => Some('∼'), // similar
-
-        // Math operators previously missing from the Adobe Symbol set (Annex D.5).
-        0xA3 => Some('\u{2264}'), // ≤ lessequal    (octal 243)
-        0xA5 => Some('\u{221E}'), // ∞ infinity     (octal 245)
-        0xB3 => Some('\u{2265}'), // ≥ greaterequal (octal 263)
-
-        _ => None,
-    }
+    let c = *SYMBOL_CHARS.get(usize::from(code).checked_sub(0x20)?)?;
+    char::from_u32(u32::from(c)).filter(|c| *c != '\0')
 }
+
+/// The character of a glyph name in `/Differences` of Symbol.
+fn symbol_glyph_name_to_char(name: &str) -> Option<char> {
+    Some(match glyph_name_to_unicode(name)? {
+        '\u{2206}' => '\u{394}',
+        '\u{2126}' => '\u{3A9}',
+        '\u{B5}' => '\u{3BC}',
+        c => c,
+    })
+}
+// ── end pdf_manipulator patch ──
 
 // The names compared with ZapfDingbats, for the proofs.
 #[cfg(test)]
@@ -6480,32 +6381,6 @@ fn lookup_adobe_korea1_to_unicode(cid: u16) -> Option<u32> {
     crate::fonts::cid_mappings::lookup_adobe_korea1(cid)
 }
 
-/// Ascent/descent (as fractions of em) for the 14 standard PDF fonts.
-/// Values from Adobe AFM files; used when no FontDescriptor is present.
-fn standard_font_metrics(base_font: &str) -> Option<(f32, f32)> {
-    // Strip subset prefix (e.g. "ABCDEF+Courier" -> "Courier")
-    let name = if let Some(pos) = base_font.find('+') {
-        &base_font[pos + 1..]
-    } else {
-        base_font
-    };
-    match name {
-        "Courier" | "Courier-Bold" | "Courier-Oblique" | "Courier-BoldOblique" => {
-            Some((0.629, -0.157))
-        },
-        "Helvetica" | "Helvetica-Bold" | "Helvetica-Oblique" | "Helvetica-BoldOblique" => {
-            Some((0.718, -0.207))
-        },
-        "Times-Roman" => Some((0.683, -0.217)),
-        "Times-Bold" => Some((0.676, -0.205)),
-        "Times-Italic" => Some((0.683, -0.205)),
-        "Times-BoldItalic" => Some((0.683, -0.205)),
-        "Symbol" => Some((1.010, -0.293)),
-        "ZapfDingbats" => Some((0.820, -0.143)),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6588,6 +6463,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -6632,6 +6508,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -6679,6 +6556,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -6723,6 +6601,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -6773,6 +6652,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -6824,6 +6704,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -6874,6 +6755,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -6922,6 +6804,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7068,6 +6951,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7204,6 +7088,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7258,6 +7143,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7305,6 +7191,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7356,6 +7243,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7403,6 +7291,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7450,6 +7339,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7501,6 +7391,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7548,6 +7439,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7595,6 +7487,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7646,6 +7539,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7692,6 +7586,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7738,6 +7633,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7784,6 +7680,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7830,6 +7727,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7876,6 +7774,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7922,6 +7821,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -7968,6 +7868,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -8014,6 +7915,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -8308,6 +8210,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -8366,6 +8269,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -8420,6 +8324,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -8484,6 +8389,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -8545,6 +8451,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -9485,7 +9392,7 @@ mod tests {
 
     #[test]
     fn test_symbol_encoding_math_operators() {
-        assert_eq!(symbol_encoding_lookup(0xE1), Some('∑')); // summation
+        assert_eq!(symbol_encoding_lookup(0xE5), Some('∑')); // summation
         assert_eq!(symbol_encoding_lookup(0xF2), Some('∫')); // integral
         assert_eq!(symbol_encoding_lookup(0xD6), Some('√')); // radical
         assert_eq!(symbol_encoding_lookup(0xB1), Some('±')); // plusminus
@@ -10734,6 +10641,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -10789,6 +10697,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -10840,6 +10749,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -10889,6 +10799,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -10944,6 +10855,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,
@@ -11096,6 +11008,7 @@ mod tests {
             weight_memo: std::sync::OnceLock::new(),
             italic_memo: std::sync::OnceLock::new(),
             std14_memo: std::sync::OnceLock::new(),
+            ink: Default::default(),
             diff_glyph_names: std::collections::HashMap::new(),
             wmode: 0,
             cid_vertical_metrics: None,

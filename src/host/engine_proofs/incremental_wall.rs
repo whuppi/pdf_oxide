@@ -172,7 +172,7 @@ const KINDS: &[(&str, &str, &[&str])] = &[
     (
         "refused_redaction_applied",
         "refused",
-        &["apply_redactions_pages", "redacted_pages", "redacted_orphan_ids", "redacted_image_originals"],
+        &["apply_redactions_pages", "redacted_pages", "redacted_orphan_ids"],
     ),
     ("refused_embedded_file", "refused", &["embedded_files"]),
     ("refused_new_form_field", "refused", &["modified_form_fields"]),
