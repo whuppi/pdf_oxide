@@ -788,17 +788,37 @@ impl Planner<'_> {
             if p.redacted {
                 form.remove("XFA");
             }
-            let fields = form.get("Fields")?.clone();
             let mut visited = HashSet::new();
-            let new_fields = p.edit(&fields, |p, arr| {
-                let Object::Array(list) = arr else {
-                    return None;
-                };
-                let (kept, changed) = p.prune_field_list(&list, &mut visited);
-                changed.then_some(Object::Array(kept))
+            let new_fields = form.get("Fields").cloned().and_then(|fields| {
+                p.edit(&fields, |p, arr| {
+                    let Object::Array(list) = arr else {
+                        return None;
+                    };
+                    let (kept, changed) = p.prune_field_list(&list, &mut visited);
+                    changed.then_some(Object::Array(kept))
+                })
             });
-            let new_fields = new_fields?;
-            form.insert("Fields".to_string(), new_fields);
+            // The calculation order names the fields again.
+            let new_order = form.get("CO").cloned().and_then(|order| {
+                p.edit(&order, |p, arr| {
+                    let Object::Array(mut list) = arr else {
+                        return None;
+                    };
+                    let before = list.len();
+                    list.retain(|field| {
+                        !field.as_reference().is_some_and(|r| p.out.excluded.contains(&r.id))
+                    });
+                    (list.len() != before).then_some(Object::Array(list))
+                })
+            });
+            if new_fields.is_none() && new_order.is_none() {
+                return None;
+            }
+            for (key, new) in [("Fields", new_fields), ("CO", new_order)] {
+                if let Some(new) = new {
+                    form.insert(key.to_string(), new);
+                }
+            }
             Some(Object::Dictionary(form))
         });
         if new.is_some() {
@@ -841,6 +861,8 @@ impl Planner<'_> {
             if kids_changed {
                 changed = true;
                 if new_kids.is_empty() {
+                    // Other lists of the form may name it too.
+                    self.out.excluded.insert(r.id);
                     continue;
                 }
                 field.insert("Kids".to_string(), Object::Array(new_kids));

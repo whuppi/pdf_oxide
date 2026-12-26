@@ -90,6 +90,26 @@ fn a_form_without_resources_reads_those_of_the_form_that_draws_it() {
     assert_refused("a name nothing holds", &picture("/Resources << /XObject << /F2 9 0 R >> >>"), rect);
 }
 
+/// The order the fields of a form are calculated in names them again: a field
+/// whose every widget went is written for no list.
+#[test]
+fn a_field_that_goes_leaves_the_calculation_order() {
+    let source = pages(
+        "/AcroForm << /Fields [7 0 R 9 0 R] /CO [7 0 R 9 0 R] >>",
+        "",
+        &[("/Resources << /Font << /F1 5 0 R >> >> /Annots [8 0 R 10 0 R]", TEXT)],
+        vec![
+            obj(7, "<< /FT /Tx /T (total) /V (SECRETV) /RV (SECRETRV) /Kids [8 0 R] >>"),
+            obj(8, "<< /Type /Annot /Subtype /Widget /Parent 7 0 R /Rect [20 140 120 165] >>"),
+            obj(9, "<< /FT /Tx /T (other) /V (PUBLICV) /Kids [10 0 R] >>"),
+            obj(10, "<< /Type /Annot /Subtype /Widget /Parent 9 0 R /Rect [20 20 120 45] >>"),
+        ],
+    );
+    let out = redact(&source, [15.0, 135.0, 130.0, 170.0]).unwrap();
+    assert_absent_everywhere(&out, b"SECRET", true);
+    assert!(contains(&out, b"PUBLICV") && contains(&out, b"/CO [9 0 R]"));
+}
+
 const BOX: [f32; 4] = [15.0, 135.0, 130.0, 170.0];
 
 /// A shading that is a function of the place can be a picture. Painted under
