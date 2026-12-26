@@ -140,7 +140,7 @@ impl FontEnv {
 
 /// A face's bytes, held where they already are: never a copy.
 #[derive(Clone)]
-pub(crate) enum FaceBytes {
+pub enum FaceBytes {
     /// A bundled face, decoded once for the process, or a font's embedded
     /// program.
     Shared(Arc<Vec<u8>>),
