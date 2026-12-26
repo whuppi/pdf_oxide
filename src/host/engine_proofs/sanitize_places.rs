@@ -836,3 +836,32 @@ fn media_that_an_action_plays_goes_with_the_action() {
     sanitize(&mut editor, &["multimedia"]).unwrap();
     assert_eq!(marks(&save(&mut editor).unwrap()), ["STAY-KEPT"]);
 }
+
+/// A sanitize that is cancelled, wherever it is, leaves the session as it was:
+/// the save after it writes what it would have written without the call.
+#[test]
+fn a_cancelled_sanitize_changes_nothing() {
+    let source = source();
+    let opened = || {
+        let mut editor = open_editor_from_bytes(&source, "sanitize_places");
+        edit_merge(&mut editor, &[source.clone()]).unwrap();
+        editor.embed_file("queued.txt", b"SECRET-FILE-QUEUED".to_vec()).unwrap();
+        editor
+    };
+    let before = marks(&save(&mut opened()).unwrap());
+    assert!(before.iter().any(|mark| mark == "FILE-QUEUED"));
+    let run = |editor: &mut DocumentEditor, cancel: &crate::cancel::CancelCheck| {
+        let _job = crate::cancel::enter(cancel);
+        edit_sanitize(editor, &SANITIZE_CATEGORIES, cancel)
+    };
+    // How often it asks, then cancelled at the first, the last and some between.
+    let counting = crate::cancel::CancelCheck::tripping_at(usize::MAX);
+    run(&mut opened(), &counting).unwrap();
+    let last = counting.polls();
+    assert!(last > 100, "{last}");
+    for at in (1..last).step_by((last / 12).max(1)).chain([last]) {
+        let mut editor = opened();
+        run(&mut editor, &crate::cancel::CancelCheck::tripping_at(at)).unwrap_err();
+        assert_eq!(marks(&save(&mut editor).unwrap()), before, "cancelled at {at} of {last}");
+    }
+}

@@ -281,6 +281,11 @@ impl ObjectScrub<'_> {
         let mut changed = false;
         let mut kept = Vec::with_capacity(a.len());
         for mut element in std::mem::take(a) {
+            // One page may list them all. The caller reports the cancel and
+            // drops what was read.
+            if crate::cancel::poll().is_err() {
+                return changed;
+            }
             let readable = resolve_refs || !matches!(element, Object::Reference(_));
             let whole = match readable.then(|| self.resolved(&element)).flatten() {
                 Some(Object::Dictionary(d)) => self.goes_whole(&d),
@@ -435,7 +440,7 @@ pub fn sanitize_object(
             return Ok(Some(Object::Null));
         }
     }
-    Ok(match obj {
+    let scrubbed = match obj {
         Object::Dictionary(d) => {
             let mut d = d.clone();
             scrub.dict(&mut d).then_some(Object::Dictionary(d))
@@ -459,7 +464,9 @@ pub fn sanitize_object(
             scrub.array(&mut a, true).then_some(Object::Array(a))
         },
         _ => None,
-    })
+    };
+    crate::cancel::poll()?;
+    Ok(scrubbed)
 }
 
 #[cfg(test)]

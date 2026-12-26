@@ -13501,6 +13501,18 @@ impl DocumentEditor {
         opts: crate::redaction::RedactionOptions,
         cancel: &crate::cancel::CancelCheck,
     ) -> Result<(crate::redaction::RedactionReport, crate::redaction::SanitizeCounts)> {
+        self.undoable(|editor| editor.sanitize_all(opts, cancel))
+    }
+
+    /// The work of [`Self::sanitize_document_counted`], which undoes it when it
+    /// fails. What an undo does not give back (the files queued for the save and
+    /// the cleaned objects of a merged document) is changed after the last step
+    /// that can fail.
+    fn sanitize_all(
+        &mut self,
+        opts: crate::redaction::RedactionOptions,
+        cancel: &crate::cancel::CancelCheck,
+    ) -> Result<(crate::redaction::RedactionReport, crate::redaction::SanitizeCounts)> {
         // ── end pdf_manipulator patch ──
         use std::collections::{HashSet, VecDeque};
 
@@ -13627,14 +13639,7 @@ impl DocumentEditor {
             .iter()
             .map(|source| Self::sanitized_objects(&source.doc, sanitized, &mut counts, cancel))
             .collect::<Result<Vec<_>>>()?;
-        for (source, clean) in self.merged_sources.iter().zip(merged) {
-            source.doc.staged.lay_for_good(std::sync::Arc::new(clean));
-        }
         self.sanitized = Some(self.sanitized.unwrap_or_default().with(sanitized));
-        if opts.remove_embedded_files {
-            counts.embedded_files += self.embedded_files.len();
-            self.embedded_files.clear();
-        }
         if opts.scrub_metadata && (info_root.is_some() || self.modified_info.is_some()) {
             counts.metadata_streams += 1;
         }
@@ -13650,18 +13655,16 @@ impl DocumentEditor {
 
         // ── pdf_manipulator patch: the same prune plan the save uses (#261) ──
         let dropped_annots = self.redacted_annotation_ids()?;
-        let reachable = self.collect_reachable_ids(
-            &crate::host::page_prune::plan(
-                &self.source,
-                &self.modified_objects,
-                &self.page_order,
-                &dropped_annots,
-                !self.redacted_pages.is_empty(),
-            ),
-            None,
-            &HashMap::new(),
-            &crate::cancel::CancelCheck::none(),
-        );
+        let plan = crate::host::page_prune::plan_cancellable(
+            &self.source,
+            &self.modified_objects,
+            &self.page_order,
+            &dropped_annots,
+            !self.redacted_pages.is_empty(),
+            cancel,
+        )?;
+        let reachable = self.collect_reachable_ids(&plan, None, &HashMap::new(), cancel);
+        cancel.check()?;
         // ── end pdf_manipulator patch ──
 
         // Expand the catalog-derived roots → full subtree, excluding
@@ -13680,6 +13683,9 @@ impl DocumentEditor {
             };
         };
         while let Some(id) = queue.pop_front() {
+            // ── pdf_manipulator patch: a cancel stops the walk of what is dropped ──
+            cancel.check()?;
+            // ── end pdf_manipulator patch ──
             if id == 0 || reachable.contains(&id) || !to_drop.insert(id) {
                 continue;
             }
@@ -13713,6 +13719,15 @@ impl DocumentEditor {
             }
         }
 
+        // ── pdf_manipulator patch: nothing fails from here on ──
+        for (source, clean) in self.merged_sources.iter().zip(merged) {
+            source.doc.staged.lay_for_good(std::sync::Arc::new(clean));
+        }
+        if opts.remove_embedded_files {
+            counts.embedded_files += self.embedded_files.len();
+            self.embedded_files.clear();
+        }
+        // ── end pdf_manipulator patch ──
         self.redacted_orphan_ids.extend(to_drop.iter().copied());
         self.edit.record_edit();
 
