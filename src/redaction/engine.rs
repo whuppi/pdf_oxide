@@ -88,6 +88,8 @@ pub struct Type3Glyphs {
     pub code_boxes: HashMap<u8, Rect>,
     /// The codes no box covers whose glyph paints nothing, such as a space.
     pub blank: std::collections::HashSet<u8>,
+    /// The codes whose glyph states no box and draws what cannot be measured.
+    pub unmeasured: std::collections::HashSet<u8>,
 }
 
 impl Type3Glyphs {
@@ -96,7 +98,18 @@ impl Type3Glyphs {
     /// across it the font's box joins it, so a declared box that is too low
     /// hides no ink.
     fn glyph_box(&self, code: u32) -> Option<Rect> {
-        let own = u8::try_from(code).ok().and_then(|code| self.code_boxes.get(&code));
+        let byte = u8::try_from(code).ok();
+        if byte.is_some_and(|code| self.unmeasured.contains(&code)) {
+            return None;
+        }
+        let own = byte.and_then(|code| self.code_boxes.get(&code));
+        if own.is_none() && byte.is_some_and(|code| self.blank.contains(&code)) {
+            // No ink, so it goes or stays with the letters around it.
+            let band = self.code_boxes.values().fold((0.0f32, 0.0f32), |(low, high), b| {
+                (low.min(b.top()), high.max(b.bottom()))
+            });
+            return Some(Rect::from_points(0.0, band.0, 0.0, band.1));
+        }
         match (own, &self.font_box) {
             (Some(own), Some(font)) => Some(Rect::from_points(
                 own.left(),
@@ -105,16 +118,7 @@ impl Type3Glyphs {
                 own.bottom().max(font.bottom()),
             )),
             (Some(only), None) | (None, Some(only)) => Some(*only),
-            // No ink, so it goes or stays with the letters around it.
-            (None, None) => {
-                if !u8::try_from(code).is_ok_and(|code| self.blank.contains(&code)) {
-                    return None;
-                }
-                let band = self.code_boxes.values().fold((0.0f32, 0.0f32), |(low, high), b| {
-                    (low.min(b.top()), high.max(b.bottom()))
-                });
-                Some(Rect::from_points(0.0, band.0, 0.0, band.1))
-            },
+            (None, None) => None,
         }
     }
 }

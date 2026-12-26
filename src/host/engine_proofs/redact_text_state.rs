@@ -254,7 +254,7 @@ fn a_type3_font_that_cannot_be_placed_is_refused() {
         ("no width", "/FontMatrix [0 0 0 0.01 0 0]", good_box, d1),
         ("no matrix", "", good_box, d1),
         ("no numbers", "/FontMatrix [/a /b /c /d /e /f]", good_box, d1),
-        ("no box", "/FontMatrix [0.01 0 0 0.01 0 0]", "/FontBBox [0 0 0 0]", "60 0 d0 0 0 60 100 re f"),
+        ("no box", "/FontMatrix [0.01 0 0 0.01 0 0]", "/FontBBox [0 0 0 0]", "60 0 d0 /Fm9 Do"),
     ] {
         let source = page(line, "", type3(matrix, font_box, "[60 60]", ops, ops));
         assert_refused(case, &source, [15.0, 145.0, 60.0, 165.0]);

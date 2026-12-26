@@ -5048,7 +5048,7 @@ impl DocumentEditor {
                 },
                 None => font,
             };
-            if let Some(shown) = shown_font(source, &resolved, boxes) {
+            if let Some(shown) = shown_font(source, &resolved, boxes, resources) {
                 map.insert(name, shown);
             }
         }
