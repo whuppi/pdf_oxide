@@ -8,19 +8,15 @@
 //! and Adobe's colour transform (APP14). Every other application segment
 //! (EXIF, XMP, Photoshop, content credentials), the thumbnail of a JFXX
 //! segment, the comments and whatever follows the end of the image go. A
-//! JPEG 2000 file is a list of boxes: its XML, UUID and rights boxes go. No
-//! byte that stays is changed.
+//! JPEG 2000 file is a list of boxes: its XML, UUID, rights and label boxes go.
+//! No byte that stays is changed, but for the length and the size of the picture
+//! in a JFIF header that held one.
 
 use crate::error::Result;
+use crate::host::stream_cut::{push, whole_reader, Cut, Range, TO_THE_END};
 use crate::object::{Object, StreamBody};
 use std::collections::HashMap;
 use std::io::{BufReader, Read};
-
-/// A byte range of the file, `[start, end)`.
-pub(crate) type Range = (u64, u64);
-
-/// How far the ranges to drop reach when they reach the end of the data.
-const TO_THE_END: u64 = u64::MAX;
 
 /// The stream `dict` and `body` without the metadata its image file holds, or
 /// `None` when it is no such file or holds none.
@@ -33,7 +29,7 @@ pub(crate) fn without_metadata(
         Some(Object::Reference(r)) => resolve(r.id),
         other => other.cloned(),
     };
-    let filters: Vec<String> = match resolved(dict.get("Filter").or_else(|| dict.get("F"))) {
+    let filters: Vec<String> = match resolved(dict.get("Filter")) {
         Some(Object::Name(name)) => vec![name],
         Some(Object::Array(names)) => {
             names.iter().filter_map(|n| resolved(Some(n))?.as_name().map(str::to_string)).collect()
@@ -46,15 +42,15 @@ pub(crate) fn without_metadata(
             Some("JPXDecode") => jpeg_2000_metadata,
             _ => return Ok(None),
         };
+    let scan = |unpacked: Option<&HashMap<String, Object>>| {
+        scan(&mut BufReader::new(whole_reader(body, unpacked)?))
+            .map_err(crate::encryption::stream::from_io)
+    };
+    let mut left = dict.clone();
+    left.remove("Length");
     if filters.len() == 1 {
-        let ranges = scan(&mut BufReader::new(body.raw_reader()?))
-            .map_err(crate::encryption::stream::from_io)?;
-        if ranges.is_empty() {
-            return Ok(None);
-        }
-        let mut dict = dict.clone();
-        dict.remove("Length");
-        return Ok(Some((dict, body.without(ranges)?)));
+        let ranges = scan(None)?;
+        return Ok((!ranges.is_empty()).then(|| (left, Cut::body(body.clone(), None, ranges))));
     }
     // The file is itself packed: what is left of it is stored unpacked.
     let mut packed = dict.clone();
@@ -63,28 +59,24 @@ pub(crate) fn without_metadata(
         "Filter".to_string(),
         Object::Array(filters[..last].iter().cloned().map(Object::Name).collect()),
     );
-    let parameters = resolved(dict.get("DecodeParms").or_else(|| dict.get("DP")));
-    let own = match &parameters {
-        Some(Object::Array(all)) => {
-            packed.insert("DecodeParms".to_string(), Object::Array(all[..last.min(all.len())].to_vec()));
-            all.get(last).cloned().filter(|own| !matches!(own, Object::Null))
-        },
-        _ => None,
-    };
-    let file = Object::Stream { dict: packed, body: body.clone() }.decode_stream_data()?;
-    let ranges = scan(&mut &file[..]).map_err(crate::encryption::stream::from_io)?;
+    let mut own = None;
+    if let Some(Object::Array(all)) = resolved(dict.get("DecodeParms")) {
+        packed.insert(
+            "DecodeParms".to_string(),
+            Object::Array(all[..last.min(all.len())].to_vec()),
+        );
+        own = all.get(last).cloned().filter(|own| !matches!(own, Object::Null));
+    }
+    let ranges = scan(Some(&packed))?;
     if ranges.is_empty() {
         return Ok(None);
     }
-    let mut dict = dict.clone();
-    for key in ["Length", "F", "DP", "DecodeParms"] {
-        dict.remove(key);
-    }
-    dict.insert("Filter".to_string(), Object::Name(filters[last].clone()));
+    left.remove("DecodeParms");
+    left.insert("Filter".to_string(), Object::Name(filters[last].clone()));
     if let Some(own) = own {
-        dict.insert("DecodeParms".to_string(), own);
+        left.insert("DecodeParms".to_string(), own);
     }
-    Ok(Some((dict, StreamBody::from(file).without(ranges)?)))
+    Ok(Some((left, Cut::body(body.clone(), Some(packed), ranges))))
 }
 
 /// A reader that knows where it is.
@@ -122,14 +114,6 @@ impl At<'_> {
     }
 }
 
-/// Adds `range` to `ranges`, joined to the last one when they touch.
-fn push(ranges: &mut Vec<Range>, range: Range) {
-    match ranges.last_mut() {
-        Some(last) if last.1 == range.0 => last.1 = range.1,
-        _ => ranges.push(range),
-    }
-}
-
 /// The ranges of a JPEG file that hold no part of its picture. A file that
 /// breaks off or cannot be read further gives those met so far.
 fn jpeg_metadata(from: &mut dyn Read) -> std::io::Result<Vec<Range>> {
@@ -160,7 +144,7 @@ fn jpeg_metadata(from: &mut dyn Read) -> std::io::Result<Vec<Range>> {
             0x00 | 0x01 | 0xD0..=0xD8 => continue,
             0xD9 => {
                 if data.byte()?.is_some() {
-                    push(&mut ranges, (start + 2, TO_THE_END));
+                    push(&mut ranges, (start + 2, TO_THE_END, b""));
                 }
                 break;
             },
@@ -177,6 +161,13 @@ fn jpeg_metadata(from: &mut dyn Read) -> std::io::Result<Vec<Range>> {
         let read = data.take(&mut head[..wanted])?;
         let whole = read == wanted && data.skip(held - wanted as u64)?;
         let head = &head[..read];
+        // A JFIF header can hold a small picture of its own, which a tool that
+        // cut the image may have left: the header is written without it.
+        let thumbnail = marker == 0xE0 && head.starts_with(b"JFIF\0") && held > 14;
+        if thumbnail && whole {
+            push(&mut ranges, (start + 2, start + 4, &[0, 16]));
+            push(&mut ranges, (start + 16, data.at, &[0, 0]));
+        }
         let drops = match marker {
             0xE0 => head.starts_with(b"JFXX\0"),
             0xE2 => !head.starts_with(b"ICC_PROFILE\0"),
@@ -185,7 +176,7 @@ fn jpeg_metadata(from: &mut dyn Read) -> std::io::Result<Vec<Range>> {
             _ => false,
         };
         if drops {
-            push(&mut ranges, (start, if whole { data.at } else { TO_THE_END }));
+            push(&mut ranges, (start, if whole { data.at } else { TO_THE_END }, b""));
         }
         if !whole {
             break;
@@ -195,7 +186,7 @@ fn jpeg_metadata(from: &mut dyn Read) -> std::io::Result<Vec<Range>> {
 }
 
 /// The ranges of a JPEG 2000 file whose boxes hold metadata: XML, UUID and
-/// UUID information, and intellectual property rights. A bare codestream has
+/// UUID information, rights, labels and what associates them. A bare codestream has
 /// no boxes.
 fn jpeg_2000_metadata(from: &mut dyn Read) -> std::io::Result<Vec<Range>> {
     let mut ranges = Vec::new();
@@ -215,57 +206,17 @@ fn jpeg_2000_metadata(from: &mut dyn Read) -> std::io::Result<Vec<Range>> {
             }
             length = u64::from_be_bytes(long);
         }
-        let drops = matches!(&kind, b"xml " | b"uuid" | b"uinf" | b"jp2i");
+        let drops = matches!(&kind, b"xml " | b"uuid" | b"uinf" | b"jp2i" | b"asoc" | b"lbl ");
         // A length of zero runs to the end of the file.
         let whole = match length.checked_sub(data.at - start) {
             Some(rest) => data.skip(rest)?,
             None => false,
         };
         if drops {
-            push(&mut ranges, (start, if whole { data.at } else { TO_THE_END }));
+            push(&mut ranges, (start, if whole { data.at } else { TO_THE_END }, b""));
         }
         if !whole {
             return Ok(ranges);
-        }
-    }
-}
-
-/// A reader of `inner` that leaves out `ranges`, sorted and apart.
-pub(crate) struct Without<R> {
-    inner: R,
-    at: u64,
-    ranges: std::sync::Arc<[Range]>,
-    next: usize,
-}
-
-impl<R: Read> Without<R> {
-    pub(crate) fn new(inner: R, ranges: std::sync::Arc<[Range]>) -> Self {
-        Self { inner, at: 0, ranges, next: 0 }
-    }
-}
-
-impl<R: Read> Read for Without<R> {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        loop {
-            let Some(&(start, end)) = self.ranges.get(self.next) else {
-                return self.inner.read(out);
-            };
-            if self.at < start {
-                let most = usize::try_from(start - self.at).unwrap_or(usize::MAX).min(out.len());
-                let read = self.inner.read(&mut out[..most])?;
-                self.at += read as u64;
-                return Ok(read);
-            }
-            if end == TO_THE_END {
-                return Ok(0);
-            }
-            let skipped =
-                std::io::copy(&mut (&mut self.inner).take(end - self.at), &mut std::io::sink())?;
-            self.at += skipped;
-            if self.at < end {
-                return Ok(0);
-            }
-            self.next += 1;
         }
     }
 }
@@ -292,7 +243,9 @@ mod tests {
         let dict = HashMap::from([("Filter".to_string(), Object::Name(filter.to_string()))]);
         let body = StreamBody::from(file.to_vec());
         let (_, body) = without_metadata(&dict, &body, &|_| None).unwrap()?;
-        Some(body.read_whole_raw().unwrap())
+        let mut left = Vec::new();
+        body.raw_reader().unwrap().read_to_end(&mut left).unwrap();
+        Some(left)
     }
 
     /// Every segment that is not the picture or its colour goes, wherever it
@@ -330,6 +283,18 @@ mod tests {
         assert_eq!(cleaned("FlateDecode", &file), None);
     }
 
+    /// The small picture in a JFIF header goes, and the header stays one.
+    #[test]
+    fn a_jfif_header_loses_the_picture_in_it() {
+        let header = |x: u8, y: u8| [&b"JFIF\0\x01\x02\0\0\x01\0\x01"[..], &[x, y]].concat();
+        let picture = [header(2, 1), b"secret".to_vec()].concat();
+        let rest = [segment(0xDB, &[0; 65]), vec![0xFF, 0xD9]].concat();
+        let file = [vec![0xFF, 0xD8], segment(0xE0, &picture), rest.clone()].concat();
+        let left = [vec![0xFF, 0xD8], segment(0xE0, &header(0, 0)), rest].concat();
+        assert_eq!(cleaned("DCTDecode", &file), Some(left.clone()));
+        assert_eq!(cleaned("DCTDecode", &left), None);
+    }
+
     /// A segment that breaks off at the end goes as far as it is there, and
     /// data that is no JPEG is left as it is.
     #[test]
@@ -360,23 +325,11 @@ mod tests {
             header.clone(),
             long,
             boxed(b"uinf", b"secret"),
+            boxed(b"asoc", &[boxed(b"lbl ", b"secret"), boxed(b"xml ", b"<secret/>")].concat()),
             stream.clone(),
         ]
         .concat();
         assert_eq!(cleaned("JPXDecode", &file), Some([signature, header, stream].concat()));
         assert_eq!(cleaned("JPXDecode", b"\xFF\x4F\xFF\x51 a bare codestream"), None);
-    }
-
-    /// A reader asked for one byte at a time leaves out the same bytes.
-    #[test]
-    fn a_range_is_left_out_whatever_the_reads() {
-        let ranges: std::sync::Arc<[Range]> = vec![(0, 2), (4, 5), (8, TO_THE_END)].into();
-        let mut reader = Without::new(&b"0123456789"[..], ranges);
-        let mut out = Vec::new();
-        let mut byte = [0];
-        while reader.read(&mut byte).unwrap() == 1 {
-            out.push(byte[0]);
-        }
-        assert_eq!(out, b"23567");
     }
 }

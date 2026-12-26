@@ -16,6 +16,8 @@ pub enum StreamBody {
     Inline(bytes::Bytes),
     /// A window onto the bytes of the document the stream was loaded from.
     Extent(Extent),
+    /// Another body with parts left out as it is read.
+    Cut(Arc<crate::host::stream_cut::Cut>),
 }
 
 /// A window onto a document's bytes that reads itself: the source it was
@@ -34,9 +36,6 @@ pub struct Extent {
     obj: ObjectRef,
     /// The stream is never enciphered: see [`crate::encryption::stream::is_exempt`].
     exempt: bool,
-    /// Ranges of the decrypted data that a reader leaves out: the metadata of
-    /// an image file, dropped without holding the image.
-    dropped: Option<Arc<[crate::host::image_metadata::Range]>>,
 }
 
 impl Extent {
@@ -47,7 +46,7 @@ impl Extent {
         obj: ObjectRef,
         dict: &std::collections::HashMap<String, Object>,
     ) -> Self {
-        Self { source, start, len, obj, exempt: crate::encryption::stream::is_exempt(dict), dropped: None }
+        Self { source, start, len, obj, exempt: crate::encryption::stream::is_exempt(dict) }
     }
 
     /// The stored length, which for an encrypted source is the length of the
@@ -79,13 +78,6 @@ impl Extent {
     }
 
     fn raw_reader(&self) -> Result<Box<dyn Read + '_>> {
-        if let Some(dropped) = &self.dropped {
-            let whole = Self { dropped: None, ..self.clone() };
-            return Ok(Box::new(crate::host::image_metadata::Without::new(
-                whole.owned_reader()?,
-                Arc::clone(dropped),
-            )));
-        }
         let stored = self.stored_reader();
         if self.exempt {
             return Ok(Box::new(stored));
@@ -102,13 +94,6 @@ impl Extent {
     /// [`Self::raw_reader`] that owns what it reads from, so it can outlive
     /// the borrow of the object it was made from.
     fn owned_reader(&self) -> Result<Box<dyn Read>> {
-        if let Some(dropped) = &self.dropped {
-            let whole = Self { dropped: None, ..self.clone() };
-            return Ok(Box::new(crate::host::image_metadata::Without::new(
-                whole.owned_reader()?,
-                Arc::clone(dropped),
-            )));
-        }
         let stored =
             crate::source::OwnedSourceRead::new(Arc::clone(&self.source), self.start, self.len);
         if self.exempt {
@@ -129,7 +114,6 @@ impl PartialEq for Extent {
         Arc::ptr_eq(&self.source, &other.source)
             && self.start == other.start
             && self.len == other.len
-            && self.dropped == other.dropped
     }
 }
 
@@ -141,11 +125,12 @@ impl std::fmt::Debug for Extent {
 
 impl StreamBody {
     /// The stored length: the bytes held, or the window's length (for an
-    /// encrypted source, the ciphertext's; with ranges left out, theirs too).
+    /// encrypted source, the ciphertext's; for a cut body, the whole one's).
     pub fn len(&self) -> u64 {
         match self {
             StreamBody::Inline(bytes) => bytes.len() as u64,
             StreamBody::Extent(extent) => extent.len,
+            StreamBody::Cut(cut) => cut.body.len(),
         }
     }
 
@@ -158,7 +143,7 @@ impl StreamBody {
     pub fn inline(&self) -> Option<&bytes::Bytes> {
         match self {
             StreamBody::Inline(bytes) => Some(bytes),
-            StreamBody::Extent(_) => None,
+            StreamBody::Extent(_) | StreamBody::Cut(_) => None,
         }
     }
 
@@ -168,6 +153,7 @@ impl StreamBody {
         match self {
             StreamBody::Inline(bytes) => Ok(Box::new(&bytes[..])),
             StreamBody::Extent(extent) => extent.raw_reader(),
+            StreamBody::Cut(cut) => cut.reader(),
         }
     }
 
@@ -177,6 +163,7 @@ impl StreamBody {
         match self {
             StreamBody::Inline(bytes) => Ok(Box::new(std::io::Cursor::new(bytes.clone()))),
             StreamBody::Extent(extent) => extent.owned_reader(),
+            StreamBody::Cut(cut) => cut.reader(),
         }
     }
 
@@ -189,6 +176,7 @@ impl StreamBody {
                 label: format!("object {} {}", extent.obj.id, extent.obj.gen),
                 sink: Arc::clone(extent.source.warnings()),
             }),
+            StreamBody::Cut(cut) => cut.body.origin(),
         }
     }
 
@@ -197,34 +185,22 @@ impl StreamBody {
     /// constant memory.
     pub fn decrypted_len(&self) -> Result<u64> {
         match self {
-            StreamBody::Extent(extent)
-                if extent.dropped.is_some()
-                    || (!extent.exempt && extent.source.handler().is_some()) =>
+            body @ StreamBody::Extent(extent)
+                if !extent.exempt && extent.source.handler().is_some() =>
             {
-                let mut counter = crate::source::Counter::default();
-                std::io::copy(&mut extent.raw_reader()?, &mut counter)
-                    .map_err(crate::encryption::stream::from_io)?;
-                Ok(counter.0)
+                body.counted()
             },
+            body @ StreamBody::Cut(_) => body.counted(),
             other => Ok(other.len()),
         }
     }
 
-    /// This data without `ranges`, which are sorted, apart and counted in the
-    /// decrypted data. An extent stays one.
-    pub(crate) fn without(&self, ranges: Vec<crate::host::image_metadata::Range>) -> Result<Self> {
-        match self {
-            StreamBody::Extent(extent) if extent.dropped.is_none() => {
-                Ok(StreamBody::Extent(Extent { dropped: Some(ranges.into()), ..extent.clone() }))
-            },
-            body => {
-                let mut kept = Vec::new();
-                crate::host::image_metadata::Without::new(body.raw_reader()?, ranges.into())
-                    .read_to_end(&mut kept)
-                    .map_err(crate::encryption::stream::from_io)?;
-                Ok(kept.into())
-            },
-        }
+    /// The length of the data by one read of it.
+    fn counted(&self) -> Result<u64> {
+        let mut counter = crate::source::Counter::default();
+        std::io::copy(&mut self.raw_reader()?, &mut counter)
+            .map_err(crate::encryption::stream::from_io)?;
+        Ok(counter.0)
     }
 
     /// The whole decrypted data in one buffer: the one named whole read of

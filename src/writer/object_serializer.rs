@@ -516,7 +516,7 @@ impl ObjectSerializer {
                         .insert("Length".to_string(), Object::Integer(data.len() as i64));
                 }
             },
-            StreamBody::Extent(_) => {
+            StreamBody::Extent(_) | StreamBody::Cut(_) => {
                 let len = body.decrypted_len().map_err(std::io::Error::other)?;
                 dict_with_length.insert("Length".to_string(), Object::Integer(len as i64));
             },

@@ -7,15 +7,27 @@
 //! and content take turns in; a cut may fall inside a tag.
 
 use crate::error::Result;
+use crate::host::content::parts::decoded_reader;
+use crate::host::stream_cut::{Cut, Range};
 use crate::object::Object;
-use std::collections::HashMap;
+use std::io::{BufReader, Read};
 
 type Load<'a> = &'a dyn Fn(&Object) -> Option<Object>;
 
 // backport of upstream 0.3.81: whether an XFA layer has a script element
 /// Whether `xfa`, the value of `/AcroForm /XFA`, holds a `script` element, or
 /// a part of it cannot be read.
-pub(crate) fn has_script(xfa: &Object, load: Load<'_>) -> bool {
+pub(crate) fn runs_script(xfa: &Object, load: Load<'_>) -> bool {
+    has_element(xfa, load, &[&b"script"[..]])
+}
+
+/// Whether the layer sends its data somewhere or calls a service (a `submit`
+/// or an `execute` element), or a part of it cannot be read.
+pub(crate) fn reaches_out(xfa: &Object, load: Load<'_>) -> bool {
+    has_element(xfa, load, &[&b"submit"[..], b"execute"])
+}
+
+fn has_element(xfa: &Object, load: Load<'_>, names: &[&[u8]]) -> bool {
     let packets = match load(xfa) {
         Some(Object::Array(parts)) => match parts.iter().map(load).collect::<Option<Vec<_>>>() {
             Some(packets) => packets,
@@ -24,19 +36,65 @@ pub(crate) fn has_script(xfa: &Object, load: Load<'_>) -> bool {
         Some(one) => vec![one],
         None => return true,
     };
-    let mut text = Vec::new();
+    // The last bytes read, a packet before this one's included.
+    let mut end: Vec<u8> = Vec::new();
+    let longest = names.iter().map(|name| name.len()).max().unwrap_or(0) + 1;
     for packet in packets {
         if let Object::Stream { .. } = packet {
-            match packet.decode_stream_data() {
-                // UTF-16 text reads as its letters without its zeros.
-                Ok(data) => text.extend(data.into_iter().filter(|&byte| byte != 0)),
-                Err(_) => return true,
+            let Ok(reader) = decoded_reader(&packet) else { return true };
+            for (at, byte) in BufReader::new(reader).bytes().enumerate() {
+                if at % PIECE == 0 && crate::cancel::poll().is_err() {
+                    return true;
+                }
+                match byte {
+                    // UTF-16 text reads as its letters without its zeros.
+                    Ok(0) => {},
+                    Ok(byte) => {
+                        if end.len() == longest {
+                            end.remove(0);
+                        }
+                        end.push(byte);
+                        let found = names.iter().any(|name| {
+                            end.strip_suffix(*name)
+                                .is_some_and(|before| matches!(before.last(), Some(b'<' | b':')))
+                        });
+                        if found {
+                            return true;
+                        }
+                    },
+                    Err(_) => return true,
+                }
             }
         }
     }
-    text.windows(7).any(|w| matches!(w[0], b'<' | b':') && &w[1..] == b"script")
+    false
 }
 // end backport
+
+/// How many bytes are read between two polls of the cancel check.
+const PIECE: usize = 64 * 1024;
+
+/// Where the metadata stands in the XFA document `text`.
+fn metadata_of(text: &mut dyn Read) -> std::io::Result<Option<Range>> {
+    let mut end: Vec<u8> = Vec::new();
+    let mut start = None;
+    for (at, byte) in text.bytes().enumerate() {
+        if at % PIECE == 0 {
+            crate::cancel::poll().map_err(std::io::Error::other)?;
+        }
+        if end.len() == CLOSES.len() {
+            end.remove(0);
+        }
+        end.push(byte?);
+        let after = at as u64 + 1;
+        match start {
+            None if end.ends_with(OPENS) => start = Some(after - OPENS.len() as u64),
+            Some(start) if end.ends_with(CLOSES) => return Ok(Some((start, after, b""))),
+            _ => {},
+        }
+    }
+    Ok(None)
+}
 
 /// The tags round the metadata in an XFA document.
 const OPENS: &[u8] = b"<x:xmpmeta";
@@ -54,17 +112,16 @@ pub(crate) fn without_metadata(
         else {
             return Ok(false);
         };
-        let data = Object::Stream { dict: dict.clone(), body }.decode_stream_data()?;
-        let find = |what: &[u8], from: usize| {
-            data[from..].windows(what.len()).position(|w| w == what).map(|at| at + from)
-        };
-        let Some(start) = find(OPENS, 0) else { return Ok(false) };
-        let Some(end) = find(CLOSES, start) else { return Ok(false) };
-        let left = [&data[..start], &data[end + CLOSES.len()..]].concat();
+        let packed = dict.clone();
+        let whole = Object::Stream { dict: packed.clone(), body: body.clone() };
+        let found = metadata_of(&mut BufReader::new(decoded_reader(&whole)?))
+            .map_err(crate::encryption::stream::from_io)?;
+        let Some(range) = found else { return Ok(false) };
         for key in ["Length", "Filter", "DecodeParms", "DL"] {
             dict.remove(key);
         }
-        changed.push((r.id, Object::stream(dict, left)));
+        let body = Cut::body(body, Some(packed), vec![range]);
+        changed.push((r.id, Object::Stream { dict, body }));
         Ok(true)
     };
     let Some(Object::Array(parts)) = load(xfa) else {
@@ -89,6 +146,7 @@ pub(crate) fn without_metadata(
 mod tests {
     use super::*;
     use crate::object::ObjectRef;
+    use std::collections::HashMap;
 
     fn packet(text: &str) -> Object {
         Object::stream(HashMap::new(), text.as_bytes().to_vec())
@@ -116,15 +174,18 @@ mod tests {
             (2, packet("ipt>x</script></template>")),
             (3, packet("<xfa:script/>")),
             (4, packet("<template>a description</template>")),
+            (5, packet("<event><submit target='https://x.example'/></event>")),
         ]);
         let load = |object: &Object| match object {
             Object::Reference(r) => objects.get(&r.id).cloned(),
             other => Some(other.clone()),
         };
-        assert!(has_script(&layer(&[("a", 1), ("b", 2)]), &load));
-        assert!(has_script(&reference(3), &load));
-        assert!(has_script(&layer(&[("a", 9)]), &load));
-        assert!(!has_script(&reference(4), &load));
+        assert!(runs_script(&layer(&[("a", 1), ("b", 2)]), &load));
+        assert!(runs_script(&reference(3), &load));
+        assert!(runs_script(&layer(&[("a", 9)]), &load));
+        assert!(!runs_script(&reference(4), &load));
+        assert!(!reaches_out(&reference(4), &load) && !reaches_out(&reference(3), &load));
+        assert!(reaches_out(&reference(5), &load) && !runs_script(&reference(5), &load));
     }
 
     /// The metadata packet goes from a list; one inside a single document is
