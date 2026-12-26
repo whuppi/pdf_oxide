@@ -14,11 +14,11 @@ use crate::object::{Object, ObjectRef};
 use crate::PdfDocument;
 
 const BOX: [f32; 4] = [15.0, 135.0, 130.0, 170.0];
-const TEXT: &str = "BT /F1 12 Tf 1 0 0 1 20 150 Tm (QXZ) Tj ET\nBT /F1 12 Tf 1 0 0 1 20 60 Tm (PUBLIC) Tj ET\n";
+pub(super) const TEXT: &str = "BT /F1 12 Tf 1 0 0 1 20 150 Tm (QXZ) Tj ET\nBT /F1 12 Tf 1 0 0 1 20 60 Tm (PUBLIC) Tj ET\n";
 
 /// A document of pages 3, 13, 23 and so on, each `(keys, content)`, with the
 /// font as object 5.
-fn pages(catalog: &str, tree: &str, pages: &[(&str, &str)], extra: Vec<(u32, Vec<u8>)>) -> Vec<u8> {
+pub(super) fn pages(catalog: &str, tree: &str, pages: &[(&str, &str)], extra: Vec<(u32, Vec<u8>)>) -> Vec<u8> {
     let kids: Vec<String> = (0..pages.len()).map(|at| format!("{} 0 R", at * 10 + 3)).collect();
     let mut objects = vec![
         obj(1, &format!("<< /Type /Catalog /Pages 2 0 R {catalog} >>")),
@@ -302,11 +302,11 @@ fn an_object_that_held_a_secret_goes_or_is_written_again_under_its_number() {
     assert_eq!(object(&packed(&source, &[0, 1]), 8), Object::Null, "resources no page names");
 }
 
-const IMAGE: &str =
+pub(super) const IMAGE: &str =
     "/Type /XObject /Subtype /Image /Width 10 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8";
 const FORM: &str = "/Type /XObject /Subtype /Form /BBox [0 0 100 40]";
 
-fn data(id: u32, dict: &str, body: &[u8]) -> (u32, Vec<u8>) {
+pub(super) fn data(id: u32, dict: &str, body: &[u8]) -> (u32, Vec<u8>) {
     (id, stream_object(id, dict, body))
 }
 
@@ -483,5 +483,119 @@ fn a_hidden_page_keeps_its_copy_and_the_report_says_so() {
         let report = editor.apply_redactions_destructive(Default::default()).unwrap();
         assert_eq!(report.has_hidden_pages, hidden, "{case}");
         assert_eq!(contains(&save(&mut editor, true), b"SECRETCOPY"), hidden, "{case}");
+    }
+}
+
+/// One page, or two, under a tree node `depth` levels up that holds the only
+/// resources; each page draws `content`.
+fn inheriting(depth: usize, resources: &str, contents: &[&str], extra: Vec<(u32, Vec<u8>)>) -> Vec<u8> {
+    let count = contents.len();
+    let mut objects = vec![
+        obj(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+        obj(5, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+    ];
+    // The root is 2, the nodes below it 50, 51 and so on.
+    let node = |level: usize| if level == 0 { 2 } else { 49 + level as u32 };
+    let kids: Vec<String> = (0..count).map(|at| format!("{} 0 R", 3 + at * 10)).collect();
+    for level in 0..=depth {
+        let below = if level == depth { kids.join(" ") } else { format!("{} 0 R", node(level + 1)) };
+        let own = if level == 0 { format!("/Resources {resources}") } else { String::new() };
+        let parent = if level == 0 { String::new() } else { format!("/Parent {} 0 R", node(level - 1)) };
+        objects.push(obj(
+            node(level),
+            &format!("<< /Type /Pages /Kids [{below}] /Count {count} {parent} {own} >>"),
+        ));
+    }
+    for (at, content) in contents.iter().enumerate() {
+        let id = 3 + at as u32 * 10;
+        objects.push(obj(
+            id,
+            &format!(
+                "<< /Type /Page /Parent {} 0 R /MediaBox [0 0 300 300] /Contents {} 0 R >>",
+                node(depth),
+                id + 1
+            ),
+        ));
+        objects.push(stream(id + 1, content.as_bytes()));
+    }
+    objects.extend(extra);
+    objects.sort_by_key(|(id, _)| *id);
+    write_pdf(&objects)
+}
+
+/// What a page draws by a name it inherits is taken out of the file with it:
+/// the page gets resources of its own, and no node of the tree above keeps the
+/// original for it, however far up the resources stand.
+#[test]
+fn what_a_redacted_page_inherited_leaves_the_file() {
+    let form = (
+        8,
+        stream_object(
+            8,
+            "/Type /XObject /Subtype /Form /BBox [0 0 300 300] /Resources << /Font << /F1 5 0 R >> >>",
+            b"BT /F1 12 Tf 1 0 0 1 20 150 Tm (TOPSECRET) Tj 1 0 0 1 20 60 Tm (PUBLIC) Tj ET",
+        ),
+    );
+    let forms = "<< /XObject << /Fm 8 0 R >> >>";
+    for depth in [0, 1, 2] {
+        for (held, extra) in [(forms, vec![form.clone()]), ("9 0 R", vec![form.clone(), obj(9, forms)])] {
+            let case = format!("{depth} levels, {held}");
+            let one = inheriting(depth, held, &["/Fm Do"], extra.clone());
+            assert_left(&case, &one, &[0], &["TOPSECRET"], &["PUBLIC"]);
+            // Another page that is not redacted draws the form, and goes on.
+            let two = inheriting(depth, held, &["/Fm Do", "/Fm Do"], extra.clone());
+            for saved in [redact(&two, &[0], true), redact(&two, &[0], false), packed(&two, &[0])] {
+                let doc = PdfDocument::from_bytes(saved).unwrap();
+                let text = |page| doc.extract_text(page).unwrap();
+                assert!(!text(0).contains("SECRET") && text(0).contains("PUBLIC"), "{case}");
+                assert!(text(1).contains("TOPSECRET") && text(1).contains("PUBLIC"), "{case}");
+            }
+            assert_left(&case, &two, &[0, 1], &["TOPSECRET"], &["PUBLIC"]);
+        }
+    }
+}
+
+/// The same of a font whose glyphs are drawn by the file, and of a pattern the
+/// redacted page alone paints with. A soft mask that shows text under the box
+/// is refused, inherited or not.
+#[test]
+fn an_inherited_font_pattern_or_mask_leaves_no_copy() {
+    let glyphs = vec![
+        obj(
+            7,
+            "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] /FirstChar 97 /LastChar 98 \
+             /Widths [1000 1000] /Encoding << /Differences [97 /a /b] >> /CharProcs << /a 8 0 R /b 9 0 R >> /Resources << >> >>",
+        ),
+        stream(8, b"1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f % SECRETGLYPH"),
+        stream(9, b"1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f % PUBLICGLYPH"),
+    ];
+    let shown = format!("BT /T3 12 Tf 1 0 0 1 20 150 Tm (a) Tj 1 0 0 1 20 40 Tm (b) Tj ET\n{TEXT}");
+    let fonts = "<< /Font << /F1 5 0 R /T3 7 0 R >> >>";
+    let mesh = "/ShadingType 4 /ColorSpace /DeviceGray /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 300 0 300 0 1]";
+    // One triangle under the box, and a comment no reader takes for one.
+    let triangle: Vec<u8> = [[0u8, 20, 120, 9], [0, 60, 120, 9], [0, 40, 140, 9]].concat();
+    let painted = format!("/Pattern cs /P0 scn 0 0 300 300 re f 0 g\n{TEXT}");
+    let patterns = "<< /Font << /F1 5 0 R >> /Pattern << /P0 << /PatternType 2 /Shading 7 0 R >> >> >>";
+    for depth in [0, 2] {
+        let source = inheriting(depth, fonts, &[&shown], glyphs.clone());
+        assert_left("a font", &source, &[0], &["SECRETGLYPH"], &["PUBLICGLYPH"]);
+        let source = inheriting(depth, patterns, &[&painted], vec![data(7, mesh, &triangle)]);
+        let mut editor = open_editor_from_bytes(&source, "redact_leftovers");
+        editor.add_redaction(0, BOX, Some(RED)).unwrap();
+        match editor.apply_redactions_destructive(Default::default()) {
+            Ok(_) => assert!(!contains(&save(&mut editor, true), &triangle), "a pattern"),
+            Err(refused) => assert!(refused.to_string().contains("page 0"), "{refused}"),
+        }
+        let masked = format!("q /G0 gs 0 0 300 300 re f Q\n{TEXT}");
+        let states = "<< /Font << /F1 5 0 R >> /ExtGState << /G0 << /SMask << /S /Luminosity /G 7 0 R >> >> >> >>";
+        let mask = stream_object(
+            7,
+            "/Type /XObject /Subtype /Form /BBox [0 0 300 300] /Group << /S /Transparency /CS /DeviceGray >> /Resources << /Font << /F1 5 0 R >> >>",
+            b"BT /F1 12 Tf 1 0 0 1 20 150 Tm (TOPSECRET) Tj ET",
+        );
+        let source = inheriting(depth, states, &[&masked], vec![(7, mask)]);
+        let mut editor = open_editor_from_bytes(&source, "redact_leftovers");
+        editor.add_redaction(0, BOX, Some(RED)).unwrap();
+        editor.apply_redactions_destructive(Default::default()).unwrap_err();
     }
 }
