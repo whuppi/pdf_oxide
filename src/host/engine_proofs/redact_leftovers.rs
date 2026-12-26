@@ -486,6 +486,40 @@ fn a_hidden_page_keeps_its_copy_and_the_report_says_so() {
     }
 }
 
+/// A flatten writes resources of its own on the page it draws over. A page that
+/// inherited its resources goes on showing its text with them: it no longer
+/// inherits any.
+#[test]
+fn a_flattened_page_keeps_the_resources_it_inherited() {
+    for tree in ["/Resources << /Font << /F1 5 0 R >> >>", "/Resources 9 0 R"] {
+        let source = pages(
+            "/AcroForm << /Fields [8 0 R] >>",
+            tree,
+            &[("/Annots [7 0 R 8 0 R]", TEXT)],
+            vec![
+                obj(7, &format!("<< /Type /Annot /Subtype /Stamp {AWAY} /F 4 /AP << /N 10 0 R >> >>")),
+                obj(8, &widget(&format!("/FT /Tx /T (f) /V (v) /F 4 {AWAY} /AP << /N 10 0 R >>"))),
+                obj(9, "<< /Font << /F1 5 0 R >> >>"),
+                data(10, FORM, b"0 0 9 9 re f"),
+            ],
+        );
+        for forms in [false, true] {
+            let mut editor = open_editor_from_bytes(&source, "redact_leftovers");
+            if forms {
+                crate::host::dispatch::edit_flatten_forms(&mut editor, None).unwrap();
+            } else {
+                crate::host::dispatch::edit_flatten_annotations(&mut editor, None).unwrap();
+            }
+            let doc = PdfDocument::from_bytes(save(&mut editor, true)).unwrap();
+            let page = doc.load_object(ObjectRef::new(3, 0)).unwrap();
+            let resources = page.as_dict().unwrap().get("Resources").expect("resources of its own");
+            let resources = resources.as_dict().unwrap();
+            assert!(resources.contains_key("Font"), "{tree}, forms {forms}: {resources:?}");
+            assert!(resources.contains_key("XObject"), "{tree}, forms {forms}: {resources:?}");
+        }
+    }
+}
+
 /// One page, or two, under a tree node `depth` levels up that holds the only
 /// resources; each page draws `content`.
 fn inheriting(depth: usize, resources: &str, contents: &[&str], extra: Vec<(u32, Vec<u8>)>) -> Vec<u8> {

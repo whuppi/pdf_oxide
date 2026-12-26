@@ -4300,6 +4300,33 @@ impl DocumentEditor {
     }
 
 
+    /// The resources the save writes for `page`, its own or the nearest
+    /// ancestor's: a page given its own no longer inherits any.
+    fn page_resources_of(
+        &self,
+        prune: &crate::host::page_prune::PagePrune,
+        page: &HashMap<String, Object>,
+    ) -> Result<HashMap<String, Object>> {
+        let mut node = page.clone();
+        // A longer chain of parents comes back to itself.
+        for _ in 0..64 {
+            crate::cancel::poll()?;
+            let entry = match node.get("Resources") {
+                Some(Object::Reference(r)) => Some(self.staged_or_source_object(prune, *r)?),
+                other => other.cloned(),
+            };
+            if let Some(entry) = entry {
+                return Ok(entry.as_dict().cloned().unwrap_or_default());
+            }
+            let Some(parent) = node.get("Parent").and_then(Object::as_reference) else { break };
+            match self.staged_or_source_object(prune, parent)? {
+                Object::Dictionary(parent) => node = parent,
+                _ => break,
+            }
+        }
+        Ok(HashMap::new())
+    }
+
     // an unchanged source stream is copied, not loaded
     /// Writes unstaged source object `r` as a chunked copy of its stream
     /// data and returns `true`, or returns `false` having written nothing
@@ -7219,17 +7246,7 @@ impl DocumentEditor {
                                     }
 
                                     // Add XObjects to Resources
-                                    let resources = new_dict.get("Resources").cloned();
-                                    let mut resources_dict = match resources {
-                                        Some(Object::Dictionary(d)) => d,
-                                        Some(Object::Reference(res_ref)) => {
-                                            match self.staged_or_source_object(&prune, res_ref) {
-                                                Ok(Object::Dictionary(d)) => d,
-                                                _ => HashMap::new(),
-                                            }
-                                        },
-                                        _ => HashMap::new(),
-                                    };
+                                    let mut resources_dict = self.page_resources_of(&prune, &new_dict)?;
 
                                     // Get or create XObject subdictionary
                                     let mut xobject_dict = match resources_dict.get("XObject") {
@@ -7394,17 +7411,7 @@ impl DocumentEditor {
                                     }
 
                                     // Add XObjects to Resources
-                                    let resources = new_dict.get("Resources").cloned();
-                                    let mut resources_dict = match resources {
-                                        Some(Object::Dictionary(d)) => d,
-                                        Some(Object::Reference(res_ref)) => {
-                                            match self.staged_or_source_object(&prune, res_ref) {
-                                                Ok(Object::Dictionary(d)) => d,
-                                                _ => HashMap::new(),
-                                            }
-                                        },
-                                        _ => HashMap::new(),
-                                    };
+                                    let mut resources_dict = self.page_resources_of(&prune, &new_dict)?;
 
                                     // Get or create XObject subdictionary
                                     let mut xobject_dict = match resources_dict.get("XObject") {
