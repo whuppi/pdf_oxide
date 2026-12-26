@@ -35,10 +35,9 @@ pub mod non_text_detection;
 pub mod predefined_cidfont;
 pub mod provenance;
 mod standard_overhang;
-mod standard_widths;
-// ── pdf_manipulator patch: the metric proofs read the standard tables ──
+// ── pdf_manipulator patch: the metric proofs read the standard table ──
 #[cfg(all(test, feature = "rendering"))]
-pub(crate) use standard_widths::{above_ascii, above_ascii_letters};
+pub(crate) use std14_widths::{width as std14_width, Face as Std14Face};
 // ── end pdf_manipulator patch ──
 pub(crate) mod type1_program;
 /// TrueType font CMap parsing for glyph-to-character mapping.
@@ -46,6 +45,12 @@ pub mod truetype_cmap;
 /// TrueType/OpenType font parser for PDF embedding (v0.3.0).
 pub mod truetype_parser;
 /// Type 1 font encoding parser for extracting built-in encoding from FontFile data.
+// ── pdf_manipulator patch: the advances of the standard faces by glyph ──
+mod std14_widths;
+// ── end pdf_manipulator patch ──
+// ── pdf_manipulator patch: backport of upstream 0.3.81: the pictures Wingdings and Webdings show ──
+mod symbol_font_codes;
+// ── end pdf_manipulator patch ──
 pub mod type1_encoding;
 /// The one glyph decoder shared by extraction and rendering.
 pub(crate) mod unicode_decode;

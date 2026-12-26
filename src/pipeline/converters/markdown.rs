@@ -25,6 +25,58 @@ fn squash_whitespace(text: &str) -> String {
     text.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
+// ── pdf_manipulator patch: backport of upstream 0.3.81: a page's own markup is text in Markdown ──
+/// Whether what follows `out` is escaped by the backslashes it ends with.
+fn ends_in_an_escape(out: &str) -> bool {
+    out.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+}
+
+/// `text`, words a page shows, with what a Markdown reader would act on written
+/// as the characters they are: a `<` that opens a tag, a comment or an
+/// autolink (CommonMark 6.5, 6.6), a `![`, which loads an image as soon as it
+/// is shown, the `](` of a link and the `]:` of a definition that would make
+/// one elsewhere (6.3, 4.7). A page's text is anyone's: passed on live, it
+/// could run a script or call an address. A `<` that ends a run may be followed
+/// by the rest of its tag in the next.
+fn escape_live_markup(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(['<', '[', ']']) {
+        return text.into();
+    }
+    let definition = text.trim_start().starts_with('[');
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let next = chars.peek().copied();
+        let (live, after) = match c {
+            '<' => (next.is_none_or(|n| n.is_ascii_alphabetic() || matches!(n, '/' | '!' | '?')), false),
+            '!' => (next == Some('['), false),
+            // The `(` or `:` that follows is the one escaped.
+            ']' => (false, next == Some('(') || (definition && next == Some(':'))),
+            _ => (false, false),
+        };
+        if live && !ends_in_an_escape(&out) {
+            out.push('\\');
+        }
+        out.push(c);
+        if after {
+            out.push('\\');
+        }
+    }
+    out.into()
+}
+
+/// Add `text` to `out`, where what ends the one and begins the other stay two
+/// characters and open no image or link.
+fn push_inert(out: &mut String, text: &str) {
+    let joins = (out.ends_with('!') && text.starts_with('['))
+        || (out.ends_with(']') && text.starts_with(['(', ':']));
+    if joins && !ends_in_an_escape(out) {
+        out.push('\\');
+    }
+    out.push_str(text);
+}
+// ── end pdf_manipulator patch ──
+
 /// Put `out` at the start of a line before a block-level marker is written
 /// into it.
 ///
@@ -1255,14 +1307,18 @@ impl MarkdownOutputConverter {
                         // into two tokens "1 10".
                         let mut processed_text = String::new();
                         crate::document::PdfDocument::push_span_text(&mut processed_text, span);
-                        let mut text = processed_text.replace('|', "\\|").replace('\n', " ");
+                        // ── pdf_manipulator patch: backport of upstream 0.3.81: a page's own markup is text in Markdown ──
+                        let mut text = escape_live_markup(&processed_text).replace('|', "\\|").replace('\n', " ");
+                        // ── end pdf_manipulator patch ──
                         let just_opened = is_bold || is_italic;
                         if just_opened && (cell_md.ends_with("**") || cell_md.ends_with('*')) {
                             while text.starts_with(' ') {
                                 text.remove(0);
                             }
                         }
-                        cell_md.push_str(&text);
+                        // ── pdf_manipulator patch: backport of upstream 0.3.81: a page's own markup is text in Markdown ──
+                        push_inert(&mut cell_md, &text);
+                        // ── end pdf_manipulator patch ──
                     }
 
                     // Final close: CommonMark forbids whitespace adjacent
@@ -1283,7 +1339,9 @@ impl MarkdownOutputConverter {
 
                     cell_md
                 } else {
-                    cell.text.replace('|', "\\|").replace('\n', " ")
+                    // ── pdf_manipulator patch: backport of upstream 0.3.81: a page's own markup is text in Markdown ──
+                    escape_live_markup(&cell.text).replace('|', "\\|").replace('\n', " ")
+                    // ── end pdf_manipulator patch ──
                 };
 
                 output.push_str(cell_text.trim());
@@ -1997,9 +2055,13 @@ impl MarkdownOutputConverter {
             // to autolinking bare URLs in the text.
             let linkified = match span.link_uri.as_deref() {
                 Some(uri) if super::is_safe_link_uri(uri) => {
-                    format!("[{}]({})", text.trim(), uri.replace(' ', "%20").replace(')', "%29"))
+                    // ── pdf_manipulator patch: backport of upstream 0.3.81: a page's own markup is text in Markdown ──
+                    let address = uri.replace(' ', "%20").replace(')', "%29");
+                    let address = address.replace('<', "%3C").replace('>', "%3E").replace('"', "%22");
+                    format!("[{}]({address})", escape_live_markup(text.trim()))
                 },
-                _ => self.linkify(text),
+                _ => self.linkify(&escape_live_markup(text)),
+                // ── end pdf_manipulator patch ──
             };
 
             let is_bold = self.is_bold(span, config);
@@ -2082,7 +2144,9 @@ impl MarkdownOutputConverter {
                 current_line_all_mono &= span.span.is_monospace;
             }
 
-            current_line.push_str(&linkified);
+            // ── pdf_manipulator patch: backport of upstream 0.3.81: a page's own markup is text in Markdown ──
+            push_inert(&mut current_line, &linkified);
+            // ── end pdf_manipulator patch ──
 
             prev_span = Some(span);
         }
@@ -2129,7 +2193,9 @@ impl MarkdownOutputConverter {
                     // emitted as "25.10" with sparse cw split into "25 10".
                     let mut processed = String::new();
                     crate::document::PdfDocument::push_span_text(&mut processed, &orphan.span);
-                    result.push_str(&processed);
+                    // ── pdf_manipulator patch: backport of upstream 0.3.81: a page's own markup is text in Markdown ──
+                    push_inert(&mut result, &escape_live_markup(&processed));
+                    // ── end pdf_manipulator patch ──
                 }
             }
         }

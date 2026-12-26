@@ -13,8 +13,10 @@ use crate::content::operators::{Operator, TextElement};
 use crate::host::state_fonts::{is_state_font_key, state_font_key, state_fonts};
 use crate::error::Result;
 use crate::extract_log_debug;
-use crate::fonts::unicode_decode::{fallback_char_to_unicode, DecodePolicy, TextCharIter};
+use crate::fonts::unicode_decode::{DecodePolicy, TextCharIter};
 use crate::fonts::ink::InkExtent;
+#[cfg(test)]
+use crate::fonts::unicode_decode::fallback_char_to_unicode;
 use crate::fonts::FontInfo;
 use crate::geometry::Rect;
 
@@ -2235,7 +2237,9 @@ impl TjBuffer {
                                 }
                             }
                         } else {
-                            let fb = fallback_char_to_unicode(byte as u32);
+                            // ── pdf_manipulator patch: backport of upstream 0.3.81: an unmapped code is read by its font ──
+                            let fb = font.unmapped_code_text(byte as u32);
+                            // ── end pdf_manipulator patch ──
                             if fb != "\u{FFFD}" || preserve_unmapped_glyphs() {
                                 for ch in fb.chars() {
                                     if ch >= '\x20' || ch == '\t' || ch == '\n' || ch == '\r' {
@@ -8889,7 +8893,9 @@ impl<'doc> TextExtractor<'doc> {
                                 }
                             }
                         } else {
-                            let fb = fallback_char_to_unicode(byte as u32);
+                            // ── pdf_manipulator patch: backport of upstream 0.3.81: an unmapped code is read by its font ──
+                            let fb = font.unmapped_code_text(byte as u32);
+                            // ── end pdf_manipulator patch ──
                             if fb != "\u{FFFD}" || preserve_unmapped_glyphs() {
                                 for ch in fb.chars() {
                                     if ch >= '\x20' || ch == '\t' || ch == '\n' || ch == '\r' {
@@ -9090,7 +9096,9 @@ impl<'doc> TextExtractor<'doc> {
                             }
                         }
                     } else {
-                        let fb = fallback_char_to_unicode(byte as u32);
+                        // ── pdf_manipulator patch: backport of upstream 0.3.81: an unmapped code is read by its font ──
+                        let fb = font.unmapped_code_text(byte as u32);
+                        // ── end pdf_manipulator patch ──
                         if fb != "\u{FFFD}" || preserve_unmapped_glyphs() {
                             for ch in fb.chars() {
                                 if ch >= '\x20' || ch == '\t' || ch == '\n' || ch == '\r' {
@@ -9592,7 +9600,9 @@ impl<'doc> TextExtractor<'doc> {
             // Get Unicode string using font mapping
             let unicode_string = if let Some(font) = font {
                 font.char_to_unicode(char_code as u32)
-                    .unwrap_or_else(|| fallback_char_to_unicode(char_code as u32))
+                    // ── pdf_manipulator patch: backport of upstream 0.3.81: an unmapped code is read by its font ──
+                    .unwrap_or_else(|| font.unmapped_code_text(char_code as u32))
+                    // ── end pdf_manipulator patch ──
             } else if char_code < 256 && (char_code as u8).is_ascii() {
                 (char_code as u8 as char).to_string()
             } else {

@@ -38,6 +38,7 @@ mod heap_counts;
 mod shared_state;
 #[cfg(all(feature = "native-bridge", feature = "rendering"))]
 mod machine_font_caches;
+mod markup_as_text;
 #[cfg(feature = "native-bridge")]
 mod executor_boundary;
 #[cfg(feature = "native-bridge")]
@@ -65,6 +66,7 @@ mod ext_gstate_lines;
 mod unembedded_faces;
 #[cfg(feature = "rendering")]
 mod caller_faces;
+mod core_faces;
 mod merged_flatten;
 mod removed_fields;
 #[cfg(feature = "pdfa")]
@@ -269,6 +271,7 @@ mod form_audit_findings;
 #[cfg(feature = "rendering")]
 mod widget_text;
 mod standard_font_metrics;
+mod winansi_marks;
 #[cfg(feature = "rendering")]
 mod zapf_dingbats;
 #[cfg(feature = "rendering")]

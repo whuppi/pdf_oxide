@@ -161,7 +161,7 @@ pub struct FontInfo {
     pub weight_memo: std::sync::OnceLock<FontWeight>,
     /// Memo of [`FontInfo::is_italic`] — same per-glyph hot path as `weight_memo`.
     pub italic_memo: std::sync::OnceLock<bool>,
-    /// Memo of the Standard-14 name classification. `get_standard_font_width`
+    /// Memo of the Standard-14 name classification. `width_assumed_from_name`
     /// is called per glyph and otherwise re-strips the subset prefix and
     /// re-scans a 15-name table every time.
     pub std14_memo: std::sync::OnceLock<Option<Std14Flags>>,
@@ -3047,65 +3047,32 @@ impl FontInfo {
     /// # }
     /// ```
     pub fn get_glyph_width(&self, char_code: u16) -> f32 {
-        // For Type0 (CID) fonts, use /W array then fall back to /DW (cid_default_width).
-        // F15 fix: when /DW was NOT explicitly set (has_explicit_dw=false) and the char
-        // code has no entry in /W, fall through to default_width instead of returning
-        // the spec-default 1000.
-        // NOTE: ISO 32000-1 §9.7.4 Table 117 specifies the default for a missing /DW
-        // as 1000 units. This implementation intentionally deviates from that default
-        // because many non-fullwidth CID fonts omit /DW; returning 1000 for their glyphs
-        // over-estimates widths and disables the gap-correction heuristic. Purely
-        // fullwidth CJK fonts that omit /DW may have glyph widths under-estimated as
-        // a consequence — an acceptable trade-off for the common mixed-script case.
-        if self.subtype == "Type0" {
-            if let Some(cid_widths) = &self.cid_widths {
-                if let Some(&width) = cid_widths.get(&char_code) {
-                    return width;
-                }
-            }
-            // Only use cid_default_width if /DW was explicitly present in the font dict.
-            if self.has_explicit_dw {
-                return self.cid_default_width;
-            }
-            // Fall through to default_width — same path as simple fonts without /Widths.
-        }
-
-        // For simple fonts, use the widths array
-        if let Some(widths) = &self.widths {
-            if let Some(first_char) = self.first_char {
-                let index = char_code as i32 - first_char as i32;
-                if index >= 0 && (index as usize) < widths.len() {
-                    return widths[index as usize];
-                }
-            }
-        }
-        // ── pdf_manipulator patch: one width for a code, whoever asks ──
-        match u8::try_from(char_code) {
-            Ok(byte) if self.subtype != "Type0" => self.get_byte_to_width_table()[usize::from(byte)],
-            _ => self.default_width,
-        }
+        // ── pdf_manipulator patch: backport of upstream 0.3.81: what the file states and what its name lets us assume are asked apart ──
+        self.width_the_file_states(char_code)
+            .or_else(|| self.width_assumed_from_name(char_code))
+            .unwrap_or(self.default_width)
         // ── end pdf_manipulator patch ──
     }
 
-    // ── pdf_manipulator patch: the width the file gives a code, never a guess ──
-    /// The width the file gives `char_code`, or `None` when it gives none and
-    /// [`Self::get_glyph_width`] answers with a typical one: the entry of
-    /// `/Widths` or `/W`, the `/DW` of a CID font (1000 when it is left out),
-    /// or the metrics of a standard font.
-    pub(crate) fn stated_width(&self, char_code: u16) -> Option<f32> {
-        self.listed_width(char_code).or_else(|| self.get_standard_font_width(char_code))
-    }
-
-    /// The width the font's own dictionary lists for `char_code`: the entry of
-    /// `/Widths` or `/W`, or the `/DW` of a CID font. `None` for a code it
-    /// leaves out, whatever the font is named like.
-    pub(crate) fn listed_width(&self, char_code: u16) -> Option<f32> {
+    // ── pdf_manipulator patch: backport of upstream 0.3.81: what the file states and what its name lets us assume are asked apart ──
+    /// The advance the file itself gives `char_code`: an entry of `/Widths`, or
+    /// for a composite font an entry of `/W` or a `/DW` the file writes. None
+    /// where the file says nothing, whatever the font is called. A caller that
+    /// must not guess, such as one deciding what lies under a box, asks this and
+    /// never [`Self::width_assumed_from_name`].
+    pub(crate) fn width_the_file_states(&self, char_code: u16) -> Option<f32> {
+        // A missing /DW is 1000 by Table 117, but many fonts that omit it are
+        // not full width, so it counts as unstated.
         if self.subtype == "Type0" {
-            let listed = self.cid_widths.as_ref().and_then(|widths| widths.get(&char_code));
-            return Some(listed.copied().unwrap_or(self.cid_default_width));
+            if let Some(&width) = self.cid_widths.as_ref().and_then(|widths| widths.get(&char_code)) {
+                return Some(width);
+            }
+            if self.has_explicit_dw {
+                return Some(self.cid_default_width);
+            }
         }
-        let index = u32::from(char_code).checked_sub(self.first_char?)?;
-        self.widths.as_ref()?.get(index as usize).copied()
+        let index = usize::try_from(i64::from(char_code) - i64::from(self.first_char?)).ok()?;
+        self.widths.as_ref()?.get(index).copied()
     }
     // ── end pdf_manipulator patch ──
 
@@ -3137,7 +3104,7 @@ impl FontInfo {
 
     /// Look up width from standard 14 font metrics when /Widths array is absent
     /// or the char code falls outside the [FirstChar, LastChar] range.
-    fn get_standard_font_width(&self, char_code: u16) -> Option<f32> {
+    pub(crate) fn width_assumed_from_name(&self, char_code: u16) -> Option<f32> {
         // If a /Widths array covers this specific char code, trust it — don't override
         // with standard metrics. For chars OUTSIDE the range (including the common case
         // where space U+0020 = 32 is below a FirstChar like 66) we prefer named-font
@@ -3173,37 +3140,32 @@ impl FontInfo {
             return SYMBOL_WIDTHS.get(at).filter(|&&w| w != 0).map(|&w| f32::from(w));
         }
         // ── end pdf_manipulator patch ──
-        let is_bold = std14.is_bold;
-        // ── pdf_manipulator patch: the metrics are the character's, not the code's ──
-        // An encoding or `/Differences` may put any glyph at a code, and the
-        // metrics belong to the glyph.
-        let byte = u8::try_from(char_code).ok()?;
-        let shown = match (self.diff_glyph_names.get(&byte), &self.encoding) {
-            (Some(name), _) => Some(glyph_name_to_unicode(name)?),
-            (None, Encoding::Standard(encoding)) => {
-                standard_encoding_lookup(encoding, byte).and_then(|text| text.chars().next())
-            },
-            (None, Encoding::Custom(map)) => map.get(&byte).copied(),
-            (None, Encoding::Identity) => None,
-        };
         if std14.is_courier {
             return Some(600.0); // Monospace
         }
-        let ascii = match shown {
-            Some(c) if !c.is_ascii() => {
-                let name = self.base_font.split_once('+').map_or(&*self.base_font, |(_, name)| name);
-                return super::standard_widths::above_ascii(name, c);
-            },
-            Some(c) => c as u8,
-            None => byte,
+        // ── pdf_manipulator patch: backport of upstream 0.3.81: every glyph of a standard face has its own advance ──
+        use super::std14_widths::{width, Face};
+        let face = match (std14.is_times, std14.is_bold, std14.is_italic) {
+            (false, false, _) => Face::Helvetica,
+            (false, true, _) => Face::HelveticaBold,
+            (true, false, false) => Face::TimesRoman,
+            (true, true, false) => Face::TimesBold,
+            (true, false, true) => Face::TimesItalic,
+            (true, true, true) => Face::TimesBoldItalic,
         };
-        self.std14_width(std14, std14.is_times, is_bold, ascii)
+        width(face, self.encoded_character(u8::try_from(char_code).ok()?)?)
         // ── end pdf_manipulator patch ──
     }
 
     /// Classify `base_font` against the Standard-14 set (ISO 32000-1 Annex D).
     /// `None` when the font is not one of the width-bearing standard families.
     fn classify_std14(&self) -> Option<Std14Flags> {
+        // ── pdf_manipulator patch: backport of upstream 0.3.81: a Type 3 or composite font's name says nothing of its widths ──
+        // (9.7.4.3: a composite font's widths are /W and /DW.)
+        if matches!(self.subtype.as_str(), "Type3" | "Type0") {
+            return None;
+        }
+        // ── end pdf_manipulator patch ──
         // F13 fix: use exact match against the canonical 14 standard PDF font names
         // after stripping any SUBSET+ prefix (e.g. "ABCDEF+Helvetica" → "Helvetica").
         // `contains` would incorrectly match "HelveticaCorp-Custom" as Helvetica.
@@ -3240,12 +3202,15 @@ impl FontInfo {
             "Symbol",
             "ZapfDingbats",
         ];
-        if !STANDARD_14.contains(&name) {
+        // ── pdf_manipulator patch: backport of upstream 0.3.81: the Windows core faces have the metrics of the standard ones ──
+        let family = metric_family(name).or_else(|| (name == "HelveticaOblique").then_some("Helvetica"));
+        if family.is_none() && !STANDARD_14.contains(&name) {
             return None;
         }
-        let is_times = name.starts_with("Times");
-        let is_helvetica = name.starts_with("Helvetica");
-        let is_courier = name.starts_with("Courier");
+        let is_times = family == Some("Times");
+        let is_helvetica = family == Some("Helvetica");
+        let is_courier = family == Some("Courier");
+        // ── end pdf_manipulator patch ──
 
         // ZapfDingbats has widths of its own, but it is classified here too, so
         // that asking whether a font is it costs one comparison a font.
@@ -3267,579 +3232,27 @@ impl FontInfo {
         })
     }
 
-    /// The widths of the ASCII characters in the standard text fonts: `code` is
-    /// the character, so 39 is the straight quote and 96 the grave accent.
-    fn std14_width(
-        &self,
-        std14: Std14Flags,
-        is_times: bool,
-        is_bold: bool,
-        code: u8,
-    ) -> Option<f32> {
-        // Times-Roman / Times-Bold / Times-BoldItalic standard widths (Adobe AFM metrics)
-        if is_times {
-            if std14.is_bold_italic {
-                // Times-BoldItalic widths (Adobe Core 14 Fonts AFM).
-                return Some(match code {
-                    32 => 250.0,
-                    33 => 389.0,
-                    34 => 555.0,
-                    35 => 500.0,
-                    36 => 500.0,
-                    37 => 833.0,
-                    38 => 778.0,
-                    39 => 278.0,
-                    40 => 333.0,
-                    41 => 333.0,
-                    42 => 500.0,
-                    43 => 570.0,
-                    44 => 250.0,
-                    45 => 333.0,
-                    46 => 250.0,
-                    47 => 278.0,
-                    48..=57 => 500.0,
-                    58 => 333.0,
-                    59 => 333.0,
-                    60 => 570.0,
-                    61 => 570.0,
-                    62 => 570.0,
-                    63 => 500.0,
-                    64 => 832.0,
-                    65 => 667.0,
-                    66 => 667.0,
-                    67 => 667.0,
-                    68 => 722.0,
-                    69 => 667.0,
-                    70 => 667.0,
-                    71 => 722.0,
-                    72 => 778.0,
-                    73 => 389.0,
-                    74 => 500.0,
-                    75 => 667.0,
-                    76 => 611.0,
-                    77 => 889.0,
-                    78 => 722.0,
-                    79 => 722.0,
-                    80 => 611.0,
-                    81 => 722.0,
-                    82 => 667.0,
-                    83 => 556.0,
-                    84 => 611.0,
-                    85 => 722.0,
-                    86 => 667.0,
-                    87 => 889.0,
-                    88 => 667.0,
-                    89 => 611.0,
-                    90 => 611.0,
-                    91 => 333.0,
-                    92 => 278.0,
-                    93 => 333.0,
-                    94 => 570.0,
-                    95 => 500.0,
-                    96 => 333.0,
-                    97 => 500.0,
-                    98 => 500.0,
-                    99 => 444.0,
-                    100 => 500.0,
-                    101 => 444.0,
-                    102 => 333.0,
-                    103 => 500.0,
-                    104 => 556.0,
-                    105 => 278.0,
-                    106 => 278.0,
-                    107 => 500.0,
-                    108 => 278.0,
-                    109 => 778.0,
-                    110 => 556.0,
-                    111 => 500.0,
-                    112 => 500.0,
-                    113 => 500.0,
-                    114 => 389.0,
-                    115 => 389.0,
-                    116 => 278.0,
-                    117 => 556.0,
-                    118 => 444.0,
-                    119 => 667.0,
-                    120 => 500.0,
-                    121 => 444.0,
-                    122 => 389.0,
-                    123 => 348.0,
-                    124 => 220.0,
-                    125 => 348.0,
-                    126 => 570.0,
-                    _ => return None,
-                });
-            }
-            if is_bold {
-                // Times-Bold widths (Adobe Core 14 Fonts AFM).
-                return Some(match code {
-                    32 => 250.0,
-                    33 => 333.0,
-                    34 => 555.0,
-                    35 => 500.0,
-                    36 => 500.0,
-                    37 => 1000.0,
-                    38 => 833.0,
-                    39 => 278.0,
-                    40 => 333.0,
-                    41 => 333.0,
-                    42 => 500.0,
-                    43 => 570.0,
-                    44 => 250.0,
-                    45 => 333.0,
-                    46 => 250.0,
-                    47 => 278.0,
-                    48..=57 => 500.0,
-                    58 => 333.0,
-                    59 => 333.0,
-                    60 => 570.0,
-                    61 => 570.0,
-                    62 => 570.0,
-                    63 => 500.0,
-                    64 => 930.0,
-                    65 => 722.0,
-                    66 => 667.0,
-                    67 => 722.0,
-                    68 => 722.0,
-                    69 => 667.0,
-                    70 => 611.0,
-                    71 => 778.0,
-                    72 => 778.0,
-                    73 => 389.0,
-                    74 => 500.0,
-                    75 => 778.0,
-                    76 => 667.0,
-                    77 => 944.0,
-                    78 => 722.0,
-                    79 => 778.0,
-                    80 => 611.0,
-                    81 => 778.0,
-                    82 => 722.0,
-                    83 => 556.0,
-                    84 => 667.0,
-                    85 => 722.0,
-                    86 => 722.0,
-                    87 => 1000.0,
-                    88 => 722.0,
-                    89 => 722.0,
-                    90 => 667.0,
-                    91 => 333.0,
-                    92 => 278.0,
-                    93 => 333.0,
-                    94 => 581.0,
-                    95 => 500.0,
-                    96 => 333.0,
-                    97 => 500.0,
-                    98 => 556.0,
-                    99 => 444.0,
-                    100 => 556.0,
-                    101 => 444.0,
-                    102 => 333.0,
-                    103 => 500.0,
-                    104 => 556.0,
-                    105 => 278.0,
-                    106 => 333.0,
-                    107 => 556.0,
-                    108 => 278.0,
-                    109 => 833.0,
-                    110 => 556.0,
-                    111 => 500.0,
-                    112 => 556.0,
-                    113 => 556.0,
-                    114 => 444.0,
-                    115 => 389.0,
-                    116 => 333.0,
-                    117 => 556.0,
-                    118 => 500.0,
-                    119 => 722.0,
-                    120 => 500.0,
-                    121 => 500.0,
-                    122 => 444.0,
-                    123 => 394.0,
-                    124 => 220.0,
-                    125 => 394.0,
-                    126 => 520.0,
-                    _ => return None,
-                });
-            }
-            if std14.is_italic {
-                // Times-Italic widths (Adobe Core 14 Fonts AFM).
-                return Some(match code {
-                    32 => 250.0,
-                    33 => 333.0,
-                    34 => 420.0,
-                    35 => 500.0,
-                    36 => 500.0,
-                    37 => 833.0,
-                    38 => 778.0,
-                    39 => 214.0,
-                    40 => 333.0,
-                    41 => 333.0,
-                    42 => 500.0,
-                    43 => 675.0,
-                    44 => 250.0,
-                    45 => 333.0,
-                    46 => 250.0,
-                    47 => 278.0,
-                    48..=57 => 500.0,
-                    58 => 333.0,
-                    59 => 333.0,
-                    60 => 675.0,
-                    61 => 675.0,
-                    62 => 675.0,
-                    63 => 500.0,
-                    64 => 920.0,
-                    65 => 611.0,
-                    66 => 611.0,
-                    67 => 667.0,
-                    68 => 722.0,
-                    69 => 611.0,
-                    70 => 611.0,
-                    71 => 722.0,
-                    72 => 722.0,
-                    73 => 333.0,
-                    74 => 444.0,
-                    75 => 667.0,
-                    76 => 556.0,
-                    77 => 833.0,
-                    78 => 667.0,
-                    79 => 722.0,
-                    80 => 611.0,
-                    81 => 722.0,
-                    82 => 611.0,
-                    83 => 500.0,
-                    84 => 556.0,
-                    85 => 722.0,
-                    86 => 611.0,
-                    87 => 833.0,
-                    88 => 611.0,
-                    89 => 556.0,
-                    90 => 556.0,
-                    91 => 389.0,
-                    92 => 278.0,
-                    93 => 389.0,
-                    94 => 422.0,
-                    95 => 500.0,
-                    96 => 333.0,
-                    97 => 500.0,
-                    98 => 500.0,
-                    99 => 444.0,
-                    100 => 500.0,
-                    101 => 444.0,
-                    102 => 278.0,
-                    103 => 500.0,
-                    104 => 500.0,
-                    105 => 278.0,
-                    106 => 278.0,
-                    107 => 444.0,
-                    108 => 278.0,
-                    109 => 722.0,
-                    110 => 500.0,
-                    111 => 500.0,
-                    112 => 500.0,
-                    113 => 500.0,
-                    114 => 389.0,
-                    115 => 389.0,
-                    116 => 278.0,
-                    117 => 500.0,
-                    118 => 444.0,
-                    119 => 667.0,
-                    120 => 444.0,
-                    121 => 444.0,
-                    122 => 389.0,
-                    123 => 400.0,
-                    124 => 275.0,
-                    125 => 400.0,
-                    126 => 541.0,
-                    _ => return None,
-                });
-            }
-            return Some(match code {
-                32 => 250.0,
-                33 => 333.0,
-                34 => 408.0,
-                35 => 500.0,
-                36 => 500.0,
-                37 => 833.0,
-                38 => 778.0,
-                39 => 180.0,
-                40 => 333.0,
-                41 => 333.0,
-                42 => 500.0,
-                43 => 564.0,
-                44 => 250.0,
-                45 => 333.0,
-                46 => 250.0,
-                47 => 278.0,
-                48 => 500.0,
-                49 => 500.0,
-                50 => 500.0,
-                51 => 500.0,
-                52 => 500.0,
-                53 => 500.0,
-                54 => 500.0,
-                55 => 500.0,
-                56 => 500.0,
-                57 => 500.0,
-                58 => 278.0,
-                59 => 278.0,
-                60 => 564.0,
-                61 => 564.0,
-                62 => 564.0,
-                63 => 444.0,
-                64 => 921.0,
-                65 => 722.0,
-                66 => 667.0,
-                67 => 667.0,
-                68 => 722.0,
-                69 => 611.0,
-                70 => 556.0,
-                71 => 722.0,
-                72 => 722.0,
-                73 => 333.0,
-                74 => 389.0,
-                75 => 722.0,
-                76 => 611.0,
-                77 => 889.0,
-                78 => 722.0,
-                79 => 722.0,
-                80 => 556.0,
-                81 => 722.0,
-                82 => 667.0,
-                83 => 556.0,
-                84 => 611.0,
-                85 => 722.0,
-                86 => 722.0,
-                87 => 944.0,
-                88 => 722.0,
-                89 => 722.0,
-                90 => 611.0,
-                91 => 333.0,
-                92 => 278.0,
-                93 => 333.0,
-                94 => 469.0,
-                95 => 500.0,
-                96 => 333.0,
-                97 => 444.0,
-                98 => 500.0,
-                99 => 444.0,
-                100 => 500.0,
-                101 => 444.0,
-                102 => 333.0,
-                103 => 500.0,
-                104 => 500.0,
-                105 => 278.0,
-                106 => 278.0,
-                107 => 500.0,
-                108 => 278.0,
-                109 => 778.0,
-                110 => 500.0,
-                111 => 500.0,
-                112 => 500.0,
-                113 => 500.0,
-                114 => 333.0,
-                115 => 389.0,
-                116 => 278.0,
-                117 => 500.0,
-                118 => 500.0,
-                119 => 722.0,
-                120 => 500.0,
-                121 => 500.0,
-                122 => 444.0,
-                123 => 480.0,
-                124 => 200.0,
-                125 => 480.0,
-                126 => 541.0,
-                _ => return None,
-            });
+    // ── pdf_manipulator patch: backport of upstream 0.3.81: every glyph of a standard face has its own advance ──
+    /// The character of the glyph `code` is encoded to: the one `/Differences`
+    /// names there, else the base encoding's (ISO 32000-1 9.6.6.1, Annex D.2).
+    /// A name that is no standard glyph name leaves the base encoding's.
+    fn encoded_character(&self, code: u8) -> Option<char> {
+        if let Some(named) = self.diff_glyph_names.get(&code).and_then(|name| glyph_name_to_unicode(name)) {
+            return Some(named);
         }
-
-        // Helvetica / Helvetica-Bold standard widths (Adobe AFM metrics)
-        if std14.is_helvetica {
-            if is_bold {
-                // Helvetica-Bold / Helvetica-BoldOblique widths (Adobe Core 14 Fonts AFM).
-                return Some(match code {
-                    32 => 278.0,
-                    33 => 333.0,
-                    34 => 474.0,
-                    35 => 556.0,
-                    36 => 556.0,
-                    37 => 889.0,
-                    38 => 722.0,
-                    39 => 238.0,
-                    40 => 333.0,
-                    41 => 333.0,
-                    42 => 389.0,
-                    43 => 584.0,
-                    44 => 278.0,
-                    45 => 333.0,
-                    46 => 278.0,
-                    47 => 278.0,
-                    48..=57 => 556.0,
-                    58 => 333.0,
-                    59 => 333.0,
-                    60 => 584.0,
-                    61 => 584.0,
-                    62 => 584.0,
-                    63 => 611.0,
-                    64 => 975.0,
-                    65 => 722.0,
-                    66 => 722.0,
-                    67 => 722.0,
-                    68 => 722.0,
-                    69 => 667.0,
-                    70 => 611.0,
-                    71 => 778.0,
-                    72 => 722.0,
-                    73 => 278.0,
-                    74 => 556.0,
-                    75 => 722.0,
-                    76 => 611.0,
-                    77 => 833.0,
-                    78 => 722.0,
-                    79 => 778.0,
-                    80 => 667.0,
-                    81 => 778.0,
-                    82 => 722.0,
-                    83 => 667.0,
-                    84 => 611.0,
-                    85 => 722.0,
-                    86 => 667.0,
-                    87 => 944.0,
-                    88 => 667.0,
-                    89 => 667.0,
-                    90 => 611.0,
-                    91 => 333.0,
-                    92 => 278.0,
-                    93 => 333.0,
-                    94 => 584.0,
-                    95 => 556.0,
-                    96 => 333.0,
-                    97 => 556.0,
-                    98 => 611.0,
-                    99 => 556.0,
-                    100 => 611.0,
-                    101 => 556.0,
-                    102 => 333.0,
-                    103 => 611.0,
-                    104 => 611.0,
-                    105 => 278.0,
-                    106 => 278.0,
-                    107 => 556.0,
-                    108 => 278.0,
-                    109 => 889.0,
-                    110 => 611.0,
-                    111 => 611.0,
-                    112 => 611.0,
-                    113 => 611.0,
-                    114 => 389.0,
-                    115 => 556.0,
-                    116 => 333.0,
-                    117 => 611.0,
-                    118 => 556.0,
-                    119 => 778.0,
-                    120 => 556.0,
-                    121 => 556.0,
-                    122 => 500.0,
-                    123 => 389.0,
-                    124 => 280.0,
-                    125 => 389.0,
-                    126 => 584.0,
-                    _ => return None,
-                });
-            }
-            return Some(match code {
-                32 => 278.0,
-                33 => 278.0,
-                34 => 355.0,
-                35 => 556.0,
-                36 => 556.0,
-                37 => 889.0,
-                38 => 667.0,
-                39 => 191.0,
-                40 => 333.0,
-                41 => 333.0,
-                42 => 389.0,
-                43 => 584.0,
-                44 => 278.0,
-                45 => 333.0,
-                46 => 278.0,
-                47 => 278.0,
-                48..=57 => 556.0, // digits
-                58 => 278.0,
-                59 => 278.0,
-                60 => 584.0,
-                61 => 584.0,
-                62 => 584.0,
-                63 => 556.0,
-                64 => 1015.0,
-                65 => 667.0,
-                66 => 667.0,
-                67 => 722.0,
-                68 => 722.0,
-                69 => 667.0,
-                70 => 611.0,
-                71 => 778.0,
-                72 => 722.0,
-                73 => 278.0,
-                74 => 500.0,
-                75 => 667.0,
-                76 => 556.0,
-                77 => 833.0,
-                78 => 722.0,
-                79 => 778.0,
-                80 => 667.0,
-                81 => 778.0,
-                82 => 722.0,
-                83 => 667.0,
-                84 => 611.0,
-                85 => 722.0,
-                86 => 667.0,
-                87 => 944.0,
-                88 => 667.0,
-                89 => 667.0,
-                90 => 611.0,
-                91 => 278.0,
-                92 => 278.0,
-                93 => 278.0,
-                94 => 469.0,
-                95 => 556.0,
-                96 => 333.0,
-                97 => 556.0,
-                98 => 556.0,
-                99 => 500.0,
-                100 => 556.0,
-                101 => 556.0,
-                102 => 278.0,
-                103 => 556.0,
-                104 => 556.0,
-                105 => 222.0,
-                106 => 222.0,
-                107 => 500.0,
-                108 => 222.0,
-                109 => 833.0,
-                110 => 556.0,
-                111 => 556.0,
-                112 => 556.0,
-                113 => 556.0,
-                114 => 333.0,
-                115 => 500.0,
-                116 => 278.0,
-                117 => 556.0,
-                118 => 500.0,
-                119 => 722.0,
-                120 => 500.0,
-                121 => 500.0,
-                122 => 500.0, // Adobe AFM: Helvetica z is 500; 444 is the Times value
-                123 => 334.0,
-                124 => 260.0,
-                125 => 334.0,
-                126 => 584.0,
-                _ => return None,
-            });
-        }
-        None
+        let character = match &self.encoding {
+            Encoding::Standard(name) => standard_encoding_lookup(name, code).and_then(|s| s.chars().next()),
+            Encoding::Custom(map) => map.get(&code).copied(),
+            Encoding::Identity => None,
+        };
+        // Annex D.2, notes 5 and 6: the second codes of `space` and `hyphen`.
+        character.map(|c| match c {
+            '\u{A0}' => ' ',
+            '\u{AD}' => '-',
+            other => other,
+        })
     }
+    // ── end pdf_manipulator patch ──
 
     /// Get the width of the space glyph (U+0020) in font units.
     ///
@@ -3885,6 +3298,19 @@ impl FontInfo {
                 _ => 250.0,
             };
         }
+        // ── pdf_manipulator patch: backport of upstream 0.3.81: a core face's subset with no space has no standard one ──
+        // A core TrueType font that gives widths and none for its space has no
+        // space glyph; only a font without /Widths is measured as its standard
+        // counterpart.
+        let lower = self.base_font.to_ascii_lowercase();
+        let core = ["arial", "timesnewroman", "couriernew"].iter().any(|face| lower.contains(face));
+        let covered = self.widths.as_ref().zip(self.first_char).is_some_and(|(widths, first)| {
+            0x20u32.checked_sub(first).and_then(|i| usize::try_from(i).ok()).is_some_and(|i| i < widths.len())
+        });
+        if core && self.widths.is_some() && !covered && self.width_assumed_from_name(0x20).is_some() {
+            return 250.0;
+        }
+        // ── end pdf_manipulator patch ──
         // Space character is always code 0x20 (32) in a simple font.
         let w = self.get_glyph_width(0x20);
         // Many simple subset fonts (notably shaped Arabic from Chrome /
@@ -4228,7 +3654,7 @@ impl FontInfo {
             };
             let mut tbl = [self.default_width; 256];
             for (code, width) in (0u16..).zip(&mut tbl) {
-                if let Some(known) = listed(code).or_else(|| self.get_standard_font_width(code)) {
+                if let Some(known) = listed(code).or_else(|| self.width_assumed_from_name(code)) {
                     *width = known;
                 }
             }
@@ -4255,11 +3681,97 @@ impl FontInfo {
         let result = self
             .char_to_unicode_uncached(char_code)
             .map(|s| normalize_cjk_radical_forms(&s));
+        // ── pdf_manipulator patch: backport of upstream 0.3.81: a WinAnsi mark copied into Unicode is no control code ──
+        let result = result.map(|text| self.text_without_c1_controls(char_code, text));
+        // ── end pdf_manipulator patch ──
         if let Ok(mut memo) = self.type0_unicode_memo.lock() {
             memo.insert(char_code, result.clone());
         }
         result
     }
+
+    // ── pdf_manipulator patch: backport of upstream 0.3.81: a WinAnsi mark copied into Unicode is no control code ──
+    /// `text` with no C1 control (U+0080 to U+009F) in it. No glyph shows one:
+    /// it is a code of WinAnsiEncoding copied into Unicode as if it were
+    /// Latin-1, by a `/ToUnicode` that maps a code to itself or by the reading
+    /// of a code nothing maps. One that means nothing in this font
+    /// ([`Self::meaning_of_c1`]) is U+FFFD.
+    fn text_without_c1_controls(&self, code: u32, text: String) -> String {
+        let is_c1 = |c: char| ('\u{80}'..='\u{9F}').contains(&c);
+        // A composite font's codes are not WinAnsiEncoding's: its text is what
+        // its own maps say.
+        if self.subtype == "Type0" || !text.contains(is_c1) {
+            return text;
+        }
+        text.chars()
+            .map(|c| if is_c1(c) { self.meaning_of_c1(code, c).unwrap_or('\u{FFFD}') } else { c })
+            .collect()
+    }
+
+    /// The text of a code this font maps to no character: a simple font's code
+    /// from 128 to 159 is read as a mapped C1 control is, and any other as
+    /// [`fallback_char_to_unicode`](super::unicode_decode::fallback_char_to_unicode) has it.
+    pub(crate) fn unmapped_code_text(&self, code: u32) -> String {
+        match u8::try_from(code).ok().filter(|code| self.subtype != "Type0" && (0x80..=0x9F).contains(code)) {
+            Some(byte) => self.text_without_c1_controls(code, char::from(byte).to_string()),
+            None => super::unicode_decode::fallback_char_to_unicode(code),
+        }
+    }
+
+    /// The character the C1 control `c` in this font's mapping stands for:
+    /// that of WinAnsiEncoding's code, which has Latin-1's characters elsewhere
+    /// and quotation marks, dashes and the like here (Annex D.2); the codes it
+    /// leaves unused are its bullet (note 3). Wingdings and Webdings show
+    /// characters of their own.
+    ///
+    /// The codes of a font of symbols are of its own encoding (9.6.6.1), so
+    /// none is read. A font of symbols is known by a whole part of its name, so
+    /// a subset renamed `FF10_0_Symbol_00` is one and `Geosymbol` is not.
+    ///
+    /// Nor is a code that `/Differences` names a picture at: the name replaces
+    /// the encoding's character (9.6.6.1, Table 114) and is none itself. A name
+    /// with a figure in it (`g146`) is a number given to the glyph, and leaves
+    /// the code as good a guess as any. A `/ToUnicode` entry for the code comes
+    /// before its name (9.10.2).
+    fn meaning_of_c1(&self, code: u32, c: char) -> Option<char> {
+        let unread_name = u8::try_from(code)
+            .ok()
+            .and_then(|code| self.diff_glyph_names.get(&code))
+            .filter(|name| *name != ".notdef" && glyph_name_to_unicode_string(name).is_none());
+        let has_entry = || {
+            let cmap = self.to_unicode.as_ref().and_then(|c| c.get());
+            cmap.is_some_and(|cmap| cmap.get(&code).is_some())
+        };
+        if unread_name.is_some_and(|name| !name.bytes().any(|b| b.is_ascii_digit())) && !has_entry() {
+            return None;
+        }
+        let name = match self.base_font.split_once('+') {
+            Some((tag, rest)) if tag.len() == 6 && tag.bytes().all(|b| b.is_ascii_uppercase()) => rest,
+            _ => &self.base_font,
+        };
+        if let Some(shown) = super::symbol_font_codes::wingdings_character(name, c) {
+            return Some(shown);
+        }
+        let named = |known: &[&str]| {
+            name.split([',', '-', ' ', '_'])
+                .any(|part| known.iter().any(|k| part.eq_ignore_ascii_case(k)))
+        };
+        if named(&["Symbol", "SymbolMT"]) || is_zapf_dingbats(name) {
+            return None;
+        }
+        // Upstream reads every C1 control as WinAnsiEncoding's code. A font that
+        // names MacRomanEncoding copies that encoding's codes, where 0x80 is
+        // `Adieresis` and not `Euro`, so here its own encoding is read.
+        let encoding = match &self.encoding {
+            Encoding::Standard(name) if name == "MacRomanEncoding" => "MacRomanEncoding",
+            _ => "WinAnsiEncoding",
+        };
+        match u8::try_from(u32::from(c)).ok().and_then(|code| standard_encoding_lookup(encoding, code)) {
+            Some(meant) => meant.chars().next(),
+            None => unread_name.is_none().then_some('\u{2022}'),
+        }
+    }
+    // ── end pdf_manipulator patch ──
 
     /// Uncached decode cascade behind [`Self::char_to_unicode`].
     fn char_to_unicode_uncached(&self, char_code: u32) -> Option<String> {
@@ -5745,6 +5257,34 @@ fn symbol_glyph_name_to_char(name: &str) -> Option<char> {
 thread_local! {
     pub(crate) static ZAPF_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+
+// ── pdf_manipulator patch: backport of upstream 0.3.81: the Windows core faces have the metrics of the standard ones ──
+/// The standard family whose metrics the font named `name` (without a subset
+/// tag) has: a face of Helvetica, Times or Courier, or of the Windows core
+/// family drawn to its widths (Arial, Times New Roman, Courier New), in the
+/// spellings producers write (`ArialMT`, `Arial,Bold`,
+/// `TimesNewRomanPS-BoldItalicMT`). The whole name must be one of these:
+/// `ArialNarrow` and `Arial-Black` have other widths.
+///
+/// Both the widths of a font without `/Widths` and the face that may stand in
+/// for it in a PDF/A file are decided by this.
+pub(crate) fn metric_family(name: &str) -> Option<&'static str> {
+    let name: String = name.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
+    let (family, style) = name.split_once([',', '-']).unwrap_or((&name, ""));
+    let style = style.strip_suffix("mt").unwrap_or(style);
+    if !matches!(style, "" | "regular" | "roman" | "bold" | "italic" | "oblique" | "bolditalic" | "boldoblique") {
+        return None;
+    }
+    let family = family.strip_suffix("mt").unwrap_or(family);
+    let family = family.strip_suffix("ps").unwrap_or(family);
+    match family {
+        "helvetica" | "arial" => Some("Helvetica"),
+        "times" | "timesnewroman" => Some("Times"),
+        "courier" | "couriernew" => Some("Courier"),
+        _ => None,
+    }
+}
+// ── end pdf_manipulator patch ──
 
 /// Whether `base_font` names ZapfDingbats (a subset tag, six capital letters and
 /// `+`, is ignored).
@@ -10602,7 +10142,7 @@ mod tests {
     }
 
     // ==========================================
-    // get_standard_font_width tests
+    // width_assumed_from_name tests
     // ==========================================
 
     #[test]
@@ -10815,7 +10355,7 @@ mod tests {
 
     /// Pins the standard-14 fallback path in `get_byte_to_width_table`:
     /// when `widths` is `None`, the table must be populated from
-    /// `get_standard_font_width` (PDF spec Appendix D metrics), not
+    /// `width_assumed_from_name` (PDF spec Appendix D metrics), not
     /// from `default_width`. Also pins the fallback-within-the-fallback
     /// for byte codes that don't appear in the standard-14 table —
     /// those still use `default_width`.

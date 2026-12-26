@@ -10,7 +10,7 @@ use crate::fonts::ink::{standard_overhang_of as overhang, standard_vertical};
 #[cfg(feature = "rendering")]
 use crate::fonts::ink::{standard_fonts, InkExtent};
 #[cfg(feature = "rendering")]
-use crate::fonts::{above_ascii, above_ascii_letters};
+use crate::fonts::{std14_width, Std14Face};
 #[cfg(feature = "rendering")]
 use ttf_parser::Face;
 
@@ -117,7 +117,7 @@ fn the_bundled_faces_ink_inside_the_standard_overhangs() {
             let Some(glyph) = face.glyph_index(c) else { continue };
             let Some(ink) = face.glyph_bounding_box(glyph) else { continue };
             // The characters no standard font has take no glyph of it.
-            if above_ascii("Helvetica", c).is_none() && !c.is_ascii() {
+            if std14_width(Std14Face::Helvetica, c).is_none() && !c.is_ascii() {
                 continue;
             }
             let advance = f32::from(face.glyph_hor_advance(glyph).unwrap()) / em;
@@ -158,14 +158,13 @@ fn the_codes_of_symbol_find_their_overhang() {
 /// they prove the letters of the table, to a unit of rounding.
 #[test]
 fn the_bundled_faces_advance_as_the_table_says() {
-    assert!(above_ascii_letters().windows(2).all(|pair| pair[0].0 < pair[1].0));
-    for name in [
-        "Helvetica",
-        "Helvetica-Bold",
-        "Times-Roman",
-        "Times-Bold",
-        "Times-Italic",
-        "Times-BoldItalic",
+    for (name, table) in [
+        ("Helvetica", Std14Face::Helvetica),
+        ("Helvetica-Bold", Std14Face::HelveticaBold),
+        ("Times-Roman", Std14Face::TimesRoman),
+        ("Times-Bold", Std14Face::TimesBold),
+        ("Times-Italic", Std14Face::TimesItalic),
+        ("Times-BoldItalic", Std14Face::TimesBoldItalic),
     ] {
         let program = crate::host::font_embed::standard_text_face(name).unwrap();
         let face = ttf_parser::Face::parse(&program, 0).unwrap();
@@ -173,7 +172,7 @@ fn the_bundled_faces_advance_as_the_table_says() {
         for c in ('\u{00C0}'..='\u{00FF}').filter(|c| c.is_alphabetic()) {
             let advance = face.glyph_index(c).and_then(|glyph| face.glyph_hor_advance(glyph)).unwrap();
             let got = f32::from(advance) * 1000.0 / em;
-            let want = above_ascii(name, c).unwrap();
+            let want = std14_width(table, c).unwrap();
             assert!((got - want).abs() <= 1.0, "{name} {c}: {got}, not {want}");
         }
     }

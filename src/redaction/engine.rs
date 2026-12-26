@@ -68,11 +68,16 @@ impl ShownFont {
             Some(_) => None,
             None => self.info.glyph_band(code).ok(),
         };
-        let width = self.info.listed_width(code).or_else(|| match self.unlisted {
-            UnlistedWidth::Stated(width) => Some(width),
-            UnlistedWidth::Standard => self.info.stated_width(code),
-            UnlistedWidth::Unknown => None,
-        });
+        // A composite font that writes no /DW has the 1000 of Table 117.
+        let width = self
+            .info
+            .width_the_file_states(code)
+            .or_else(|| (self.info.subtype == "Type0").then_some(self.info.cid_default_width))
+            .or_else(|| match self.unlisted {
+                UnlistedWidth::Stated(width) => Some(width),
+                UnlistedWidth::Standard => self.info.width_assumed_from_name(code),
+                UnlistedWidth::Unknown => None,
+            });
         (width, ink)
     }
 }
