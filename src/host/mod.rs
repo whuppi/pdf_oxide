@@ -37,6 +37,7 @@ pub(crate) mod redact_fonts;
 pub(crate) mod state_fonts;
 pub(crate) mod image_metadata;
 pub(crate) mod sanitize_objects;
+pub(crate) mod sanitize_xfa;
 #[cfg(feature = "rendering")]
 pub(crate) mod chunked;
 #[cfg(feature = "rendering")]

@@ -361,6 +361,51 @@ const TEMPLATE: &str = "<xdp:xdp xmlns:xdp=\"http://ns.adobe.com/xdp/\">\
     <event activity=\"exit\"><script contentType=\"application/x-javascript\">SECRET-JS-XFA</script></event>\
     </field></subform></template></xdp:xdp>";
 
+/// A form with fields beside a scripted XFA layer loses the layer; one that is
+/// XFA alone is refused with the call that goes first, and is left as it was;
+/// that call and then the sanitize give the fields and no script.
+#[test]
+fn a_scripted_xfa_layer_goes_and_a_form_of_nothing_else_is_refused() {
+    let form = |fields: &str| {
+        file(
+            LINES,
+            &format!("/NeedsRendering true /AcroForm << /Fields [{fields}] /XFA 31 0 R >>"),
+            "",
+            "",
+            vec![text(30, "<< /FT /Tx /T (given) /V (v) >>"), data(31, "", TEMPLATE.as_bytes())],
+        )
+    };
+    let hybrid = form("30 0 R");
+    let mut editor = open_editor_from_bytes(&hybrid, "sanitize_places");
+    sanitize(&mut editor, [false, true, false]).unwrap();
+    let out = save(&mut editor).unwrap();
+    assert!(marks(&out).is_empty() && !contains(&out, b"/XFA") && !contains(&out, b"NeedsRendering"));
+    assert!(value_of(&out, "given").contains('v'));
+
+    let alone = form("");
+    let mut editor = open_editor_from_bytes(&alone, "sanitize_places");
+    let refused = sanitize(&mut editor, [false, true, false]).unwrap_err();
+    assert!(
+        matches!(&refused, Error::Unsupported(why)
+            if why.contains("XFA only") && why.contains("convertXfaToAcroForm")),
+        "{refused:?}"
+    );
+    assert_eq!(marks(&save(&mut editor).unwrap()), ["JS-XFA"]);
+    // Without the scripts there is nothing to refuse.
+    sanitize(&mut editor, [true, false, true]).unwrap();
+
+    let mut converted = Vec::new();
+    let mut doc = PdfDocument::from_bytes(alone).unwrap();
+    convert_xfa_to_acroform(&mut doc, &mut converted).unwrap();
+    let mut editor = open_editor_from_bytes(&converted, "sanitize_places");
+    sanitize(&mut editor, [true, true, false]).unwrap();
+    let out = save(&mut editor).unwrap();
+    assert!(marks(&out).is_empty());
+    let doc = PdfDocument::from_bytes(out).unwrap();
+    let fields = crate::extractors::forms::FormExtractor::extract_fields(&doc).unwrap();
+    assert!(fields.iter().any(|field| field.full_name.contains("given")), "{fields:?}");
+}
+
 /// A real JPEG and the same file with metadata put into it.
 fn jpeg() -> (Vec<u8>, Vec<u8>) {
     let picture = image::RgbImage::from_fn(48, 32, |x, y| image::Rgb([x as u8 * 5, y as u8 * 7, 90]));

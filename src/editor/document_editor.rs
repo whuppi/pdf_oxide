@@ -13233,6 +13233,65 @@ impl DocumentEditor {
         Ok(())
     }
 
+    // backport of upstream 0.3.81: a scripted XFA layer goes, and with it the
+    // form's second copy; the host refuses a form that is nothing else.
+    /// The catalog `catalog` with what `opts` strips of the form's `/XFA`
+    /// layer gone. The layer is a second form over the one the fields hold, so
+    /// one with a script goes whole; its metadata packet goes alone. Beside the
+    /// catalog come the objects to stage; what was cut off goes to `roots`.
+    ///
+    /// # Errors
+    /// [`Error::Unsupported`] for a scripted form that has no fields beside
+    /// the layer: it would be left empty.
+    fn without_form_layer(
+        &self,
+        mut catalog: HashMap<String, Object>,
+        opts: &crate::redaction::RedactionOptions,
+        roots: &mut Vec<u32>,
+    ) -> Result<(HashMap<String, Object>, Vec<(u32, Object)>)> {
+        use crate::host::sanitize_xfa::{has_script, without_metadata};
+
+        let Some(entry) = catalog.get("AcroForm").cloned() else { return Ok((catalog, Vec::new())) };
+        let form_ref = entry.as_reference();
+        let load = |object: &Object| self.staged_value(object).ok();
+        let mut staged = Vec::new();
+        let Some(Object::Dictionary(mut form)) = load(&entry) else { return Ok((catalog, Vec::new())) };
+        let Some(xfa) = form.get("XFA").cloned() else { return Ok((catalog, Vec::new())) };
+        if opts.remove_javascript && has_script(&xfa, &load) {
+            let fields = form.get("Fields").and_then(|fields| load(fields));
+            if fields.as_ref().and_then(Object::as_array).is_none_or(|fields| fields.is_empty()) {
+                return Err(Error::Unsupported(
+                    "the form is XFA only: its fields and its scripts are one, so taking out the \
+                     scripts would leave no form. Convert it with convertXfaToAcroForm first, then \
+                     sanitize the result"
+                        .to_string(),
+                ));
+            }
+            form.remove("XFA");
+            catalog.remove("NeedsRendering");
+            crate::redaction::sanitize::collect_ref_ids(&xfa, roots);
+        } else if opts.scrub_metadata {
+            let Some((layer, packets)) = without_metadata(&xfa, &load)? else {
+                return Ok((catalog, Vec::new()));
+            };
+            form.insert("XFA".to_string(), layer);
+            crate::redaction::sanitize::collect_ref_ids(&xfa, roots);
+            staged = packets;
+        } else {
+            return Ok((catalog, Vec::new()));
+        }
+        match form_ref {
+            Some(form_ref) => {
+                staged.push((form_ref.id, Object::Dictionary(form)));
+            },
+            None => {
+                catalog.insert("AcroForm".to_string(), Object::Dictionary(form));
+            },
+        }
+        Ok((catalog, staged))
+    }
+    // end backport
+
     /// [`Self::sanitize_document`] that stops with the cancelled error between
     /// two objects, leaving the editor as it was. Besides the catalog, every
     /// object of the document loses what `opts` strips: `/AA` and JavaScript
@@ -13270,6 +13329,9 @@ impl DocumentEditor {
             .clone();
 
         // ── pdf_manipulator patch: what the edits staged is what is scrubbed ──
+        let mut layer_roots = Vec::new();
+        let (catalog_dict, form_layer) =
+            self.without_form_layer(catalog_dict, &opts, &mut layer_roots)?;
         let scrub = crate::redaction::sanitize_catalog(&catalog_dict, &opts, |id| {
             self.staged_object(ObjectRef { id, gen: 0 }).ok()
         });
@@ -13322,6 +13384,17 @@ impl DocumentEditor {
             },
         )?;
 
+        removed_roots.extend(layer_roots);
+        for (id, object) in form_layer {
+            let clean = crate::host::sanitize_objects::sanitize_object(
+                &object,
+                &opts,
+                |id| self.staged_object(ObjectRef { id, gen: 0 }).ok(),
+                &mut removed_roots,
+                &mut counts,
+            )?;
+            staged.push((id, clean.unwrap_or(object)));
+        }
         let sanitized = Sanitized::of(&opts);
         let merged = self
             .merged_sources
