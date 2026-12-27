@@ -452,6 +452,10 @@ impl PdfUaValidator {
     ) -> Result<UaValidationResult> {
         let mut result = UaValidationResult::new(level);
 
+        // The checks below read no page, and a file with one that cannot be
+        // read gets no verdict: its pages are listed first.
+        document.all_page_refs_cancellable(cancel)?;
+
         // Core PDF/UA validations
         cancel.check()?;
         self.validate_tagged_pdf(document, &mut result)?;

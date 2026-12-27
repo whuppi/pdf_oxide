@@ -73,7 +73,9 @@ pub(crate) fn validate_annotations(
     result: &mut ValidationResult,
     cancel: &CancelCheck,
 ) -> Result<()> {
-    for (index, page_ref) in document.all_page_refs().unwrap_or_default().into_iter().enumerate() {
+    // ── pdf_manipulator patch: a page list that cannot be read is no empty list ──
+    for (index, page_ref) in document.all_page_refs()?.into_iter().enumerate() {
+    // ── end pdf_manipulator patch ──
         cancel.check()?;
         let Ok(page) = document.load_object(page_ref) else {
             continue;
@@ -285,7 +287,9 @@ impl Walker<'_> {
     /// The additional actions of every page (6.5.2), and the actions of its
     /// annotations.
     fn pages(&mut self, cancel: &CancelCheck) -> Result<()> {
-        for (index, page_ref) in self.document.all_page_refs().unwrap_or_default().into_iter().enumerate() {
+        // ── pdf_manipulator patch: a page list that cannot be read is no empty list ──
+        for (index, page_ref) in self.document.all_page_refs()?.into_iter().enumerate() {
+        // ── end pdf_manipulator patch ──
             cancel.check()?;
             let Ok(Object::Dictionary(page)) = self.document.load_object(page_ref) else {
                 continue;

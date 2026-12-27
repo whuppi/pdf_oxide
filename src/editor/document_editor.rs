@@ -3316,7 +3316,7 @@ impl DocumentEditor {
     /// blend mode other than Normal, or a transparency group. The conversion
     /// checks the source's content; marks, stamps and images staged since it
     /// was opened are not in it.
-    pub(crate) fn staged_uses_transparency(&self) -> bool {
+    pub(crate) fn staged_uses_transparency(&self) -> Result<bool> {
         fn transparent(object: &Object) -> bool {
             let dict = match object {
                 Object::Dictionary(dict) | Object::Stream { dict, .. } => dict,
@@ -3341,17 +3341,14 @@ impl DocumentEditor {
                 == Some("Transparency");
             below_one("ca") || below_one("CA") || mask || blend || group || dict.values().any(transparent)
         }
-        let added = self
-            .modified_annotations
-            .values()
-            .flatten()
-            .filter(|a| a.is_new())
-            .filter_map(|a| a.writer_annotation())
-            .any(|wa| {
-                let page_refs = self.source.all_page_refs().unwrap_or_default();
-                transparent(&Object::Dictionary(built_annotation(wa, &page_refs)))
-            });
-        added || self.modified_objects.values().any(transparent)
+        let new = self.modified_annotations.values().flatten().filter(|a| a.is_new());
+        for added in new.filter_map(|a| a.writer_annotation()) {
+            let page_refs = self.source.all_page_refs()?;
+            if transparent(&Object::Dictionary(built_annotation(added, &page_refs))) {
+                return Ok(true);
+            }
+        }
+        Ok(self.modified_objects.values().any(transparent))
     }
 
     /// Whether the staged edits only set form field values: what a
@@ -3999,7 +3996,7 @@ impl DocumentEditor {
         written: Option<(&XrefEntries, &[(u32, u32)])>,
         aliases: &HashMap<u32, u32>,
         cancel: &crate::cancel::CancelCheck,
-    ) -> std::collections::HashSet<u32> {
+    ) -> Result<std::collections::HashSet<u32>> {
         fn push_refs(obj: &Object, out: &mut Vec<u32>) {
             match obj {
                 Object::Reference(r) => out.push(r.id),
@@ -4026,8 +4023,8 @@ impl DocumentEditor {
         let redacted_page_at: HashMap<u32, usize> = self
             .redacted_pages
             .keys()
-            .filter_map(|&src| self.source.get_page_ref(src).ok().map(|r| (r.id, src)))
-            .collect();
+            .map(|&src| Ok((self.source.get_page_ref(src)?.id, src)))
+            .collect::<Result<_>>()?;
         // an object stream is drained before the walk leaves it
         // Ids whose objects sit in an object stream wait here by container;
         // the walk reads the members of one stream together, so the stream
@@ -4173,11 +4170,11 @@ impl DocumentEditor {
             route(&refs_buf, &seen, &mut queue, &mut by_stream);
         }
 
-        seen.iter()
+        Ok(seen.iter()
             .enumerate()
             .filter(|(_, &v)| v)
             .map(|(i, _)| i as u32)
-            .collect()
+            .collect())
     }
 
     // the written objects are closed under reference
@@ -4228,13 +4225,13 @@ impl DocumentEditor {
         &self,
         cancel: &crate::cancel::CancelCheck,
         lost: bool,
-    ) -> HashSet<u32> {
-        let leaves = self.source.all_page_refs_cancellable(cancel).unwrap_or_default();
+    ) -> Result<HashSet<u32>> {
+        let leaves = self.source.all_page_refs_cancellable(cancel)?;
         let mut indices: HashSet<usize> = HashSet::new();
         indices.extend(self.modified_content.keys());
         indices.extend(self.overlay_additions.keys());
         if lost {
-            return indices.into_iter().filter_map(|index| leaves.get(index).map(|r| r.id)).collect();
+            return Ok(indices.into_iter().filter_map(|index| leaves.get(index).map(|r| r.id)).collect());
         }
         indices.extend(self.erase_regions.keys());
         indices.extend(self.image_modifications.keys());
@@ -4245,7 +4242,7 @@ impl DocumentEditor {
         indices.extend(&self.apply_redactions_pages);
         indices.extend(self.redaction_regions.keys());
         indices.extend(self.redacted_pages.keys());
-        indices.into_iter().filter_map(|index| leaves.get(index).map(|r| r.id)).collect()
+        Ok(indices.into_iter().filter_map(|index| leaves.get(index).map(|r| r.id)).collect())
     }
 
     // one copy of identical images, ICC profiles and font programs
@@ -4272,7 +4269,7 @@ impl DocumentEditor {
         let dropped_only = if options.garbage_collect {
             HashSet::new()
         } else {
-            self.dropped_only_ids(prune)
+            self.dropped_only_ids(prune)?
         };
         let source_ids = self.source.all_object_ids();
         let mut objects: Vec<(u32, u32)> = source_ids
@@ -4322,7 +4319,7 @@ impl DocumentEditor {
     fn dropped_only_ids(
         &self,
         prune: &crate::host::page_prune::PagePrune,
-    ) -> std::collections::HashSet<u32> {
+    ) -> Result<std::collections::HashSet<u32>> {
         fn push_refs(obj: &Object, out: &mut Vec<u32>) {
             match obj {
                 Object::Reference(r) => out.push(r.id),
@@ -4335,14 +4332,14 @@ impl DocumentEditor {
 
         let mut only = std::collections::HashSet::new();
         if prune.excluded.is_empty() {
-            return only;
+            return Ok(only);
         }
         let kept = self.collect_reachable_ids(
             prune,
             None,
             &HashMap::new(),
             &crate::cancel::CancelCheck::none(),
-        );
+        )?;
         let mut queue: Vec<u32> = prune.excluded.iter().copied().collect();
         let mut refs_buf: Vec<u32> = Vec::with_capacity(32);
         while let Some(id) = queue.pop() {
@@ -4357,7 +4354,7 @@ impl DocumentEditor {
             }
             queue.extend_from_slice(&refs_buf);
         }
-        only
+        Ok(only)
     }
 
     /// Load an object from `self.source` for copying into the output file.
@@ -5991,13 +5988,12 @@ impl DocumentEditor {
         if options.prune_resources || lost {
             use crate::host::resource_prune::{plan, Scope, ScopePage};
 
-            let held = self.pages_edited_while_writing(cancel, lost);
+            let held = self.pages_edited_while_writing(cancel, lost)?;
             let redacted: HashSet<u32> = self
                 .redacted_pages
                 .keys()
-                .filter_map(|&page| self.source.get_page_ref(page).ok())
-                .map(|page| page.id)
-                .collect();
+                .map(|&page| Ok(self.source.get_page_ref(page)?.id))
+                .collect::<Result<_>>()?;
             plan(
                 Scope {
                     doc: &self.source,
@@ -6672,7 +6668,7 @@ impl DocumentEditor {
         let mut copies_of: HashMap<u32, Vec<u32>> = HashMap::new();
         let mut page_copies: Vec<(Vec<u32>, Object)> = Vec::new();
         {
-            let leaves = self.get_page_refs().unwrap_or_default();
+            let leaves = self.get_page_refs()?;
             let mut seen_source = vec![false; leaves.len()];
             let mut seen_merged = vec![false; merged_page_ids.len()];
             for position in 0..self.page_order.len() {
@@ -6710,8 +6706,10 @@ impl DocumentEditor {
                     // Collect flattened leaf page refs from the (possibly multi-level) page tree.
                     // page_order indices refer to leaf pages, not Kids array entries.
                     // Single tree walk — calling get_page_ref(i) in a loop is O(n²).
+                    // ── pdf_manipulator patch: a page list that cannot be read is no empty list ──
                     let original_page_refs: Vec<ObjectRef> =
-                        self.source.all_page_refs_cancellable(cancel).unwrap_or_default();
+                        self.source.all_page_refs_cancellable(cancel)?;
+                    // ── end pdf_manipulator patch ──
 
                     // ── pdf_manipulator patch: merged pages sit in /Kids in page order; their own block writes them, not the page loop ──
                     let mut kids: Vec<Object> = Vec::with_capacity(self.page_order.len());
@@ -6779,7 +6777,7 @@ impl DocumentEditor {
 
                         let mut page_index = 0;
                         // ── pdf_manipulator patch: page refs fetched once per save; the page loop walks the source pages of the page order, merged pages are written below ──
-                        let cached_page_refs = self.get_page_refs().unwrap_or_default();
+                        let cached_page_refs = self.get_page_refs()?;
                         let kids = source_indices
                             .iter()
                             .filter_map(|&i| cached_page_refs.get(i))
@@ -8747,7 +8745,7 @@ impl DocumentEditor {
                 Some((&xref_entries, &serializer.written_references())),
                 &aliases,
                 cancel,
-            ))
+            )?)
         } else {
             None
         };
@@ -8756,7 +8754,7 @@ impl DocumentEditor {
         let dropped_only = if options.garbage_collect {
             std::collections::HashSet::new()
         } else {
-            self.dropped_only_ids(&prune)
+            self.dropped_only_ids(&prune)?
         };
         // ── end pdf_manipulator patch ──
         // ── pdf_manipulator patch: the reachability an original an edit replaced is judged by ──
@@ -8770,7 +8768,7 @@ impl DocumentEditor {
                 Some((&xref_entries, &serializer.written_references())),
                 &aliases,
                 cancel,
-            ))
+            )?)
         } else {
             None
         };
@@ -9636,9 +9634,9 @@ impl DocumentEditor {
 
     /// Fetch all page media boxes in one pass. Calls get_page_refs() once
     /// instead of once per page, avoiding O(N²) for bulk operations.
-    pub fn all_media_boxes(&mut self) -> Vec<[f32; 4]> {
+    pub fn all_media_boxes(&mut self) -> Result<Vec<[f32; 4]>> {
         let count = self.current_page_count();
-        let page_refs = self.get_page_refs().unwrap_or_default();
+        let page_refs = self.get_page_refs()?;
         let mut result = Vec::with_capacity(count);
         for i in 0..count {
             // merged pages read their own document
@@ -9673,7 +9671,7 @@ impl DocumentEditor {
             }
             result.push([0.0, 0.0, 612.0, 792.0]);
         }
-        result
+        Ok(result)
     }
     // ── end pdf_manipulator patch ──
 
@@ -10023,11 +10021,11 @@ impl DocumentEditor {
 
     /// Draws into `flat` the first `count` annotations the session added to
     /// source page `page`, built as the save would write them.
-    fn draw_added_annotations(&mut self, page: usize, count: usize, flat: &mut Flattened) {
+    fn draw_added_annotations(&mut self, page: usize, count: usize, flat: &mut Flattened) -> Result<()> {
         let Some(added) = self.modified_annotations.get(&page).filter(|_| count > 0) else {
-            return;
+            return Ok(());
         };
-        let page_refs = self.source.all_page_refs().unwrap_or_default();
+        let page_refs = self.source.all_page_refs()?;
         // A form an appearance holds inline is written as an object of its own.
         let mut next_id = self.next_object_id;
         let reals = |object: Option<&Object>| -> Option<Vec<f32>> {
@@ -10072,6 +10070,7 @@ impl DocumentEditor {
             }
         }
         self.next_object_id = next_id;
+        Ok(())
     }
     // ── end pdf_manipulator patch ──
 
@@ -10443,7 +10442,7 @@ impl DocumentEditor {
         if removed.is_empty() {
             return Ok(());
         }
-        for page_ref in self.source.all_page_refs().unwrap_or_default() {
+        for page_ref in self.source.all_page_refs()? {
             let Ok(page_obj) = self.staged_object(page_ref) else {
                 continue;
             };
@@ -10635,11 +10634,16 @@ impl DocumentEditor {
 
         // Build page ref -> index map for resolving field page indices in
         // one tree walk (per-index get_page_ref is O(n), looping is O(n²)).
-        let page_ref_map: HashMap<u32, usize> = self
-            .source
-            .all_page_refs()
-            .unwrap_or_default()
+        // ── pdf_manipulator patch: a page list that cannot be read is no empty list ──
+        let page_refs = match self.source.all_page_refs_cancellable(&crate::cancel::current()) {
+            Err(e @ Error::Io(_)) => return Err(e),
+            // The fields of a file with a damaged page still read, without
+            // the pages they stand on.
+            refs => refs.unwrap_or_default(),
+        };
+        let page_ref_map: HashMap<u32, usize> = page_refs
             .into_iter()
+        // ── end pdf_manipulator patch ──
             .enumerate()
             .map(|(i, r)| (r.id, i))
             .collect();
@@ -10694,6 +10698,11 @@ impl DocumentEditor {
                 result.push(FormFieldWrapper::from_read(field, page_index, None));
             }
         }
+
+        // ── pdf_manipulator patch: a page list that cannot be read is no empty list ──
+        // What a cancelled read of a field left out is no answer.
+        crate::cancel::poll()?;
+        // ── end pdf_manipulator patch ──
 
         // Add new fields (not from original document)
         for (name, wrapper) in &self.modified_form_fields {
@@ -12583,7 +12592,9 @@ impl DocumentEditor {
                 flat.removed.insert(popup);
             }
         }
-        self.draw_added_annotations(page, scope.pending, &mut flat);
+        // ── pdf_manipulator patch: a page list that cannot be read is no empty list ──
+        self.draw_added_annotations(page, scope.pending, &mut flat)?;
+        // ── end pdf_manipulator patch ──
         Ok(flat)
     }
 
@@ -13708,7 +13719,7 @@ impl DocumentEditor {
             !self.redacted_pages.is_empty(),
             cancel,
         )?;
-        let reachable = self.collect_reachable_ids(&plan, None, &HashMap::new(), cancel);
+        let reachable = self.collect_reachable_ids(&plan, None, &HashMap::new(), cancel)?;
         cancel.check()?;
         // ── end pdf_manipulator patch ──
 
