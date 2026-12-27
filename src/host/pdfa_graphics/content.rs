@@ -84,9 +84,7 @@ fn defaults_of(walk: &mut Walk, resources: &Node) -> Devices {
 
 impl Walk<'_> {
     fn page(&mut self, index: usize, reference: crate::object::ObjectRef) -> Result<()> {
-        let Ok(page_object) = self.document.get_page(index) else {
-            return Ok(());
-        };
+        let page_object = self.document.get_page(index)?;
         let at = Loc { root: Some(reference), path: Vec::new() };
         let page = Node { object: page_object, at };
         self.transparent = false;

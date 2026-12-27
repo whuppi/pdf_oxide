@@ -206,7 +206,9 @@ pub fn validate_fonts_cancellable(
     let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
 
     // Single tree walk; per-index get_page_ref in a loop is O(n²).
-    let page_refs = document.all_page_refs().unwrap_or_default();
+    // ── pdf_manipulator patch: a page list that cannot be read is no empty list ──
+    let page_refs = document.all_page_refs()?;
+    // ── end pdf_manipulator patch ──
     for page_ref in page_refs {
         // ── pdf_manipulator patch: a cancel stops the walk before the next page ──
         cancel.check()?;

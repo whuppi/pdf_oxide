@@ -1238,8 +1238,7 @@ impl PdfAConverter {
         if drawn.is_none() {
             let pages = editor
                 .source_mut()
-                .all_page_refs()
-                .unwrap_or_default()
+                .all_page_refs()?
                 .into_iter()
                 .map(|page| page.id)
                 .collect();
@@ -1453,7 +1452,9 @@ impl PdfAConverter {
 
         // 3. Per-page /AA entries.
         // Single tree walk; per-index get_page_ref in a loop is O(n²).
-        let page_refs = editor.source().all_page_refs().unwrap_or_default();
+        // ── pdf_manipulator patch: a page list that cannot be read is no empty list ──
+        let page_refs = editor.source().all_page_refs()?;
+        // ── end pdf_manipulator patch ──
         for page_ref in page_refs {
             // ── pdf_manipulator patch ──
             self.cancel.check()?;
@@ -2227,7 +2228,7 @@ fn collect_font_objects(
     doc.content_walks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let page_count = doc.page_count()?;
     // ── pdf_manipulator patch: one tree walk, not one per page ──
-    let page_refs = doc.all_page_refs().unwrap_or_default();
+    let page_refs = doc.all_page_refs()?;
     // ── end pdf_manipulator patch ──
     use crate::host::pdfa_graphics::{Key, Loc};
     let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();

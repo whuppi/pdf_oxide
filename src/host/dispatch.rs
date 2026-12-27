@@ -1723,7 +1723,9 @@ pub fn edit_convert_to_pdf_a(
     // it was: a font without a face names that font, so the caller can add
     // its family; any other problem is listed.
     editor.undoable(|editor| {
-        if pdf_level.xmp_part() == "1" && editor.staged_uses_transparency() {
+        // ── pdf_manipulator patch: a page list that cannot be read is no empty list ──
+        if pdf_level.xmp_part() == "1" && editor.staged_uses_transparency()? {
+        // ── end pdf_manipulator patch ──
             return Err(Error::PdfARefused(vec![
                 "6.4: a watermark, stamp or image added in this session uses transparency, which PDF/A-1 does not allow"
                     .to_string(),
@@ -2241,7 +2243,9 @@ pub fn edit_watermark(
             for page in 0..count {
                 check_page(editor, page)?;
             }
-            editor.all_media_boxes().into_iter().enumerate().collect()
+            // ── pdf_manipulator patch: a page list that cannot be read is no empty list ──
+            editor.all_media_boxes()?.into_iter().enumerate().collect()
+            // ── end pdf_manipulator patch ──
         },
     };
 

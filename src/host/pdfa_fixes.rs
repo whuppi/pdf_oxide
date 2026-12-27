@@ -58,8 +58,10 @@ fn catalog(editor: &DocumentEditor) -> Option<(ObjectRef, Dictionary)> {
     Some((reference, current_dictionary(editor, &Object::Reference(reference))?))
 }
 
-fn page_refs(editor: &mut DocumentEditor) -> Vec<ObjectRef> {
-    editor.source_mut().all_page_refs().unwrap_or_default()
+// ── pdf_manipulator patch: a page list that cannot be read is no empty list ──
+fn page_refs(editor: &mut DocumentEditor) -> Result<Vec<ObjectRef>> {
+    editor.source_mut().all_page_refs()
+// ── end pdf_manipulator patch ──
 }
 
 // ── 6.3: annotations ──
@@ -70,7 +72,9 @@ fn page_refs(editor: &mut DocumentEditor) -> Vec<ObjectRef> {
 /// 6.3.3).
 pub(crate) fn fix_annotations(editor: &mut DocumentEditor, cancel: &CancelCheck) -> Result<Outcome> {
     let mut outcome = Outcome::default();
-    for (index, page_ref) in page_refs(editor).into_iter().enumerate() {
+    // ── pdf_manipulator patch: a page list that cannot be read is no empty list ──
+    for (index, page_ref) in page_refs(editor)?.into_iter().enumerate() {
+    // ── end pdf_manipulator patch ──
         cancel.check()?;
         let Some(page) = current_dictionary(editor, &Object::Reference(page_ref)) else {
             continue;
@@ -264,7 +268,9 @@ pub(crate) fn remove_forbidden_actions(editor: &mut DocumentEditor, cancel: &Can
             outline_actions(editor, &outlines, cancel, &mut outcome)?;
         }
     }
-    for (index, page_ref) in page_refs(editor).into_iter().enumerate() {
+    // ── pdf_manipulator patch: a page list that cannot be read is no empty list ──
+    for (index, page_ref) in page_refs(editor)?.into_iter().enumerate() {
+    // ── end pdf_manipulator patch ──
         cancel.check()?;
         let Some(mut page) = current_dictionary(editor, &Object::Reference(page_ref)) else {
             continue;

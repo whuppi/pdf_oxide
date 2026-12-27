@@ -161,7 +161,9 @@ impl Scan<'_> {
     }
 
     fn pages(&mut self) -> Result<()> {
-        let pages = self.document.all_page_refs().unwrap_or_default();
+        // ── pdf_manipulator patch: a page list that cannot be read is no empty list ──
+        let pages = self.document.all_page_refs()?;
+        // ── end pdf_manipulator patch ──
         for page_ref in pages {
             self.cancel.check()?;
             let Ok(Object::Dictionary(page)) = self.document.load_object(page_ref) else {

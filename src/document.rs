@@ -18256,9 +18256,14 @@ impl PdfDocument {
         if let Some(cached) = self.article_threads_cache.lock_or_recover().as_ref() {
             return std::sync::Arc::clone(cached);
         }
+        // ── pdf_manipulator patch: a page list that cannot be read is no empty list ──
         let threads = std::sync::Arc::new(crate::structure::parse_article_threads(self));
-        *self.article_threads_cache.lock_or_recover() = Some(std::sync::Arc::clone(&threads));
+        // What a cancelled walk of the pages left out is not kept as the answer.
+        if crate::cancel::poll().is_ok() {
+            *self.article_threads_cache.lock_or_recover() = Some(std::sync::Arc::clone(&threads));
+        }
         threads
+        // ── end pdf_manipulator patch ──
     }
 
     /// Greedily cluster a signature's `(page, bbox)` occurrences by

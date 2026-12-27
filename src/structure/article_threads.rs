@@ -91,9 +91,13 @@ pub fn parse_article_threads(doc: &PdfDocument) -> Vec<ArticleThread> {
     };
 
     // Map page ObjectRef -> 0-based page index for resolving each bead's /P.
+    // ── pdf_manipulator patch: a page list that cannot be read is no empty list ──
+    // A list that cannot be read leaves each bead without its page: the threads
+    // then order nothing, and the pages that read are read by their layout.
     let page_index: HashMap<ObjectRef, usize> = doc
         .all_page_refs()
         .unwrap_or_default()
+    // ── end pdf_manipulator patch ──
         .into_iter()
         .enumerate()
         .map(|(i, r)| (r, i))

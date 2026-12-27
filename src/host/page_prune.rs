@@ -122,7 +122,9 @@ pub(crate) fn plan_cancellable(
         dropped_pages: HashSet::new(),
         removed_names: HashSet::new(),
     };
-    p.run(page_order);
+    // ── pdf_manipulator patch: a page list that cannot be read is no empty list ──
+    p.run(page_order)?;
+    // ── end pdf_manipulator patch ──
     cancel.check()?;
     Ok(p.out)
 }
@@ -161,7 +163,9 @@ impl Planner<'_> {
         }
     }
 
-    fn run(&mut self, page_order: &[PageSlot]) {
+    // ── pdf_manipulator patch: a page list that cannot be read is no empty list ──
+    fn run(&mut self, page_order: &[PageSlot]) -> crate::error::Result<()> {
+    // ── end pdf_manipulator patch ──
         let Some(catalog_ref) = self
             .doc
             .trailer()
@@ -169,17 +173,19 @@ impl Planner<'_> {
             .and_then(|d| d.get("Root"))
             .and_then(|r| r.as_reference())
         else {
-            return;
+            return Ok(());
         };
         let Some(catalog) = self.load(catalog_ref).and_then(|c| c.as_dict().cloned()) else {
-            return;
+            return Ok(());
         };
         let Some(root) = catalog.get("Pages").and_then(|p| p.as_reference()) else {
-            return;
+            return Ok(());
         };
-        let leaves = self.doc.all_page_refs_cancellable(self.cancel).unwrap_or_default();
+        // ── pdf_manipulator patch: a page list that cannot be read is no empty list ──
+        let leaves = self.doc.all_page_refs_cancellable(self.cancel)?;
+        // ── end pdf_manipulator patch ──
         if self.cancel.is_cancelled() {
-            return;
+            return Ok(());
         }
         let kept_idx: Vec<usize> = page_order
             .iter()
@@ -206,7 +212,7 @@ impl Planner<'_> {
         let mut known = Handed::new();
         for r in &kept {
             if self.cancel.is_cancelled() {
-                return;
+                return Ok(());
             }
             if seen.insert(r.id) {
                 self.reparent(*r, root, &inner, &mut known);
@@ -221,7 +227,7 @@ impl Planner<'_> {
         // Nothing to prune: the tree was flat, every page is kept and no
         // annotation is dropped.
         if self.dropped_pages.is_empty() && self.dropped_annots.is_empty() {
-            return;
+            return Ok(());
         }
         self.exclude_dropped_annotations(&kept, &leaves);
         // A named destination may name another one, so removing one can
@@ -248,6 +254,7 @@ impl Planner<'_> {
         self.prune_links(&kept);
         self.prune_open_action(&catalog);
         self.prune_acroform(&catalog);
+        Ok(())
     }
 
     /// Rebuilds `/PageLabels` for the kept pages in their new order
