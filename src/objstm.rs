@@ -227,6 +227,11 @@ impl DecodedObjStm {
         self.bytes.reopens()
     }
 
+    /// Whether the stream's table lists `obj_num`.
+    pub(crate) fn holds(&self, obj_num: u32) -> bool {
+        self.offsets.contains_key(&obj_num)
+    }
+
     /// Parses member `obj_num`; `None` when the stream does not hold it or
     /// its bytes do not parse; an error only when it is past the expansion
     /// limit.

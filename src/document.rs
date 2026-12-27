@@ -699,6 +699,13 @@ pub struct PdfDocument {
     /// Every page's ref in order, kept after the first walk that asked: eight
     /// bytes a page, against parsing every page again each time.
     page_refs: Mutex<Option<Arc<[ObjectRef]>>>,
+    /// The first kid of the page tree that is in the file and does not parse,
+    /// found by the walk that filled `page_refs`: it may be a page, and the
+    /// list has no place for it.
+    lost_page: Mutex<Option<ObjectRef>>,
+    /// The objects that are in the file, do not parse and were read as null: the
+    /// null of one of these says nothing about what the object is.
+    unparsed: Mutex<HashSet<u32>>,
     inherited_nodes: Mutex<HashMap<ObjectRef, Arc<HashMap<String, Object>>>>,
     /// Pages found by single-page traversal; the bulk walk starts at a threshold.
     page_walks: AtomicUsize,
@@ -1418,7 +1425,9 @@ impl PdfDocument {
             mc_actualtext_mcids,
             page_cache,
             page_tree_index,
+            unparsed,
             page_refs,
+            lost_page,
             inherited_nodes,
             page_cache_populated,
             image_xobject_cache,
@@ -1449,6 +1458,8 @@ impl PdfDocument {
         page_cache.lock_or_recover().clear();
         *page_tree_index.lock_or_recover() = None;
         *page_refs.lock_or_recover() = None;
+        *lost_page.lock_or_recover() = None;
+        unparsed.lock_or_recover().clear();
         inherited_nodes.lock_or_recover().clear();
         page_cache_populated.store(false, Ordering::SeqCst);
         image_xobject_cache.lock_or_recover().clear();
@@ -1713,7 +1724,11 @@ impl PdfDocument {
             page_cache: Mutex::new(ByteCache::lru(PAGE_OBJECT_BYTES)),
             // ── end pdf_manipulator patch ──
             page_tree_index: Mutex::new(None),
+            // ── pdf_manipulator patch: an object that does not parse is no null page ──
             page_refs: Mutex::new(None),
+            lost_page: Mutex::new(None),
+            unparsed: Mutex::new(HashSet::new()),
+            // ── end pdf_manipulator patch ──
             inherited_nodes: Mutex::new(HashMap::new()),
             page_walks: AtomicUsize::new(0),
             // ── pdf_manipulator patch: backport of upstream 0.3.81: a page tree that counts too few keeps its pages ──
@@ -3003,10 +3018,45 @@ impl PdfDocument {
 
         let mut out: Vec<ObjectRef> = Vec::new();
         let mut visited: HashSet<ObjectRef> = HashSet::new();
-        self.collect_page_refs(pages_ref, &mut out, &mut visited, cancel)?;
+        let lost = self.collect_page_refs(pages_ref, &mut out, &mut visited, cancel)?;
+        *self.lost_page.lock_or_recover() = lost;
         *self.page_refs.lock_or_recover() = Some(out.as_slice().into());
         Ok(out)
     }
+
+    // ── pdf_manipulator patch: an object that does not parse is no null page ──
+    /// The error of the page [`all_page_refs`](Self::all_page_refs) leaves out:
+    /// a kid of the page tree that is in the file and does not parse. One written
+    /// as null, deleted or not in the file is no page (ISO 32000-1 7.3.10).
+    ///
+    /// Whoever writes, merges or judges the whole document asks here; the other
+    /// pages still read and take edits.
+    pub(crate) fn lost_page(&self, cancel: &crate::cancel::CancelCheck) -> Result<Option<Error>> {
+        self.all_page_refs_cancellable(cancel)?;
+        let lost = *self.lost_page.lock_or_recover();
+        Ok(lost.map(|kid| Error::ParseError {
+            offset: self.xref.get(kid.id).map_or(0, |entry| usize::try_from(entry.offset).unwrap_or(usize::MAX)),
+            reason: format!("object {kid} of the page tree does not parse"),
+        }))
+    }
+
+    /// `Err` with the error of a page left out of the list, if there is one.
+    pub(crate) fn refuse_a_lost_page(&self, cancel: &crate::cancel::CancelCheck) -> Result<()> {
+        self.lost_page(cancel)?.map_or(Ok(()), Err)
+    }
+
+    /// The error for page `index`, which the tree does not reach: a lost page's
+    /// own when the document counts a page there, else `otherwise`.
+    pub(crate) fn unreached_page(&self, index: usize, otherwise: Error) -> Error {
+        if !matches!(otherwise, Error::InvalidPdf(_)) || !self.get_page_count_standard().is_ok_and(|count| index < count) {
+            return otherwise;
+        }
+        match self.lost_page(&crate::cancel::current()) {
+            Ok(Some(lost)) | Err(lost @ (Error::ParseError { .. } | Error::Io(_))) => lost,
+            _ => otherwise,
+        }
+    }
+    // ── end pdf_manipulator patch ──
 
     // ── pdf_manipulator patch: the page tree is walked by a loop, however deep ──
     fn collect_page_refs(
@@ -3015,15 +3065,21 @@ impl PdfDocument {
         out: &mut Vec<ObjectRef>,
         visited: &mut HashSet<ObjectRef>,
         cancel: &crate::cancel::CancelCheck,
-    ) -> Result<()> {
+    ) -> Result<Option<ObjectRef>> {
         let mut stack = vec![root];
+        let mut lost = None;
         while let Some(node_ref) = stack.pop() {
             cancel.check()?;
             if !visited.insert(node_ref) {
                 continue;
             }
             let node = self.load_object(node_ref)?;
-            let Some(dict) = node.as_dict() else { continue };
+            let Some(dict) = node.as_dict() else {
+                if lost.is_none() && self.unparsed.lock_or_recover().contains(&node_ref.id) {
+                    lost = Some(node_ref);
+                }
+                continue;
+            };
 
             // The walk is exact, no /Count fast path (#261): a /Pages node
             // whose kids are inner /Pages nodes can still have
@@ -3035,7 +3091,7 @@ impl PdfDocument {
                 None => out.push(node_ref),
             }
         }
-        Ok(())
+        Ok(lost)
     }
     // ── end pdf_manipulator patch ──
 
@@ -4431,6 +4487,7 @@ impl PdfDocument {
                         offset,
                         error_kind
                     );
+                    self.unparsed.lock_or_recover().insert(obj_ref.id);
                     Ok(Object::Null)
                 },
             }
@@ -4553,6 +4610,7 @@ impl PdfDocument {
                     obj_ref.id,
                     offset
                 );
+                self.unparsed.lock_or_recover().insert(obj_ref.id);
                 return Ok(Object::Null);
             },
         };
@@ -4616,6 +4674,7 @@ impl PdfDocument {
                         obj_ref.id,
                         offset
                     );
+                    self.unparsed.lock_or_recover().insert(obj_ref.id);
                     return Ok(Object::Null);
                 };
                 let mut end = found;
@@ -4736,6 +4795,9 @@ impl PdfDocument {
                 Ok(obj)
             },
             None => {
+                if decoded.holds(obj_ref.id) {
+                    self.unparsed.lock_or_recover().insert(obj_ref.id);
+                }
                 // PDF Spec §7.3.10: treat as null
                 log::warn!(
                     "Object {} not found in object stream {}, treating as Null",
@@ -6142,7 +6204,9 @@ impl PdfDocument {
                         | Error::ObjectNotFound(_, _)
                 ) {
                     log::warn!("Page tree traversal failed ({}), trying fallback scan method", e);
-                    self.get_page_by_scanning(page_index)
+                    // ── pdf_manipulator patch: a page that does not parse gives its own error ──
+                    self.get_page_by_scanning(page_index).map_err(|e| self.unreached_page(page_index, e))
+                    // ── end pdf_manipulator patch ──
                 } else {
                     Err(e)
                 }
@@ -6657,7 +6721,10 @@ impl PdfDocument {
             .as_reference()
             .ok_or_else(|| Error::InvalidPdf("/Pages is not a reference".to_string()))?;
 
+        // ── pdf_manipulator patch: a page that does not parse gives its own error ──
         self.get_page_ref_recursive(pages_ref, page_index, &mut 0, &mut HashSet::new())
+            .map_err(|e| self.unreached_page(page_index, e))
+        // ── end pdf_manipulator patch ──
     }
 
     /// Recursively find page reference in the page tree.

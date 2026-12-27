@@ -60,6 +60,9 @@ pub(crate) struct EditState {
     flatten_forms: JournalSet<usize>,
     /// What an annotation flatten is asked for, by source page.
     flatten_annotations: JournalMap<usize, FlattenedAnnotations>,
+    /// Pages are being taken out by number: the output holds the pages named,
+    /// and is not the whole document.
+    extracting: bool,
 }
 
 impl Default for EditState {
@@ -69,6 +72,7 @@ impl Default for EditState {
             reading: FlattenReading::default(),
             flatten_forms: JournalSet::new(),
             flatten_annotations: JournalMap::new(),
+            extracting: false,
         }
     }
 }
@@ -79,6 +83,15 @@ impl EditState {
     pub(crate) fn record_edit(&mut self) {
         self.modified = true;
         self.forget_reading();
+    }
+
+    /// Marks whether pages are being taken out by number, and says what it was.
+    pub(crate) fn set_extracting(&mut self, extracting: bool) -> bool {
+        std::mem::replace(&mut self.extracting, extracting)
+    }
+
+    pub(crate) fn is_extracting(&self) -> bool {
+        self.extracting
     }
 
     /// Adds source pages to the form flatten. Nothing already read changes, so

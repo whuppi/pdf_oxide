@@ -454,7 +454,7 @@ impl PdfUaValidator {
 
         // The checks below read no page, and a file with one that cannot be
         // read gets no verdict: its pages are listed first.
-        document.all_page_refs_cancellable(cancel)?;
+        document.refuse_a_lost_page(cancel)?;
 
         // Core PDF/UA validations
         cancel.check()?;

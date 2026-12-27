@@ -97,6 +97,8 @@ impl PdfAValidator {
         level: PdfALevel,
         cancel: &crate::cancel::CancelCheck,
     ) -> Result<(ValidationResult, Option<crate::host::pdfa_graphics::Found>)> {
+        // A file with a page that cannot be read gets no verdict.
+        document.refuse_a_lost_page(&crate::cancel::CancelCheck::none())?;
         let mut result = ValidationResult::new(level);
         let mut walk = None;
 
