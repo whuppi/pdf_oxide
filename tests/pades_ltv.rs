@@ -334,6 +334,9 @@ fn existing_pkcs7_unaffected() {
 /// `0` for a non-LTA one, and `-1` (with a non-zero error code) for a
 /// null handle. This is the acceptance gate for the C#/Go/Node/purego
 /// `HasDocumentTimestamp` wrappers.
+// ── pdf_manipulator patch: the C FFI is behind public-api ──
+#[cfg(feature = "public-api")]
+// ── end pdf_manipulator patch ──
 #[test]
 fn ffi_pdf_document_has_timestamp() {
     use std::ffi::c_void;

@@ -10,7 +10,9 @@
 //! If this test passes but the PHP equivalent crashes, the bug is in
 //! PHP's `PadesSignOptionsC` struct marshalling. If this test ALSO
 //! crashes, the bug is in the Rust shim itself.
-#![cfg(feature = "signatures")]
+// ── pdf_manipulator patch: the C FFI is behind public-api ──
+#![cfg(all(feature = "signatures", feature = "public-api"))]
+// ── end pdf_manipulator patch ──
 #![allow(clippy::missing_safety_doc)]
 // The `pdf_oxide::ffi::*` re-exports lose their `unsafe fn` qualifier
 // in some toolchain versions; `unused_unsafe` then fires on every

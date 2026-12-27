@@ -3,7 +3,9 @@
 //! Loads `tests/fixtures/test_signing.p12`, builds a minimal PDF, signs it
 //! with `pdf_sign_bytes`, then verifies that the output contains the expected
 //! PDF digital-signature markers.
-#![cfg(feature = "signatures")]
+// ── pdf_manipulator patch: the C FFI is behind public-api ──
+#![cfg(all(feature = "signatures", feature = "public-api"))]
+// ── end pdf_manipulator patch ──
 #![allow(clippy::missing_safety_doc)]
 #![allow(unused_unsafe)]
 
