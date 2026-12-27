@@ -45,7 +45,9 @@ fn test_a_page_count_past_the_walk_budget_is_an_error() {
     assert_eq!(small.page_count().expect("count"), 3usize.pow(6));
     let large = PdfDocument::from_bytes(shared_levels(13)).expect("open");
     assert!(
-        matches!(large.page_count(), Err(Error::RecursionLimitExceeded(_))),
+        // ── pdf_manipulator patch: the page tree is one walk, however deep ──
+        matches!(large.page_count(), Err(Error::ResourceLimit(m)) if m.contains("1000000")),
+        // ── end pdf_manipulator patch ──
         "3^14 paths exceed the walk budget"
     );
 }

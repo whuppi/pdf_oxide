@@ -117,7 +117,9 @@ const DIFFERENT_QUESTIONS: &[(&str, &str)] = &[
         "MAX_DEPTH",
         "the recursion limit of walks over different structures: a number tree (PDF/UA), a /Parent inheritance \
          chain (annotation appearances), the AcroForm field tree (signing target); each is sized to its own \
-         structure. The page tree is one structure with one answer: MAX_PAGE_TREE_DEPTH",
+         // ── pdf_manipulator patch: the page tree is one walk, however deep ──
+         structure. The page tree is walked by loops and has no depth limit",
+         // ── end pdf_manipulator patch ──
     ),
     (
         "SLACK",

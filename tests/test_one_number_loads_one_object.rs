@@ -280,13 +280,12 @@ fn a_broken_page_tree_sweeps_nothing_in_a_table_that_read() {
         objects.push(plain(2, "<< /Type /Pages /Kids [6 0 R] /Count 1 >>"));
         objects.push(plain(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>"));
         let doc = PdfDocument::from_bytes(with_ballast(file(&objects, &members))).expect("opens");
-        // Looks for the page object by object, whether it finds it or not.
-        let _ = doc.get_page(0);
+        let page = doc.get_page(0).is_ok();
         let first = load(&doc, 8);
         evict(&doc);
-        (first, load(&doc, 8))
+        (page, first, load(&doc, 8))
     });
-    assert_eq!(answered, (Object::Null, Object::Null));
+    assert_eq!(answered, (true, Object::Null, Object::Null));
 }
 
 #[test]

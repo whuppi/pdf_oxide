@@ -187,7 +187,9 @@ pub(crate) enum CheckBoxSpans<'a> {
 /// [`PdfDocument::page_ref_table`] does), resumable: it is taken only as far
 /// as the pages asked for so far, so one page of a long document loads the
 /// pages before it, not every page, and asking for every page in turn still
-/// walks the tree once. Each slot keeps the node that listed it.
+// ── pdf_manipulator patch: the page tree is one walk, however deep ──
+/// walks the tree once. Each slot keeps the nodes that hand its page the
+/// attributes the page itself leaves out.
 pub(crate) struct PageTableCursor {
     root: ObjectRef,
     /// The `/Pages` nodes being walked, innermost last.
@@ -195,7 +197,8 @@ pub(crate) struct PageTableCursor {
     walk: PageTreeWalk,
     index: usize,
     refs: Vec<Option<ObjectRef>>,
-    parents: Vec<Option<ObjectRef>>,
+    handed: Vec<Option<Arc<Handed>>>,
+    // ── end pdf_manipulator patch ──
     /// Empty slots left so far, against [`MAX_PAGE_SLOT_GAP`] plus the pages
     /// written.
     skipped: usize,
@@ -222,11 +225,19 @@ pub(crate) struct PageCursorSlot {
     walker: Option<std::thread::ThreadId>,
 }
 
+// ── pdf_manipulator patch: the page tree is one walk, however deep ──
+/// The attributes a page may leave to the nodes above it (§7.7.3.4, Table 30).
+const INHERITABLE: [&str; 4] = ["Resources", "MediaBox", "CropBox", "Rotate"];
+
+/// For each of [`INHERITABLE`], the nearest node on the way down from the root
+/// that has it. The node is named, not its value: the file decides how large a
+/// value is, and a page reads the node again when it takes one.
+pub(crate) type Handed = [Option<ObjectRef>; INHERITABLE.len()];
+
 struct PageTableFrame {
     node: ObjectRef,
-    /// Whether this node and every node above it name, as `/Parent`, the node
-    /// that lists them: a slot under it may then inherit up its chain.
-    consistent: bool,
+    handed: Arc<Handed>,
+    // ── end pdf_manipulator patch ──
     kids: Vec<ObjectRef>,
     next: usize,
     start: usize,
@@ -242,7 +253,9 @@ impl PageTableCursor {
             walk: PageTreeWalk::new(),
             index: 0,
             refs: Vec::new(),
-            parents: Vec::new(),
+            // ── pdf_manipulator patch: the page tree is one walk, however deep ──
+            handed: Vec::new(),
+            // ── end pdf_manipulator patch ──
             skipped: 0,
             written: 0,
             refused: None,
@@ -273,16 +286,18 @@ impl PageTableCursor {
 
     /// Number the page at the running index, or refuse it when the index is
     /// at its largest (every slot is spent) — whatever the end of the node.
-    fn number(&mut self, node: ObjectRef, parent: Option<ObjectRef>, end: usize) {
+    // ── pdf_manipulator patch: the page tree is one walk, however deep ──
+    fn number(&mut self, node: ObjectRef, handed: &Arc<Handed>, end: usize) {
         if self.index == usize::MAX {
             self.refuse();
         } else if self.index < end {
-            self.write(node, parent);
+            self.write(node, handed);
         }
         self.index = self.index.saturating_add(1);
     }
 
-    fn write(&mut self, node: ObjectRef, parent: Option<ObjectRef>) {
+    fn write(&mut self, node: ObjectRef, handed: &Arc<Handed>) {
+    // ── end pdf_manipulator patch ──
         // A /Count can put the next slot far past every slot written so far.
         // The slots skipped that way share one budget for the document (a
         // declared count is not pages), so no number of such nodes can make
@@ -300,29 +315,32 @@ impl PageTableCursor {
         self.skipped += gap;
         if self.refs.len() <= self.index {
             self.refs.resize(self.index + 1, None);
-            self.parents.resize(self.index + 1, None);
+            // ── pdf_manipulator patch: the page tree is one walk, however deep ──
+            self.handed.resize(self.index + 1, None);
         }
         self.refs[self.index] = Some(node);
-        self.parents[self.index] = parent;
+        self.handed[self.index] = Some(Arc::clone(handed));
     }
 
     /// One step of the walk: the root, a node's next kid, or the end of a
-    /// node — the recursive walk's order and numbering, step by step.
-    fn step(&mut self, doc: &PdfDocument) {
+    /// node — the recursive walk's order and numbering, step by step. A step
+    /// that fails is not taken: the walk stands where it stood, and the next
+    /// one tries it again.
+    fn step(&mut self, doc: &PdfDocument) -> Result<()> {
         if !self.started {
+            self.visit(doc, self.root, &Arc::default(), usize::MAX)?;
             self.started = true;
-            self.visit(doc, self.root, None, usize::MAX, true);
-            return;
+            return Ok(());
         }
-        let Some(top) = self.frames.last_mut() else {
+        let Some(at) = self.frames.len().checked_sub(1) else {
             self.done = true;
-            return;
+            return Ok(());
         };
-        if top.next < top.kids.len() {
-            let (kid, parent, end, consistent) =
-                (top.kids[top.next], top.node, top.end, top.consistent);
-            top.next += 1;
-            self.visit(doc, kid, consistent.then_some(parent), end, consistent);
+        let top = &self.frames[at];
+        if let Some(&kid) = top.kids.get(top.next) {
+            let (handed, end) = (Arc::clone(&top.handed), top.end);
+            self.visit(doc, kid, &handed, end)?;
+            self.frames[at].next += 1;
         } else {
             let frame = self.frames.pop().expect("a frame");
             self.walk.leave(frame.node);
@@ -330,68 +348,117 @@ impl PageTableCursor {
                 self.index = frame.start.saturating_add(c);
             }
         }
+        Ok(())
     }
 
-    /// `parent` is the node that lists `node_ref` when the chain above it
-    /// agrees with the tree, else `None`; `above_consistent` says whether it
-    /// does.
+    /// `handed` is what the nodes above `node_ref` hand down.
     fn visit(
         &mut self,
         doc: &PdfDocument,
         node_ref: ObjectRef,
-        parent: Option<ObjectRef>,
+        handed: &Arc<Handed>,
         end: usize,
-        above_consistent: bool,
-    ) {
-        if self.walk.enter(node_ref).is_err() {
-            return;
+    ) -> Result<()> {
+        match self.walk.enter(node_ref) {
+            // A node under itself is left out, with what hangs from it there.
+            Err(Error::CircularReference(at)) => {
+                doc.report_page_tree_loss(
+                    node_ref,
+                    &format!("is part of a circular reference at {at}"),
+                );
+                return Ok(());
+            },
+            entered => entered?,
         }
+        let visited = self.visit_entered(doc, node_ref, handed, end);
+        if !matches!(visited, Ok(true)) {
+            self.walk.leave(node_ref);
+        }
+        visited.map(|_| ())
+    }
+
+    /// Whether the node is one with kids, which stays entered until they are
+    /// walked.
+    fn visit_entered(
+        &mut self,
+        doc: &PdfDocument,
+        node_ref: ObjectRef,
+        handed: &Arc<Handed>,
+        end: usize,
+    ) -> Result<bool> {
         // A kid that is missing or not a
         // dictionary holds its slot (§7.7.3.2); a root that is not a node
         // names none.
         crate::work::add(crate::work::Work::PageTreeNodeLoads, 1);
-        let node = doc.load_object(node_ref).ok();
+        let node = match doc.load_object(node_ref) {
+            Err(e) if source_failed(&e) => return Err(e),
+            node => node.ok(),
+        };
         let Some(node_dict) = node.as_ref().and_then(Object::as_dict) else {
-            if node_ref != self.root {
-                self.number(node_ref, parent, end);
+            if doc.is_free_entry(node_ref.id) {
+                // The object was deleted: it is no page and holds no slot, and
+                // a `/Count` above it may still hold it.
+                for frame in &mut self.frames {
+                    frame.count = None;
+                    frame.end = usize::MAX;
+                }
+            } else if node_ref != self.root {
+                self.number(node_ref, handed, end);
             } else {
                 self.index = self.index.saturating_add(1);
             }
-            self.walk.leave(node_ref);
-            return;
+            return Ok(false);
         };
-        match doc.page_tree_node_kind(node_dict).as_deref() {
+        let kind = doc.page_tree_node_kind(node_dict);
+        let count = doc.page_subtree_count(node_ref, node_dict);
+        let kids: Vec<ObjectRef> = doc
+            .page_tree_kids(node_dict)
+            .map(|kids| kids.iter().filter_map(Object::as_reference).collect())
+            .unwrap_or_default();
+        // The reads above answer a cancel with an entry that is not there.
+        crate::cancel::poll()?;
+        match kind.as_deref() {
             Some("Page") => {
-                self.number(node_ref, parent, end);
-                self.walk.leave(node_ref);
+                self.number(node_ref, handed, end);
+                Ok(false)
             },
             Some("Pages") => {
+                let mut own = **handed;
+                for (name, from) in INHERITABLE.iter().zip(&mut own) {
+                    if node_dict.contains_key(*name) {
+                        *from = Some(node_ref);
+                    }
+                }
                 let start = self.index;
-                let count = doc.page_subtree_count(node_ref, node_dict);
-                let kids: Vec<ObjectRef> = doc
-                    .page_tree_kids(node_dict)
-                    .map(|kids| kids.iter().filter_map(Object::as_reference).collect())
-                    .unwrap_or_default();
-                let end = count.map_or(end, |c| end.min(start.saturating_add(c)));
-                // The root names no parent; any other node names the node
-                // that lists it, or its kids do not inherit up its chain.
-                let names_lister = node_ref == self.root
-                    || (parent.is_some()
-                        && node_dict.get("Parent").and_then(Object::as_reference) == parent);
                 self.frames.push(PageTableFrame {
                     node: node_ref,
-                    consistent: above_consistent && names_lister,
+                    handed: if own == **handed { Arc::clone(handed) } else { Arc::new(own) },
                     kids,
                     next: 0,
                     start,
                     count,
-                    end,
+                    end: count.map_or(end, |c| end.min(start.saturating_add(c))),
                 });
+                Ok(true)
             },
-            _ => self.walk.leave(node_ref),
+            _ => Ok(false),
         }
     }
 }
+
+/// The kids of a page tree node, and whether its `/Count` is their number.
+#[derive(Default)]
+struct PageRefKids {
+    refs: Vec<ObjectRef>,
+    one_each: bool,
+}
+
+/// Whether `error` is the reader's, a cancel included, and says nothing about
+/// the object that was asked for. An end of the bytes is damage.
+fn source_failed(error: &Error) -> bool {
+    matches!(error, Error::Io(io) if io.kind() != std::io::ErrorKind::UnexpectedEof)
+}
+// ── end pdf_manipulator patch ──
 
 /// Path-scoped cycle guard shared by the four page-tree walkers.
 ///
@@ -412,9 +479,7 @@ pub(crate) struct PageTreeWalk {
     path: HashSet<ObjectRef>,
     /// Total entries made by this walk, across all paths.
     visits: usize,
-    /// Whether running out of visits has been reported, so a walk that
-    /// unwinds through many levels reports it once.
-    pub(crate) limit_reported: bool,
+// ── pdf_manipulator patch: the page tree is one walk, however deep ──
 }
 
 impl PageTreeWalk {
@@ -422,19 +487,21 @@ impl PageTreeWalk {
         Self {
             path: HashSet::new(),
             visits: 0,
-            limit_reported: false,
         }
     }
 
     /// Push `node_ref` onto the current path.
     ///
     /// `Err(CircularReference)` when the node is already an ancestor of
-    /// itself; `Err(RecursionLimitExceeded)` when the walk has entered more
+    /// itself; `Err(ResourceLimit)` when the walk has entered more
     /// nodes than [`MAX_PAGE_TREE_VISITS`]. On either error the path is
     /// unchanged, so the caller must not call [`Self::leave`].
     pub(crate) fn enter(&mut self, node_ref: ObjectRef) -> Result<()> {
         if self.visits >= MAX_PAGE_TREE_VISITS {
-            return Err(Error::RecursionLimitExceeded(self.visits as u32));
+            return Err(Error::ResourceLimit(format!(
+                "a page tree of more than {MAX_PAGE_TREE_VISITS} nodes"
+            )));
+            // ── end pdf_manipulator patch ──
         }
         if !self.path.insert(node_ref) {
             return Err(Error::CircularReference(node_ref));
@@ -1597,6 +1664,11 @@ const FONT_PROGRAM_CACHE_BYTES: usize = 32 * 1024 * 1024;
 /// over, would otherwise be inflated once per object read from it.
 const MAX_LAZY_DECODES_PER_STREAM: u8 = 2;
 
+// ── pdf_manipulator patch: the page tree is one walk, however deep ──
+/// Bytes of page dictionaries a document keeps ready beside its object cache.
+const PAGE_CACHE_BYTES: usize = 256 * 1024;
+// ── end pdf_manipulator patch ──
+
 fn decoded_object_streams() -> DecodedObjectStreams {
     BoundedEntryCache::with_byte_budget(8, DECODED_OBJECT_STREAMS_MAX_BYTES, |d| d.heap_bytes())
 }
@@ -1718,11 +1790,9 @@ fn placements_bytes(placements: &std::sync::Arc<Vec<ImagePlacement>>) -> usize {
         .sum()
 }
 
-/// How many levels of `/Pages` nodes a page tree may nest before the page-count
-/// scan and the editor's intermediate-node scan stop: one answer for the two,
-/// so the editor does not look deeper than the count.
-pub(crate) const MAX_PAGE_TREE_DEPTH: usize = 64;
-
+// ── pdf_manipulator patch: the page tree is one walk, however deep ──
+// a page tree has no limit of depth: no walk of it recurses
+// ── end pdf_manipulator patch ──
 /// The most objects recovered from object streams the table does not list
 /// that a document keeps pinned in its object cache.
 const MAX_PINNED_RECOVERED: usize = 100_000;
@@ -2083,11 +2153,13 @@ pub struct PdfDocument {
     /// Page object cache keyed by page index to avoid re-traversing the page tree.
     /// The page tree structure is static (§7.7.3.2), so pages can be safely cached.
     /// Mutex provides interior mutability for `&self` read-path methods.
-    /// Taken with `lock_or_recover`, not `lock_or_reset`: emptied, it would
-    /// leave `page_cache_populated` set with no pages behind it, and a page
-    /// already served could be served again as another dictionary. Each write
-    /// inserts a whole page, so a poisoned cache holds no half-written entry.
-    page_cache: Mutex<HashMap<usize, std::sync::Arc<Object>>>,
+    // ── pdf_manipulator patch: the page tree is one walk, however deep ──
+    /// Bounded by the bytes the dictionaries take: a page that is not kept is
+    /// rebuilt from its slot of the page table, the same.
+    page_cache: Mutex<BoundedEntryCache<usize, std::sync::Arc<Object>>>,
+    /// Whether no slot of the page tree holds a page, once a page is missing.
+    page_tree_holds_no_page: std::sync::OnceLock<bool>,
+    // ── end pdf_manipulator patch ──
     /// Page reference → 0-based position in the page tree.
     ///
     /// An explicit destination names its target page by *reference*
@@ -2106,22 +2178,14 @@ pub struct PdfDocument {
     /// How many times the name tree has been read into the index, for tests.
     #[cfg(test)]
     pub(crate) name_tree_flattens: std::sync::atomic::AtomicUsize,
-    /// Whether the bulk page tree walk has been attempted (successful or not).
-    /// Prevents re-walking the tree on every cache miss for malformed PDFs.
-    /// Set once the bulk page-tree walk has run. A check of a flag and then a
-    /// store let two threads both see it unset and both walk the whole tree,
-    /// and a third see it set mid-walk; a `OnceLock` runs the walk once and
-    /// holds the others until it is done.
-    page_cache_populated: std::sync::OnceLock<()>,
+    // ── pdf_manipulator patch: the page tree is one walk, however deep ──
     /// Page tree repairs reported, once each per document: a bare `/Kids`
     /// reference, and a node without `/Type`.
     bare_kids_reported: std::sync::OnceLock<()>,
     untyped_node_reported: std::sync::OnceLock<()>,
     /// Set once the first page-tree kid of another `/Type` has been reported.
     foreign_kid_reported: std::sync::OnceLock<()>,
-    /// How many bulk page-tree walks ran (tests only).
-    #[cfg(test)]
-    page_cache_walks: std::sync::atomic::AtomicUsize,
+    // ── end pdf_manipulator patch ──
     /// Cached object offsets from full file scan (built on first xref miss).
     /// Maps object number to byte offset in file.
     scanned_object_offsets: Mutex<Option<HashMap<u32, u64>>>,
@@ -2479,15 +2543,16 @@ pub struct PdfDocument {
     /// Every page index's reference — see [`Self::page_ref_table`].
     page_ref_table_cache: Mutex<Option<std::sync::Arc<Vec<Option<ObjectRef>>>>>,
     /// The page-tree walk behind [`Self::get_page_ref`], taken only as far as
-    /// the pages asked for so far, with each slot's parent node.
+    // ── pdf_manipulator patch: the page tree is one walk, however deep ──
+    /// the pages asked for so far, with what each slot's page is handed.
     page_table_cursor: std::sync::Mutex<PageCursorSlot>,
     /// Signalled when a thread puts the walk back, so a lookup that finds it
     /// out waits for it instead of walking from the root again.
     page_table_turn: std::sync::Condvar,
-    /// The node that listed each page, kept beside the finished table:
-    /// `None` for a slot whose chain to the root does not agree with the
-    /// tree.
-    page_parent_table: Mutex<Option<std::sync::Arc<Vec<Option<ObjectRef>>>>>,
+    /// What each page is handed by the nodes above it, kept beside the
+    /// finished table.
+    page_handed_table: Mutex<Option<std::sync::Arc<Vec<Option<Arc<Handed>>>>>>,
+    // ── end pdf_manipulator patch ──
     /// The first slot the page walk left unnumbered because `/Count` values
     /// skip past more slots than the tree has pages for, once
     /// [`Self::page_slots_refused`] is set.
@@ -4310,18 +4375,22 @@ impl PdfDocument {
             mc_actualtext_mcids: Mutex::new(HashMap::new()),
             page_code_mapping: Mutex::new(HashMap::new()),
             table_elements_cache: Mutex::new(None),
-            page_cache: Mutex::new(HashMap::new()),
+            // ── pdf_manipulator patch: the page tree is one walk, however deep ──
+            page_cache: Mutex::new(BoundedEntryCache::with_byte_budget(
+                usize::MAX,
+                PAGE_CACHE_BYTES,
+                |page: &std::sync::Arc<Object>| BoundedObjectCache::estimate_size(page),
+            )),
+            page_tree_holds_no_page: std::sync::OnceLock::new(),
             page_index_by_ref_cache: Mutex::new(None),
             page_first_index_by_ref_cache: Mutex::new(None),
             named_dest_index: Mutex::new(None),
             #[cfg(test)]
             name_tree_flattens: std::sync::atomic::AtomicUsize::new(0),
-            page_cache_populated: std::sync::OnceLock::new(),
             bare_kids_reported: std::sync::OnceLock::new(),
             untyped_node_reported: std::sync::OnceLock::new(),
             foreign_kid_reported: std::sync::OnceLock::new(),
-            #[cfg(test)]
-            page_cache_walks: std::sync::atomic::AtomicUsize::new(0),
+            // ── end pdf_manipulator patch ──
             scanned_object_offsets: Mutex::new(prepopulated_scan),
             scanned_definitions: Mutex::new(None),
             objstm_recovery_done: Mutex::new(false),
@@ -4514,7 +4583,9 @@ impl PdfDocument {
             page_ref_table_cache: Mutex::new(None),
             page_table_cursor: std::sync::Mutex::new(PageCursorSlot::default()),
             page_table_turn: std::sync::Condvar::new(),
-            page_parent_table: Mutex::new(None),
+            // ── pdf_manipulator patch: the page tree is one walk, however deep ──
+            page_handed_table: Mutex::new(None),
+            // ── end pdf_manipulator patch ──
             page_slots_refused_from: std::sync::atomic::AtomicUsize::new(usize::MAX),
             page_slots_refused: std::sync::atomic::AtomicBool::new(false),
             page_count_cache: std::sync::OnceLock::new(),
@@ -6776,10 +6847,9 @@ impl PdfDocument {
             .and_then(|p| p.as_reference())
             .ok_or_else(|| Error::InvalidPdf("Catalog missing /Pages entry".to_string()))?;
 
-        let mut out: Vec<ObjectRef> = Vec::new();
-        let mut walk = PageTreeWalk::new();
-        self.collect_page_refs(pages_ref, &mut out, &mut walk)?;
-        Ok(out)
+        // ── pdf_manipulator patch: the page tree is one walk, however deep ──
+        self.collect_page_refs(pages_ref)
+        // ── end pdf_manipulator patch ──
     }
 
     /// The 0-based position of a page in the page tree, by its reference.
@@ -6833,21 +6903,122 @@ impl PdfDocument {
         Ok(cache.get_or_insert(first).get(&page_ref).copied())
     }
 
-    fn collect_page_refs(
+    // ── pdf_manipulator patch: the page tree is one walk, however deep ──
+    /// The leaves under `root`, in order. A kid that is not a dictionary holds
+    /// its slot, as `get_page` counts it: a position in this list is the page
+    /// index everything else uses. A deleted kid is no page. A kid that cannot
+    /// be read holds a slot too where its node's `/Count` is the number of its
+    /// kids; elsewhere it may stand for any number of pages, and the list is
+    /// an error rather than one with pages missing.
+    fn collect_page_refs(&self, root: ObjectRef) -> Result<Vec<ObjectRef>> {
+        let mut out: Vec<ObjectRef> = Vec::new();
+        let mut walk = PageTreeWalk::new();
+        // The nodes being walked, innermost last, each with its kids and how
+        // many of them are walked.
+        let mut path: Vec<(ObjectRef, PageRefKids, usize)> = Vec::new();
+        let mut next = Some((root, false));
+        loop {
+            if let Some((node_ref, one_each)) = next.take() {
+                crate::cancel::poll()?;
+                // A repeated *sibling* is a legal DAG and must be collected
+                // twice; only an ancestor repeat is a cycle, and is left out.
+                match walk.enter(node_ref) {
+                    Err(Error::CircularReference(_)) => {},
+                    entered => {
+                        entered?;
+                        path.push((node_ref, self.kids_or_leaf(node_ref, one_each, &mut out)?, 0));
+                    },
+                }
+            }
+            let Some((node, kids, walked)) = path.last_mut() else {
+                return Ok(out);
+            };
+            next = kids.refs.get(*walked).map(|&kid| (kid, kids.one_each));
+            *walked += 1;
+            if next.is_none() {
+                walk.leave(*node);
+                path.pop();
+            }
+        }
+    }
+
+    /// The kids of a page tree node; a leaf has none and goes into `out`.
+    /// `one_each` is what the node that lists it says.
+    fn kids_or_leaf(
         &self,
         node_ref: ObjectRef,
+        one_each: bool,
         out: &mut Vec<ObjectRef>,
-        walk: &mut PageTreeWalk,
-    ) -> Result<()> {
-        // A repeated *sibling* is a legal DAG and must be collected twice; only
-        // an ancestor repeat is a cycle. Swallow both errors here —
-        // this walker's contract is best-effort collection.
-        if walk.enter(node_ref).is_err() {
-            return Ok(());
+    ) -> Result<PageRefKids> {
+        let node = match self.load_object(node_ref) {
+            Err(e) if !one_each || source_failed(&e) => return Err(e),
+            node => node.ok(),
+        };
+        let Some(dict) = node.as_ref().and_then(Object::as_dict) else {
+            if !self.is_free_entry(node_ref.id) {
+                out.push(node_ref);
+            }
+            return Ok(PageRefKids::default());
+        };
+        if let Some(kids) = self.page_tree_kids(dict) {
+            let count = self.entry_integer(dict, "Count");
+            return Ok(PageRefKids {
+                one_each: count == i64::try_from(kids.len()).ok(),
+                refs: kids.iter().filter_map(Object::as_reference).collect(),
+            });
         }
-        let result = self.collect_page_refs_inner(node_ref, out, walk);
-        walk.leave(node_ref);
-        result
+        // No /Kids: a page, unless it says it is something else.
+        if !self.page_tree_kid_is_foreign(dict) {
+            out.push(node_ref);
+        }
+        Ok(PageRefKids::default())
+    }
+
+    /// Whether a node of the tree lists a deleted object, which a `/Count` at
+    /// any level may still count. Only a file with free entries is asked, and a
+    /// wide node that counts its kids is taken to hold pages only, so no page
+    /// of a long flat tree is loaded for this.
+    fn page_tree_lists_a_freed_kid(&self, root: ObjectRef) -> Result<bool> {
+        const MOST_KIDS_LOADED: usize = 64;
+        if !self.xref.entries.iter().any(|(&id, e)| id != 0 && !e.in_use) {
+            return Ok(false);
+        }
+        let mut seen = HashSet::from([root]);
+        let mut stack = vec![root];
+        while let Some(node_ref) = stack.pop() {
+            crate::cancel::poll()?;
+            let Ok(node) = self.load_object_shared(node_ref) else {
+                continue;
+            };
+            let Some(dict) = node.as_dict() else {
+                continue;
+            };
+            let Some(kids) = self.page_tree_kids(dict) else {
+                continue;
+            };
+            let count = self.entry_integer(dict, "Count");
+            let pages_only =
+                kids.len() > MOST_KIDS_LOADED && count == i64::try_from(kids.len()).ok();
+            for kid in kids.iter().filter_map(Object::as_reference) {
+                // An entry marked free can still be its object.
+                if self.is_free_entry(kid.id)
+                    && !self.load_object_shared(kid).is_ok_and(|k| k.as_dict().is_some())
+                {
+                    return Ok(true);
+                }
+                if !pages_only && seen.insert(kid) {
+                    stack.push(kid);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether the cross-reference table marks `id` free. A number with no
+    /// entry is not free.
+    fn is_free_entry(&self, id: u32) -> bool {
+        self.xref.get(id).is_some_and(|e| !e.in_use)
+        // ── end pdf_manipulator patch ──
     }
 
     /// The value of `key` in `dict`, following the entry when it is an
@@ -7008,66 +7179,9 @@ impl PdfDocument {
         foreign.is_some()
     }
 
-    fn collect_page_refs_inner(
-        &self,
-        node_ref: ObjectRef,
-        out: &mut Vec<ObjectRef>,
-        walk: &mut PageTreeWalk,
-    ) -> Result<()> {
-        let node = self.load_object(node_ref)?;
-        let dict = match node.as_dict() {
-            Some(d) => d,
-            // A kid that does not load still holds its slot, as the fast path
-            // below and `get_page` both count it: a position in this list is
-            // the page index everything else uses.
-            None => {
-                out.push(node_ref);
-                return Ok(());
-            },
-        };
-
-        let kids = match self.page_tree_kids(dict) {
-            Some(k) => k,
-            None => {
-                // Leaf reached (no /Kids — assume Page), unless it says it is
-                // something else.
-                if !self.page_tree_kid_is_foreign(dict) {
-                    out.push(node_ref);
-                }
-                return Ok(());
-            },
-        };
-
-        // Flat subtree (/Count == kids.len()): most kids are leaves, but not
-        // all — /Count counts the leaves below a node (§7.7.3.2, Table 29), so
-        // an intermediate /Pages node holding one page is a kid too. A kid
-        // with /Kids of its own is descended into; any other is a page.
-        let count = self.entry_integer(dict, "Count").unwrap_or(-1);
-        if count >= 0 && (count as usize) == kids.len() {
-            for kid in kids {
-                if let Some(kid_ref) = kid.as_reference() {
-                    let loaded = self.load_object(kid_ref).ok();
-                    let kid_dict = loaded.as_ref().and_then(|k| k.as_dict());
-                    let is_node = kid_dict.is_some_and(|d| self.page_tree_kids(d).is_some());
-                    if is_node {
-                        self.collect_page_refs(kid_ref, out, walk)?;
-                    } else if !kid_dict.is_some_and(|d| self.page_tree_kid_is_foreign(d)) {
-                        out.push(kid_ref);
-                    }
-                }
-            }
-            return Ok(());
-        }
-
-        // Mixed tree — recurse into each kid.
-        for kid in kids {
-            if let Some(kid_ref) = kid.as_reference() {
-                self.collect_page_refs(kid_ref, out, walk)?;
-            }
-        }
-        Ok(())
-    }
-
+    // ── pdf_manipulator patch: the page tree is one walk, however deep ──
+    // the recursive walk that stood here is gone
+    // ── end pdf_manipulator patch ──
     /// Whether `obj_ref`, which could not be loaded, names an object the file
     /// does not hold, which makes it null (§7.3.10): the table has no place
     /// for it, or offset 0, where the file header stands, and no object of
@@ -10334,7 +10448,10 @@ impl PdfDocument {
             Err(Error::EncryptedPdf) => return Err(Error::EncryptedPdf),
             // The standard reader already walked the tree and ran out of
             // visits; walking it again would only run out again.
-            Err(e @ Error::RecursionLimitExceeded(_)) => return Err(e),
+            // ── pdf_manipulator patch: the page tree is one walk, however deep ──
+            Err(e @ Error::ResourceLimit(_)) => return Err(e),
+            Err(e) if source_failed(&e) => return Err(e),
+            // ── end pdf_manipulator patch ──
             Err(e) => {
                 // For encrypted PDFs any failure to read the page tree means we
                 // cannot access the content, so surface it immediately.
@@ -10352,7 +10469,9 @@ impl PdfDocument {
                     // A tree with more paths to its pages than the walk may
                     // take has no count this reader can give; say so rather
                     // than give the pages it reached.
-                    Err(scan_err @ Error::RecursionLimitExceeded(_)) => Err(scan_err),
+                    // ── pdf_manipulator patch: the page tree is one walk, however deep ──
+                    Err(scan_err @ Error::ResourceLimit(_)) => Err(scan_err),
+                    // ── end pdf_manipulator patch ──
                     Err(scan_err) => {
                         log::error!("Both methods failed. Standard: {}, Scan: {}", e, scan_err);
                         Err(e) // Return original error
@@ -10367,8 +10486,8 @@ impl PdfDocument {
         // `/Pages` -> `/Pages` -> `/Page` tree - not a genuinely empty document.
         // The /Count readers and `all_page_refs` (which walks `/Pages` -> `/Kids`
         // via `collect_page_refs`) both MISS such a tree; `get_page` still reaches
-        // every page through its own per-page traversal / `collect_all_pages` bulk
-        // walk, so count by agreeing with what it can actually reach. Gated on a
+        // ── pdf_manipulator patch: the page tree is one walk, however deep ──
+        // every page by a scan of the objects, so count by agreeing with what it can actually reach. Gated on a
         // primary result of 0, so every document the standard reader counts
         // normally is unchanged.
         // A tree that is read and says it has no pages (`/Kids []`) is an empty
@@ -10379,8 +10498,7 @@ impl PdfDocument {
             // The /Count readers - and `all_page_refs`, which walks
             // `/Pages` -> `/Kids` via `collect_page_refs` - miss a page tree
             // packed inside an object stream. `get_page` still resolves every
-            // such page through its own per-page traversal / `collect_all_pages`
-            // bulk walk, so count by probing it: the definitive agreement with
+            // such page by a scan of the objects, so count by probing it: the definitive agreement with
             // the pages the rest of the API can actually reach. `get_page` never
             // calls back into `page_count` (no recursion) and caches each page
             // (repeat probes are cheap). For an ObjStm-packed tree each `get_page`
@@ -10389,8 +10507,16 @@ impl PdfDocument {
             // already-broken document. Only runs when the primary count is 0, so
             // normally-counted documents are byte-identical.
             let mut n = 0usize;
-            while n < 1_000_000 && self.page_object(n).is_ok() {
-                n += 1;
+            while n < 1_000_000 {
+                match self.page_object(n) {
+                    Ok(_) => n += 1,
+                    // Not the end of the pages: the count is not known.
+                    Err(e) if source_failed(&e) || matches!(e, Error::ResourceLimit(_)) => {
+                        return Err(e);
+                    },
+                    Err(_) => break,
+                }
+            // ── end pdf_manipulator patch ──
             }
             if n > 0 {
                 log::info!("Page /Count was 0; enumerated {} pages via get_page", n);
@@ -10697,7 +10823,9 @@ impl PdfDocument {
                 };
                 below = below.zip(n).map(|(a, b)| a.saturating_add(b));
             }
-            if below != Some(count) {
+            // ── pdf_manipulator patch: the page tree is one walk, however deep ──
+            if below != Some(count) || self.page_tree_lists_a_freed_kid(pages_ref)? {
+                // ── end pdf_manipulator patch ──
                 log::warn!(
                     "/Count {count} does not match the {below:?} pages its kids hold, counting the tree"
                 );
@@ -10725,15 +10853,15 @@ impl PdfDocument {
             .ok_or_else(|| Error::InvalidPdf("/Pages is not a reference".to_string()))?;
 
         // Count pages by traversing the tree
-        self.count_pages_recursive(pages_ref, 0, &mut PageTreeWalk::new())
+        // ── pdf_manipulator patch: the page tree is one walk, however deep ──
+        self.count_pages(pages_ref)
     }
 
-    /// Recursively count pages in the page tree
     /// Report that part of the page tree could not be walked.
     ///
-    /// `count_pages_recursive` has eight exits that give up on a node — depth
-    /// cap, load failure, non-dictionary, missing `/Kids`, unknown node type,
-    /// and three `continue`s inside the `/Kids` loop — and every one returned
+    /// `count_pages` has five exits that give up on a node — load failure,
+    /// non-dictionary, missing `/Kids`, unknown node type, a node under
+    /// itself — and every one returned
     /// `Ok(0)` or skipped with nothing but a `log::warn!`, which is off unless
     /// the host installs a logger. None of this crate's own binaries does.
     ///
@@ -10744,9 +10872,8 @@ impl PdfDocument {
     ///
     /// ISO 32000-1:2008 §7.7.3.2 (`docs/spec/pdf.md`:5137) makes `/Kids` and
     /// `/Count` required in a page tree node, so a node missing them is
-    /// malformed and saying so is a statement about the file. The depth cap is
-    /// ours, and Annex C (`:41147`) is what licenses reporting rather than
-    /// silently stopping.
+    /// malformed and saying so is a statement about the file.
+    // ── end pdf_manipulator patch ──
     ///
     /// The sink is bounded and records its own truncation
     /// (`warnings.rs:156`), so a pathologically broken tree cannot flood it.
@@ -10889,12 +11016,13 @@ impl PdfDocument {
 
     fn report_page_tree_loss(
         &self,
-        category: crate::extractors::warnings::WarningCategory,
+        // ── pdf_manipulator patch: the page tree is one walk, however deep ──
         node_ref: ObjectRef,
         detail: &str,
     ) {
         self.push_structured_warning(crate::extractors::warnings::Warning {
-            category,
+            category: crate::extractors::warnings::WarningCategory::SpecViolation,
+            // ── end pdf_manipulator patch ──
             page: None,
             message: format!(
                 "page tree node {node_ref}: {detail}; pages under it are missing from this \
@@ -10909,142 +11037,73 @@ impl PdfDocument {
     /// deliver it again, and the walk as a whole enters at most
     /// [`MAX_PAGE_TREE_VISITS`] nodes: a shared subtree is walked once per
     /// reference, and nested shared subtrees would otherwise multiply.
-    fn count_pages_recursive(
-        &self,
-        node_ref: ObjectRef,
-        depth: usize,
-        walk: &mut PageTreeWalk,
-    ) -> Result<usize> {
-        walk.enter(node_ref)?;
-        let result = self.count_pages_inner(node_ref, depth, walk);
-        walk.leave(node_ref);
-        result
+    // ── pdf_manipulator patch: the page tree is one walk, however deep ──
+    fn count_pages(&self, root: ObjectRef) -> Result<usize> {
+        let mut walk = PageTreeWalk::new();
+        let mut count = 0usize;
+        // The nodes being walked, innermost last, each with its kids and how
+        // many of them are walked.
+        let mut path: Vec<(ObjectRef, Vec<ObjectRef>, usize)> = Vec::new();
+        let mut next = Some(root);
+        loop {
+            if let Some(node_ref) = next.take() {
+                crate::cancel::poll()?;
+                match walk.enter(node_ref) {
+                    Err(Error::CircularReference(at)) => {
+                        log::warn!("Circular reference in page tree at object {at}, skipping");
+                        self.report_page_tree_loss(
+                            node_ref,
+                            &format!("is part of a circular reference at {at}"),
+                        );
+                    },
+                    // Out of nodes the count is unknown, not the pages reached
+                    // so far: the error goes up to the caller.
+                    entered => {
+                        entered?;
+                        let (pages, kids) = self.count_at_node(node_ref)?;
+                        count += pages;
+                        path.push((node_ref, kids, 0));
+                    },
+                }
+            }
+            let Some((node, kids, walked)) = path.last_mut() else {
+                return Ok(count);
+            };
+            next = kids.get(*walked).copied();
+            *walked += 1;
+            if next.is_none() {
+                walk.leave(*node);
+                path.pop();
+            }
+        }
     }
 
-    fn count_pages_inner(
-        &self,
-        node_ref: ObjectRef,
-        depth: usize,
-        walk: &mut PageTreeWalk,
-    ) -> Result<usize> {
-        // Prevent infinite recursion
-        if depth > MAX_PAGE_TREE_DEPTH {
-            log::warn!("Page tree depth exceeded {} levels, stopping", MAX_PAGE_TREE_DEPTH);
-            self.report_page_tree_loss(
-                crate::extractors::warnings::WarningCategory::OperatorCapExceeded,
-                node_ref,
-                &format!("depth cap of {MAX_PAGE_TREE_DEPTH} reached"),
-            );
-            return Ok(0);
-        }
-
-        // Load the node
+    /// The pages a node of the tree is itself, one or none, and its kids.
+    fn count_at_node(&self, node_ref: ObjectRef) -> Result<(usize, Vec<ObjectRef>)> {
+        let lost = |detail: &str| {
+            log::warn!("Page tree node {node_ref}: {detail}");
+            self.report_page_tree_loss(node_ref, detail);
+            Ok((0, Vec::new()))
+        };
         let node = match self.load_object(node_ref) {
             Ok(n) => n,
-            Err(e) => {
-                log::warn!("Failed to load page tree node {}: {}", node_ref, e);
-                self.report_page_tree_loss(
-                    crate::extractors::warnings::WarningCategory::SpecViolation,
-                    node_ref,
-                    &format!("could not be loaded ({e})"),
-                );
-                return Ok(0); // Skip this node
-            },
+            Err(e) if source_failed(&e) || matches!(e, Error::ResourceLimit(_)) => return Err(e),
+            Err(e) => return lost(&format!("could not be loaded ({e})")),
         };
-
-        let node_dict = match node.as_dict() {
-            Some(d) => d,
-            None => {
-                log::warn!("Page tree node {} is not a dictionary", node_ref);
-                self.report_page_tree_loss(
-                    crate::extractors::warnings::WarningCategory::SpecViolation,
-                    node_ref,
-                    "is not a dictionary",
-                );
-                return Ok(0);
-            },
+        let Some(node_dict) = node.as_dict() else {
+            if self.is_free_entry(node_ref.id) {
+                return Ok((0, Vec::new()));
+            }
+            return lost("is not a dictionary");
         };
-
-        // Check node type
-        let owned_type = self.page_tree_node_kind(node_dict);
-        let node_type = owned_type.as_deref();
-
-        match node_type {
-            Some("Page") => {
-                // This is a leaf page
-                Ok(1)
+        match self.page_tree_node_kind(node_dict).as_deref() {
+            Some("Page") => Ok((1, Vec::new())),
+            Some("Pages") => match self.page_tree_kids(node_dict) {
+                Some(kids) => Ok((0, kids.iter().filter_map(Object::as_reference).collect())),
+                None => lost("is a /Pages node with no /Kids array"),
             },
-            Some("Pages") => {
-                // This is an intermediate node with kids
-                let kids = match self.page_tree_kids(node_dict) {
-                    Some(k) => k,
-                    None => {
-                        log::warn!("Pages node {} missing /Kids array", node_ref);
-                        self.report_page_tree_loss(
-                            crate::extractors::warnings::WarningCategory::SpecViolation,
-                            node_ref,
-                            "is a /Pages node with no /Kids array",
-                        );
-                        return Ok(0);
-                    },
-                };
-
-                let mut count = 0;
-                for kid in kids {
-                    if let Some(kid_ref) = kid.as_reference() {
-                        match self.count_pages_recursive(kid_ref, depth + 1, walk) {
-                            Ok(page_count) => count += page_count,
-                            Err(Error::CircularReference(obj_ref)) => {
-                                log::warn!(
-                                    "Circular reference in page tree at object {}, skipping",
-                                    obj_ref
-                                );
-                                self.report_page_tree_loss(
-                                    crate::extractors::warnings::WarningCategory::SpecViolation,
-                                    kid_ref,
-                                    &format!("is part of a circular reference at {obj_ref}"),
-                                );
-                                continue;
-                            },
-                            Err(Error::RecursionLimitExceeded(_)) => {
-                                if !std::mem::replace(&mut walk.limit_reported, true) {
-                                    log::warn!("Recursion limit exceeded in page tree");
-                                    self.report_page_tree_loss(
-                                        crate::extractors::warnings::WarningCategory::OperatorCapExceeded,
-                                        kid_ref,
-                                        "exceeded the page-tree recursion limit",
-                                    );
-                                }
-                                // The budget is spent for the whole walk, so
-                                // the count is unknown, not this partial sum:
-                                // the error goes up to the caller.
-                                return Err(Error::RecursionLimitExceeded(
-                                    MAX_PAGE_TREE_VISITS as u32,
-                                ));
-                            },
-                            Err(e) => {
-                                log::warn!("Error counting pages in branch: {}, skipping", e);
-                                self.report_page_tree_loss(
-                                    crate::extractors::warnings::WarningCategory::SpecViolation,
-                                    kid_ref,
-                                    &format!("could not be counted ({e})"),
-                                );
-                                continue;
-                            },
-                        }
-                    }
-                }
-                Ok(count)
-            },
-            _ => {
-                log::warn!("Unknown page tree node type: {:?}", node_type.unwrap_or("(none)"));
-                self.report_page_tree_loss(
-                    crate::extractors::warnings::WarningCategory::SpecViolation,
-                    node_ref,
-                    &format!("has unknown /Type {:?}", node_type.unwrap_or("(none)")),
-                );
-                Ok(0)
-            },
+            kind => lost(&format!("has unknown /Type {:?}", kind.unwrap_or("(none)"))),
+            // ── end pdf_manipulator patch ──
         }
     }
 
@@ -11588,95 +11647,65 @@ impl PdfDocument {
         }
     }
 
-    /// The page dictionary `page_ref` names, with each inheritable attribute
-    /// it leaves out (Table 30: `/Resources`, `/MediaBox`, `/CropBox`,
-    /// `/Rotate`) taken from its nearest ancestor up the `/Parent` chain that
-    /// has it (§7.7.3.4). `None` when the object is not a page dictionary.
-    fn page_with_inherited_attributes(
-        &self,
-        page_ref: ObjectRef,
-        listed_by: Option<ObjectRef>,
-    ) -> Option<Object> {
-        const INHERITABLE: [&str; 4] = ["Resources", "MediaBox", "CropBox", "Rotate"];
+    // ── pdf_manipulator patch: the page tree is one walk, however deep ──
+    /// Page `page_index` as the tree's slot for it gives it: the dictionary
+    /// `page_ref` names, with each inheritable attribute it leaves out taken
+    /// from the nearest node above it that has it (§7.7.3.4). The nodes are
+    /// those the walk came down through, whatever a `/Parent` says.
+    fn page_of_slot(&self, page_index: usize, page_ref: ObjectRef, handed: &Handed) -> Result<Object> {
         crate::work::add(crate::work::Work::PageTreeNodeLoads, 1);
-        let page = self.load_object_shared(page_ref).ok()?;
-        let mut page_dict = self.page_dictionary_of(&page)?.clone();
-        if self.page_tree_node_kind(&page_dict).as_deref() != Some("Page") {
-            return None;
-        }
-        let mut missing: Vec<&str> = INHERITABLE
-            .iter()
-            .copied()
-            .filter(|k| !page_dict.contains_key(*k))
-            .collect();
-        if missing.is_empty() {
-            return Some(Object::Dictionary(page_dict));
-        }
-        // The chain is the tree's only when it starts at the node the walk
-        // found the page under (a page listed twice, or naming another node
-        // as its /Parent, is answered by the walk), every link holds the one
-        // below it among its kids, and it ends at the tree's root (Table 30):
-        // a page inherits the same attributes however it was reached.
-        let listed_by = listed_by?;
-        if page_dict.get("Parent").and_then(|p| p.as_reference()) != Some(listed_by) {
-            return None;
-        }
-        let root = self.page_tree_root_ref().ok()?;
-        let holds = |node: &HashMap<String, Object>, child: ObjectRef| {
-            let lists = |kids: &[Object]| kids.iter().any(|k| k.as_reference() == Some(child));
-            // Read in place: the kids of a flat tree are every page.
-            match node.get("Kids") {
-                Some(Object::Array(kids)) => lists(kids),
-                Some(Object::Reference(r)) => self
-                    .load_object_shared(*r)
-                    .ok()
-                    .and_then(|o| o.as_array().map(|kids| lists(kids)))
-                    .unwrap_or(false),
-                _ => false,
-            }
+        let node = match self.load_object_shared(page_ref) {
+            Err(e) if matches!(e, Error::ResourceLimit(_)) || source_failed(&e) => return Err(e),
+            node => node.ok(),
         };
-        let mut chain: Vec<std::sync::Arc<Object>> = Vec::new();
-        let mut child = page_ref;
-        let mut parent = page_dict.get("Parent").and_then(|p| p.as_reference());
-        let mut seen = std::collections::HashSet::from([page_ref]);
-        loop {
-            let r = parent?;
-            if !seen.insert(r) || seen.len() > MAX_PAGE_TREE_DEPTH {
-                return None;
+        let Some(dict) = node.as_deref().and_then(|n| self.page_dictionary_of(n)) else {
+            // Any page the object scan found would be a different one, unless
+            // the tree holds none at all.
+            if self.page_tree_holds_no_page()? {
+                return self.get_page_by_scanning(page_index);
             }
-            crate::work::add(crate::work::Work::PageTreeNodeLoads, 1);
-            let node = self.load_object_shared(r).ok()?;
-            let node_dict = node.as_dict()?;
-            if !holds(node_dict, child) {
-                return None;
-            }
-            parent = node_dict.get("Parent").and_then(|p| p.as_reference());
-            let at_root = parent.is_none();
-            chain.push(std::sync::Arc::clone(&node));
-            if at_root {
-                if r != root {
-                    return None;
-                }
-                break;
-            }
-            child = r;
-        }
-        for node in &chain {
-            let Some(node_dict) = node.as_dict() else {
-                break;
+            return Err(Error::InvalidPdf(format!(
+                "page {page_index} is object {page_ref}, which is not in the file or not a page"
+            )));
+        };
+        let mut page = dict.clone();
+        for (name, from) in INHERITABLE.into_iter().zip(handed) {
+            let Some(from) = from.filter(|_| !page.contains_key(name)) else {
+                continue;
             };
-            missing.retain(|k| match node_dict.get(*k) {
-                Some(v) => {
-                    page_dict.insert((*k).to_string(), v.clone());
-                    false
+            crate::work::add(crate::work::Work::PageTreeNodeLoads, 1);
+            let node = self.load_object_shared(from)?;
+            if let Some(value) = node.as_dict().and_then(|d| d.get(name)) {
+                page.insert(name.to_string(), value.clone());
+            }
+        }
+        Ok(Object::Dictionary(page))
+    }
+
+    /// Whether every slot of the page tree names something that is no page.
+    fn page_tree_holds_no_page(&self) -> Result<bool> {
+        if let Some(&known) = self.page_tree_holds_no_page.get() {
+            return Ok(known);
+        }
+        let table = self.page_ref_table()?;
+        let mut none = true;
+        for page_ref in table.iter().flatten() {
+            crate::cancel::poll()?;
+            let node = match self.load_object_shared(*page_ref) {
+                Err(e) if source_failed(&e) => return Err(e),
+                // An object past a limit may be a page.
+                Err(Error::ResourceLimit(_)) => {
+                    none = false;
+                    break;
                 },
-                None => true,
-            });
-            if missing.is_empty() {
+                node => node.ok(),
+            };
+            if node.is_some_and(|n| self.page_dictionary_of(&n).is_some()) {
+                none = false;
                 break;
             }
         }
-        Some(Object::Dictionary(page_dict))
+        Ok(*self.page_tree_holds_no_page.get_or_init(|| none))
     }
 
     /// The page dictionary at `page_index`, shared with the page cache: a
@@ -11688,95 +11717,23 @@ impl PdfDocument {
             return Ok(cached);
         }
 
-        // Defer bulk page tree walk until enough pages are accessed.
-        const LAZY_THRESHOLD: usize = 64;
-        let cache_misses = self.page_cache.lock_or_recover().len();
-
-        if cache_misses >= LAZY_THRESHOLD {
-            self.ensure_page_cache_populated();
-            // Check cache after bulk population
-            if let Some(cached) = self.page_cache.lock_or_recover().get(&page_index).cloned() {
-                return Ok(cached);
-            }
-        }
-
-        // The page by its reference from the page table (one walk of the tree
-        // for the document), its inherited attributes read up its /Parent
-        // chain (§7.7.3.4): no lookup walks the tree from the root again,
-        // loading the pages before it.
-        if let Some(page) = self
-            .page_ref_and_parent(page_index)
-            .ok()
-            .flatten()
-            .and_then(|(r, parent)| self.page_with_inherited_attributes(r, parent))
-        {
-            let page = std::sync::Arc::new(page);
-            self.page_cache
-                .lock_or_recover()
-                .insert(page_index, std::sync::Arc::clone(&page));
-            return Ok(page);
-        }
-
-        // Per-page tree traversal: walks only the branches needed to find target page
-        let catalog = self.catalog_shared()?;
-        let catalog_dict = catalog.as_dict().ok_or_else(|| Error::InvalidObjectType {
-            expected: "Dictionary".to_string(),
-            found: catalog.type_name().to_string(),
-        })?;
-
-        let pages_ref = catalog_dict
-            .get("Pages")
-            .ok_or_else(|| Error::InvalidPdf("Catalog missing /Pages entry".to_string()))?
-            .as_reference()
-            .ok_or_else(|| Error::InvalidPdf("/Pages is not a reference".to_string()))?;
-
-        let mut inherited = HashMap::new();
-
-        let page = match self.get_page_from_tree(pages_ref, page_index, &mut 0, &mut inherited) {
-            Ok(page) => {
-                if let Some(dict) = page.as_dict() {
-                    log::debug!("Collected page {}, keys: {:?}", page_index, dict.keys());
-                    if let Some(contents) = dict.get("Contents") {
-                        log::debug!("  -> /Contents: {:?}", contents);
-                    }
-                    if let Some(rotate) = dict.get("Rotate") {
-                        log::debug!("  -> /Rotate: {:?}", rotate);
-                    }
+        // The page by its slot of the page table, the document's one walk of
+        // the tree: no lookup walks it from the root again.
+        let page = match self.page_slot(page_index)? {
+            Some((page_ref, handed)) => self.page_of_slot(page_index, page_ref, &handed)?,
+            None => {
+                if let Some(refused) = self.slot_refused(page_index) {
+                    return Err(refused);
                 }
-                Ok(page)
+                // A scan would bring back the pages under a deleted node.
+                if self.page_tree_lists_a_freed_kid(self.page_tree_root_ref()?)? {
+                    return Err(Error::InvalidPdf(format!("Page {page_index} not found")));
+                }
+                log::warn!("The page tree holds no page {page_index}, scanning the objects");
+                self.get_page_by_scanning(page_index)?
             },
-            Err(e) => {
-                // The tree names an object for this index that is missing or
-                // not a dictionary: the page is missing, and any page the
-                // object scan found would be a different one.
-                let named = self
-                    .page_ref_table()
-                    .ok()
-                    .and_then(|table| table.get(page_index).copied().flatten());
-                let not_a_page = |r: &ObjectRef| {
-                    self.load_object(*r)
-                        .map_or(true, |obj| self.page_dictionary_of(&obj).is_none())
-                };
-                if let Some(missing) = named.filter(not_a_page) {
-                    return Err(Error::InvalidPdf(format!(
-                        "page {page_index} is object {missing}, which is not in the file or not a page"
-                    )));
-                }
-                if matches!(
-                    e,
-                    Error::InvalidPdf(_)
-                        | Error::InvalidObjectType { .. }
-                        | Error::CircularReference(_)
-                        | Error::ObjectNotFound(_, _)
-                ) {
-                    log::warn!("Page tree traversal failed ({}), trying fallback scan method", e);
-                    self.get_page_by_scanning(page_index)
-                } else {
-                    Err(e)
-                }
-            },
-        }?;
-
+        };
+        // ── end pdf_manipulator patch ──
         let page = std::sync::Arc::new(page);
         self.page_cache
             .lock_or_recover()
@@ -11878,253 +11835,9 @@ impl PdfDocument {
             .fetch_add(data.len(), Ordering::Relaxed);
     }
 
-    /// Run the bulk page-tree walk once for the document: the first caller
-    /// walks, callers meanwhile wait for it, and later callers return at
-    /// once. A walk that panics leaves the lock unset, so a later call walks
-    /// again.
-    fn ensure_page_cache_populated(&self) {
-        self.page_cache_populated.get_or_init(|| {
-            #[cfg(test)]
-            self.page_cache_walks.fetch_add(1, Ordering::Relaxed);
-            if let Err(e) = self.populate_page_cache() {
-                log::warn!(
-                    "Bulk page tree walk failed ({}), falling back to per-page traversal",
-                    e
-                );
-            }
-        });
-    }
-
-    /// Walk the page tree once and populate page_cache for ALL pages.
-    /// This avoids O(n²) cost when pages are accessed sequentially.
-    fn populate_page_cache(&self) -> Result<()> {
-        let catalog = self.catalog_shared()?;
-        let catalog_dict = catalog.as_dict().ok_or_else(|| Error::InvalidObjectType {
-            expected: "Dictionary".to_string(),
-            found: catalog.type_name().to_string(),
-        })?;
-
-        let pages_ref = catalog_dict
-            .get("Pages")
-            .ok_or_else(|| Error::InvalidPdf("Catalog missing /Pages entry".to_string()))?
-            .as_reference()
-            .ok_or_else(|| Error::InvalidPdf("/Pages is not a reference".to_string()))?;
-
-        let mut page_index = 0usize;
-        let mut inherited = HashMap::new();
-        self.collect_all_pages(
-            pages_ref,
-            &mut page_index,
-            usize::MAX,
-            &mut inherited,
-            &mut PageTreeWalk::new(),
-        )?;
-        log::debug!("Populated page cache with {} pages", page_index);
-        Ok(())
-    }
-
-    /// Pre-populate `image_xobject_cache` for all XObject refs across all cached pages.
-    /// Collects all unique XObject references, sorts them by xref offset for sequential
-    /// I/O (avoids random seeking in large files), then peeks each one via `is_form_xobject()`.
-    #[allow(dead_code)]
-    fn prefetch_xobject_subtypes(&self) {
-        // Collect all unique XObject refs from all cached pages
-        let mut xobj_refs: Vec<ObjectRef> = Vec::new();
-        let page_dicts: Vec<std::sync::Arc<Object>> = self
-            .page_cache
-            .lock_or_recover()
-            .values()
-            .cloned()
-            .collect();
-
-        for page_obj in &page_dicts {
-            let page_dict = match page_obj.as_dict() {
-                Some(d) => d,
-                None => continue,
-            };
-            let resources = match page_dict.get("Resources") {
-                Some(r) => {
-                    if let Some(ref_obj) = r.as_reference() {
-                        match self.load_object(ref_obj) {
-                            Ok(obj) => obj,
-                            Err(_) => continue,
-                        }
-                    } else {
-                        r.clone()
-                    }
-                },
-                None => continue,
-            };
-            let res_dict = match resources.as_dict() {
-                Some(d) => d,
-                None => continue,
-            };
-            let xobj_obj = match res_dict.get("XObject") {
-                Some(x) => {
-                    if let Some(ref_obj) = x.as_reference() {
-                        match self.load_object(ref_obj) {
-                            Ok(obj) => obj,
-                            Err(_) => continue,
-                        }
-                    } else {
-                        x.clone()
-                    }
-                },
-                None => continue,
-            };
-            if let Some(xobj_dict) = xobj_obj.as_dict() {
-                #[expect(
-                    clippy::iter_over_hash_type,
-                    reason = "`xobj_refs` is sorted and deduplicated after the loop"
-                )]
-                for val in xobj_dict.values() {
-                    if let Some(obj_ref) = val.as_reference() {
-                        if !self.image_xobject_cache.lock_or_reset().contains(&obj_ref) {
-                            xobj_refs.push(obj_ref);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Deduplicate
-        xobj_refs.sort_unstable_by_key(|r| (r.id, r.gen));
-        xobj_refs.dedup();
-
-        // Sort by xref offset for sequential I/O
-        xobj_refs.sort_by_key(|r| self.xref.get(r.id).map(|e| e.offset).unwrap_or(u64::MAX));
-
-        log::debug!("Prefetching XObject subtypes for {} unique refs", xobj_refs.len());
-
-        // Peek each ref — populates image_xobject_cache as a side effect
-        for obj_ref in xobj_refs {
-            self.is_form_xobject(obj_ref);
-        }
-    }
-
-    /// Recursively walk the page tree and collect all pages into page_cache.
-    /// `end` is the exclusive bound of the innermost enclosing `/Count`
-    /// range: a page past it has no index of its own. See
-    /// [`Self::page_subtree_count`].
-    fn collect_all_pages(
-        &self,
-        node_ref: ObjectRef,
-        page_index: &mut usize,
-        end: usize,
-        inherited: &mut HashMap<String, Object>,
-        walk: &mut PageTreeWalk,
-    ) -> Result<()> {
-        walk.enter(node_ref)?;
-        let result = self.collect_all_pages_inner(node_ref, page_index, end, inherited, walk);
-        walk.leave(node_ref);
-        result
-    }
-
-    fn collect_all_pages_inner(
-        &self,
-        node_ref: ObjectRef,
-        page_index: &mut usize,
-        end: usize,
-        inherited: &mut HashMap<String, Object>,
-        walk: &mut PageTreeWalk,
-    ) -> Result<()> {
-        let node = self
-            .load_object(node_ref)
-            .inspect_err(|_| *page_index += 1)?;
-        let node_dict = match node.as_dict() {
-            Some(d) => d,
-            // A kid that does not load holds its slot, so its siblings keep
-            // their indices — see `page_subtree_count`.
-            None => {
-                *page_index += 1;
-                return Ok(());
-            },
-        };
-
-        let owned_type = self.page_tree_node_kind(node_dict).unwrap_or_default();
-        let node_type = owned_type.as_str();
-
-        match node_type {
-            "Page" => {
-                // Apply inherited attributes
-                let mut page_dict = node_dict.clone();
-                for attr_name in &["Resources", "MediaBox", "CropBox", "Rotate"] {
-                    if !page_dict.contains_key(*attr_name) {
-                        if let Some(inherited_value) = inherited.get(*attr_name) {
-                            log::debug!(
-                                "Page {} inheriting {}: {:?}",
-                                *page_index,
-                                attr_name,
-                                inherited_value
-                            );
-                            page_dict.insert(attr_name.to_string(), inherited_value.clone());
-                        }
-                    }
-                }
-                log::debug!("Collected page {}, keys: {:?}", *page_index, page_dict.keys());
-                if let Some(contents) = page_dict.get("Contents") {
-                    log::debug!("  -> /Contents: {:?}", contents);
-                }
-                if let Some(rotate) = page_dict.get("Rotate") {
-                    log::debug!("  -> /Rotate: {:?}", rotate);
-                }
-                // A page already served keeps the answer it was served with.
-                if *page_index < end {
-                    self.page_cache
-                        .lock_or_recover()
-                        .entry(*page_index)
-                        .or_insert_with(|| std::sync::Arc::new(Object::Dictionary(page_dict)));
-                }
-                *page_index += 1;
-            },
-            "Pages" => {
-                // Save inherited state so siblings don't see each other's overrides
-                let saved = inherited.clone();
-                let start = *page_index;
-                let count = self.page_subtree_count(node_ref, node_dict);
-                let sub_end = count.map_or(end, |c| end.min(start.saturating_add(c)));
-
-                // Nearest ancestor's attributes override more distant ones (PDF spec §7.7.3.4).
-                // insert() is correct here because we snapshot/restore `inherited` around
-                // the recursion, so this node's values apply only to its subtree.
-                for attr_name in &["Resources", "MediaBox", "CropBox", "Rotate"] {
-                    if let Some(attr_value) = node_dict.get(*attr_name) {
-                        log::debug!(
-                            "Pages node at {:?} providing inheritable {}: {:?}",
-                            node_ref,
-                            attr_name,
-                            attr_value
-                        );
-                        inherited.insert(attr_name.to_string(), attr_value.clone());
-                    }
-                }
-
-                if let Some(kids) = self.page_tree_kids(node_dict) {
-                    for kid in kids {
-                        if let Some(kid_ref) = kid.as_reference() {
-                            if let Err(e) = self
-                                .collect_all_pages(kid_ref, page_index, sub_end, inherited, walk)
-                            {
-                                crate::extractors::warnings::report_content_skipped(format!(
-                                    "Error collecting page from tree: {}, skipping branch",
-                                    e
-                                ));
-                            }
-                        }
-                    }
-                }
-
-                if let Some(c) = count {
-                    *page_index = start.saturating_add(c);
-                }
-                *inherited = saved;
-            },
-            _ => {}, // Unknown node type, skip
-        }
-
-        Ok(())
-    }
-
+    // ── pdf_manipulator patch: the page tree is one walk, however deep ──
+    // the recursive walk that stood here is gone
+    // ── end pdf_manipulator patch ──
     /// Get a page by scanning all objects in the PDF (fallback for broken page trees)
     /// This method is used when the standard page tree traversal fails due to malformed structure.
     fn get_page_by_scanning(&self, target_index: usize) -> Result<Object> {
@@ -12289,23 +12002,15 @@ impl PdfDocument {
         self.page_ref_table()
     }
 
-    /// Recursively traverse page tree to find a specific page.
-    ///
-    /// PDF Spec: ISO 32000-1:2008, Section 7.7.3.3 - Page Objects
-    /// Implements attribute inheritance for /Resources, /MediaBox, /CropBox, /Rotate.
-    ///
-    /// Inheritable attributes from parent Pages nodes are collected as we traverse down
-    /// the tree. When a Page is found, inherited attributes are merged in (only if the
-    /// Page doesn't already have them - child values override parent values).
+    // ── pdf_manipulator patch: the page tree is one walk, however deep ──
     /// The number of page indices a `/Pages` node occupies: its `/Count`
     /// when positive.
     ///
     /// §7.7.3.2 Table 29: `/Count` is "the number of leaf nodes (page objects)
     /// that are descendants of this node within the page tree". Every page-tree
-    /// walk numbers pages by it — the per-page descent skips a subtree by it and
-    /// resumes after one at it, and so does the bulk walk — so a kid that does
-    /// not load leaves its slot empty instead of shifting every later page, and
-    /// an index names the same page whichever walk answers it.
+    /// walk numbers pages by it, so a kid that does not load leaves its slot
+    /// empty instead of shifting every later page.
+    // ── end pdf_manipulator patch ──
     ///
     /// The root occupies no range: nothing follows it, and `page_count` counts
     /// the tree when the root's `/Count` is not what its kids hold. Ending the
@@ -12326,219 +12031,7 @@ impl PdfDocument {
             .map(|c| usize::try_from(c).unwrap_or(usize::MAX))
     }
 
-    fn get_page_from_tree(
-        &self,
-        node_ref: ObjectRef,
-        target_index: usize,
-        current_index: &mut usize,
-        inherited: &mut HashMap<String, Object>,
-    ) -> Result<Object> {
-        self.get_page_from_tree_inner(
-            node_ref,
-            target_index,
-            current_index,
-            inherited,
-            &mut PageTreeWalk::new(),
-        )
-    }
-
-    fn get_page_from_tree_inner(
-        &self,
-        node_ref: ObjectRef,
-        target_index: usize,
-        current_index: &mut usize,
-        inherited: &mut HashMap<String, Object>,
-        walk: &mut PageTreeWalk,
-    ) -> Result<Object> {
-        walk.enter(node_ref)?;
-        let result =
-            self.get_page_from_tree_node(node_ref, target_index, current_index, inherited, walk);
-        walk.leave(node_ref);
-        result
-    }
-
-    fn get_page_from_tree_node(
-        &self,
-        node_ref: ObjectRef,
-        target_index: usize,
-        current_index: &mut usize,
-        inherited: &mut HashMap<String, Object>,
-        walk: &mut PageTreeWalk,
-    ) -> Result<Object> {
-        // A node that does not load holds its slot, as a non-dictionary one
-        // does, so its siblings keep their indices. Shared from the object
-        // cache: a lookup reads every node on the way down, the root's whole
-        // /Kids array included, and copied each on every page's lookup.
-        crate::work::add(crate::work::Work::PageTreeNodeLoads, 1);
-        let node = self
-            .load_object_shared(node_ref)
-            .inspect_err(|_| *current_index += 1)?;
-        let node_dict = match self.page_dictionary_of(&node) {
-            Some(d) => d,
-            None => {
-                // Null or non-dict node in page tree — skip it. It holds its
-                // slot, so its siblings keep their indices.
-                crate::extractors::warnings::report_content_skipped(format!(
-                    "Page tree node {} is {} (expected Dictionary), skipping",
-                    node_ref.id,
-                    node.type_name()
-                ));
-                *current_index += 1;
-                return Err(Error::InvalidPdf(format!(
-                    "Page tree node {} is not a dictionary",
-                    node_ref.id
-                )));
-            },
-        };
-
-        // Check if this is a page or pages node
-        let owned_type = self
-            .page_tree_node_kind(node_dict)
-            .ok_or_else(|| Error::InvalidPdf("Page tree node missing /Type".to_string()))?;
-        let node_type = owned_type.as_str();
-
-        match node_type {
-            "Pages" if *current_index < target_index => {
-                // Skip entire subtree if /Count shows target is past this node.
-                if let Some(count) = self.page_subtree_count(node_ref, node_dict) {
-                    if *current_index + count <= target_index {
-                        *current_index += count;
-                        return Err(Error::InvalidPdf(format!(
-                            "Page index {} not found in tree",
-                            target_index
-                        )));
-                    }
-                }
-            },
-            _ => {},
-        }
-
-        match node_type {
-            "Page" => {
-                if *current_index == target_index {
-                    // Apply inherited attributes to this page
-                    // PDF Spec: "If not present in the page dictionary, the value is inherited
-                    // from an ancestor node in the page tree"
-                    let mut page_dict = node_dict.clone();
-
-                    // Inheritable attributes per PDF Spec Table 30:
-                    // - Resources (required, can be inherited)
-                    // - MediaBox (required, can be inherited)
-                    // - CropBox (optional, can be inherited)
-                    // - Rotate (optional, can be inherited)
-                    let inheritable_attrs = ["Resources", "MediaBox", "CropBox", "Rotate"];
-
-                    for attr_name in &inheritable_attrs {
-                        // Only inherit if page doesn't already have this attribute
-                        if !page_dict.contains_key(*attr_name) {
-                            if let Some(inherited_value) = inherited.get(*attr_name) {
-                                log::debug!(
-                                    "Page {} inheriting /{} from ancestor Pages node",
-                                    target_index,
-                                    attr_name
-                                );
-                                page_dict.insert(attr_name.to_string(), inherited_value.clone());
-                            }
-                        }
-                    }
-
-                    Ok(Object::Dictionary(page_dict))
-                } else {
-                    *current_index += 1;
-                    Err(Error::InvalidPdf(format!("Page index {} not found in tree", target_index)))
-                }
-            },
-            "Pages" => {
-                // This is an intermediate Pages node with kids
-                // Collect inheritable attributes from this node to pass to children
-                let inheritable_attrs = ["Resources", "MediaBox", "CropBox", "Rotate"];
-
-                // ISO 32000-1:2008 §7.7.3.4 Table 30: an inheritable attribute
-                // is taken from the NEAREST ancestor that specifies it.
-                //
-                // This walked root-first with `entry().or_insert_with()`, which
-                // keeps the value already in the map — the FIRST one seen, i.e.
-                // the most distant ancestor. The root won and every intermediate
-                // node was ignored. (The comment claimed the opposite, which is
-                // why it read as correct.)
-                //
-                // `insert` is right once the map is snapshotted and restored
-                // around the recursion, so a node's values apply to its own
-                // subtree and not to its siblings' — which is exactly what the
-                // eager walker `collect_all_pages` already does. The two now
-                // agree, so a page no longer resolves differently depending on
-                // which walker ran, and that in turn removes the observable
-                // dependence on how many pages had been touched first.
-                let saved = inherited.clone();
-
-                for attr_name in &inheritable_attrs {
-                    if let Some(attr_value) = node_dict.get(*attr_name) {
-                        inherited.insert(attr_name.to_string(), attr_value.clone());
-                    }
-                }
-
-                let start = *current_index;
-                // Try to get /Kids array; if missing, this is a malformed PDF
-                let kids = match self.page_tree_kids(node_dict) {
-                    Some(k) => k,
-                    None => {
-                        log::warn!("Malformed PDF: Pages node missing /Kids array");
-                        // Malformed PDF: Pages node has no /Kids array
-                        // Gracefully return without error to allow other recovery paths
-                        // The scanning method will find pages eventually
-                        return Err(Error::InvalidPdf(
-                            "Pages node missing /Kids array - try fallback method".to_string(),
-                        ));
-                    },
-                };
-
-                for kid in kids {
-                    let kid_ref = kid.as_reference().ok_or_else(|| {
-                        Error::InvalidPdf("Kid in /Kids array is not a reference".to_string())
-                    })?;
-
-                    match self.get_page_from_tree_inner(
-                        kid_ref,
-                        target_index,
-                        current_index,
-                        inherited,
-                        walk,
-                    ) {
-                        Ok(page) => return Ok(page),
-                        Err(Error::CircularReference(obj_ref)) => {
-                            crate::extractors::warnings::report_content_skipped(format!(
-                                "Circular reference in page tree at object {}, skipping",
-                                obj_ref
-                            ));
-                            continue;
-                        },
-                        Err(Error::RecursionLimitExceeded(_)) => {
-                            crate::extractors::warnings::report_content_skipped(
-                                "Recursion limit exceeded in page tree, skipping branch"
-                                    .to_string(),
-                            );
-                            continue;
-                        },
-                        Err(_) => continue,
-                    }
-                }
-
-                // No kid under this node held the target page, so this node's
-                // contribution must not leak to its siblings.
-                //
-                // The subtree occupies the indices its `/Count` claims whether
-                // or not every kid loaded, so the next sibling starts there —
-                // as the skip above assumes.
-                if let Some(count) = self.page_subtree_count(node_ref, node_dict) {
-                    *current_index = start.saturating_add(count);
-                }
-                *inherited = saved;
-                Err(Error::InvalidPdf(format!("Page index {} not found", target_index)))
-            },
-            _ => Err(Error::InvalidPdf(format!("Unknown page tree node type: {}", node_type))),
-        }
-    }
-
+    // ── pdf_manipulator patch: the page tree is one walk, however deep ──
     /// Get the object reference for a page by index.
     ///
     /// This is used by outline and annotations to find page references.
@@ -12546,35 +12039,36 @@ impl PdfDocument {
         #[cfg(test)]
         self.page_ref_lookups
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.page_ref_and_parent(page_index)?
+        self.page_slot(page_index)?
             .map(|(r, _)| r)
             .ok_or_else(|| {
-                // From the first slot the walk refused on: before it, a
-                // missing page is missing for the plain reason.
-                if self
-                    .page_slots_refused
-                    .load(std::sync::atomic::Ordering::Acquire)
-                    && page_index
-                        >= self
-                            .page_slots_refused_from
-                            .load(std::sync::atomic::Ordering::Relaxed)
-                {
-                    Error::InvalidPdf(format!(
-                        "page {page_index} is not numbered: the page tree's /Count values \
-                         skip past more slots than it has pages (§7.7.3.2)"
-                    ))
-                } else {
-                    Error::InvalidPdf(format!("Page {} not found", page_index))
-                }
+                self.slot_refused(page_index)
+                    .unwrap_or_else(|| Error::InvalidPdf(format!("Page {} not found", page_index)))
             })
     }
 
-    /// Page `page_index`'s reference and the node that lists it, from the
-    /// document's one walk of the page tree taken only as far as this page.
-    fn page_ref_and_parent(
-        &self,
-        page_index: usize,
-    ) -> Result<Option<(ObjectRef, Option<ObjectRef>)>> {
+    /// Why slot `page_index` has no number, when the walk refused it one: from
+    /// the first slot it refused on. Before it, a missing page is missing for
+    /// the plain reason.
+    fn slot_refused(&self, page_index: usize) -> Option<Error> {
+        let refused = self
+            .page_slots_refused
+            .load(std::sync::atomic::Ordering::Acquire)
+            && page_index
+                >= self
+                    .page_slots_refused_from
+                    .load(std::sync::atomic::Ordering::Relaxed);
+        refused.then(|| {
+            Error::InvalidPdf(format!(
+                "page {page_index} is not numbered: the page tree's /Count values \
+                 skip past more slots than it has pages (§7.7.3.2)"
+            ))
+        })
+    }
+
+    /// Page `page_index`'s reference and what the nodes above it hand it, from
+    /// the document's one walk of the page tree taken only as far as this page.
+    fn page_slot(&self, page_index: usize) -> Result<Option<(ObjectRef, Arc<Handed>)>> {
         self.walk_page_table(Some(page_index))
     }
 
@@ -12582,23 +12076,25 @@ impl PdfDocument {
     fn finished_page_slot(
         &self,
         page_index: usize,
-    ) -> Option<Option<(ObjectRef, Option<ObjectRef>)>> {
+    ) -> Option<Option<(ObjectRef, Arc<Handed>)>> {
         let table = self
             .page_ref_table_cache
             .lock_or_reset()
             .as_ref()
             .map(std::sync::Arc::clone)?;
-        let parents = self
-            .page_parent_table
+        let handed = self
+            .page_handed_table
             .lock_or_reset()
             .as_ref()
             .map(std::sync::Arc::clone);
         Some(table.get(page_index).copied().flatten().map(|r| {
             (
                 r,
-                parents
+                handed
                     .as_ref()
-                    .and_then(|p| p.get(page_index).copied().flatten()),
+                    .and_then(|h| h.get(page_index).cloned().flatten())
+                    .unwrap_or_default(),
+                    // ── end pdf_manipulator patch ──
             )
         }))
     }
@@ -12612,7 +12108,9 @@ impl PdfDocument {
     fn walk_page_table(
         &self,
         target: Option<usize>,
-    ) -> Result<Option<(ObjectRef, Option<ObjectRef>)>> {
+    // ── pdf_manipulator patch: the page tree is one walk, however deep ──
+    ) -> Result<Option<(ObjectRef, Arc<Handed>)>> {
+    // ── end pdf_manipulator patch ──
         let slot_of = |t: Option<usize>| t.unwrap_or(0);
         if let Some(found) = self.finished_page_slot(slot_of(target)) {
             if target.is_some() {
@@ -12675,17 +12173,15 @@ impl PdfDocument {
             }
         }
         let mut release = Release(self, shared);
-        match target {
-            Some(t) => {
-                while !cursor.settled(t) {
-                    cursor.step(self);
-                }
-            },
-            None => {
-                while !cursor.done {
-                    cursor.step(self);
-                }
-            },
+        // ── pdf_manipulator patch: the page tree is one walk, however deep ──
+        let mut walked = Ok(());
+        while walked.is_ok()
+            && match target {
+                Some(t) => !cursor.settled(t),
+                None => !cursor.done,
+            }
+        {
+            walked = cursor.step(self);
         }
         let index = slot_of(target);
         let found = cursor
@@ -12693,12 +12189,12 @@ impl PdfDocument {
             .get(index)
             .copied()
             .flatten()
-            .map(|r| (r, cursor.parents.get(index).copied().flatten()));
+            .map(|r| (r, cursor.handed.get(index).cloned().flatten().unwrap_or_default()));
         if !shared {
             // A private walk is not kept: its loads ran inside another walk's
             // and may have been refused as circular, so its numbering answers
             // only this nested call.
-            return Ok(found);
+            return walked.map(|()| found);
         }
         let mut slot = self
             .page_table_cursor
@@ -12711,8 +12207,8 @@ impl PdfDocument {
                 .store(true, std::sync::atomic::Ordering::Release);
         }
         if cursor.done {
-            let PageTableCursor { refs, parents, .. } = cursor;
-            *self.page_parent_table.lock_or_reset() = Some(std::sync::Arc::new(parents));
+            let PageTableCursor { refs, handed, .. } = cursor;
+            *self.page_handed_table.lock_or_reset() = Some(std::sync::Arc::new(handed));
             *self.page_ref_table_cache.lock_or_reset() = Some(std::sync::Arc::new(refs));
         } else {
             slot.cursor = Some(cursor);
@@ -12721,7 +12217,9 @@ impl PdfDocument {
         drop(slot);
         release.1 = false;
         self.page_table_turn.notify_all();
-        Ok(found)
+        // A walk cut short is kept where it stood, and goes on from there.
+        walked.map(|()| found)
+        // ── end pdf_manipulator patch ──
     }
 
     /// Every page index's reference, resolved by one walk of the page tree and
@@ -57586,7 +57084,9 @@ mod tests {
     fn test_a_page_at_the_largest_index_is_refused_not_dropped() {
         let mut cursor = PageTableCursor::new(ObjectRef::new(2, 0));
         cursor.index = usize::MAX;
-        cursor.number(ObjectRef::new(9, 0), None, usize::MAX);
+        // ── pdf_manipulator patch: the page tree is one walk, however deep ──
+        cursor.number(ObjectRef::new(9, 0), &Arc::default(), usize::MAX);
+        // ── end pdf_manipulator patch ──
         assert_eq!(cursor.refused, Some(usize::MAX));
         assert!(cursor.refs.is_empty());
         assert_eq!(cursor.index, usize::MAX);
@@ -69986,7 +69486,9 @@ mod tests {
         assert!(!looks_like_prose_table(&units));
     }
 
-    /// Threads that reach the bulk page-tree walk together run it once.
+    // ── pdf_manipulator patch: the page tree is one walk, however deep ──
+    /// Threads that ask for pages together walk the page tree once.
+    // ── end pdf_manipulator patch ──
     #[test]
     fn test_the_bulk_page_walk_runs_once_across_threads() {
         let kids: String = (0..80).map(|i| format!("{} 0 R ", 3 + i)).collect();
@@ -70018,11 +69520,13 @@ mod tests {
             for _ in 0..8 {
                 scope.spawn(|| {
                     barrier.wait();
-                    doc.ensure_page_cache_populated();
+                    // ── pdf_manipulator patch: the page tree is one walk, however deep ──
+                    assert!(doc.get_page(79).is_ok());
                 });
             }
         });
-        assert_eq!(doc.page_cache_walks.load(Ordering::Relaxed), 1);
+        assert_eq!(doc.page_ref_walks.load(Ordering::Relaxed), 1);
+        // ── end pdf_manipulator patch ──
         assert!(doc.get_page(79).is_ok());
     }
 
@@ -77562,3 +77066,9 @@ mod shared_reads;
 #[cfg(test)]
 #[path = "_tests/document__text_fallback_rule_tests.rs"]
 mod text_fallback_rule_tests;
+
+// ── pdf_manipulator patch: the page tree is one walk, however deep ──
+#[cfg(test)]
+#[path = "_tests/document__page_tree_tests.rs"]
+mod page_tree_tests;
+// ── end pdf_manipulator patch ──

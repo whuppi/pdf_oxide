@@ -13282,8 +13282,10 @@ impl DocumentEditor {
     /// page tree. Empty for a flat tree.
     fn intermediate_page_nodes(&self, root: ObjectRef) -> HashSet<u32> {
         let mut nodes = HashSet::new();
-        let mut stack: Vec<(ObjectRef, usize)> = vec![(root, 0)];
-        while let Some((node, depth)) = stack.pop() {
+        // ── pdf_manipulator patch: the page tree is one walk, however deep ──
+        let mut stack: Vec<ObjectRef> = vec![root];
+        while let Some(node) = stack.pop() {
+        // ── end pdf_manipulator patch ──
             let Ok(Object::Dictionary(dict)) = self.source.load_object(node) else {
                 continue;
             };
@@ -13297,8 +13299,10 @@ impl DocumentEditor {
                     .ok()
                     .and_then(|o| o.as_dict().map(|d| d.contains_key("Kids")))
                     .unwrap_or(false);
-                if is_node && depth < crate::document::MAX_PAGE_TREE_DEPTH && nodes.insert(kid.id) {
-                    stack.push((kid, depth + 1));
+                // ── pdf_manipulator patch: the page tree is one walk, however deep ──
+                if is_node && nodes.insert(kid.id) {
+                    stack.push(kid);
+                // ── end pdf_manipulator patch ──
                 }
             }
         }

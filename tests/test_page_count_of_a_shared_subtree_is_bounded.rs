@@ -70,7 +70,9 @@ fn count_within_two_minutes(pdf: Vec<u8>) -> pdf_oxide::Result<usize> {
 #[test]
 fn test_counting_nested_shared_subtrees_ends() {
     match count_within_two_minutes(shared_subtrees(20)) {
-        Err(pdf_oxide::Error::RecursionLimitExceeded(_)) => {},
+        // ── pdf_manipulator patch: the page tree is one walk, however deep ──
+        Err(pdf_oxide::Error::ResourceLimit(m)) if m.contains("1000000 nodes") => {},
+        // ── end pdf_manipulator patch ──
         other => panic!("expected the walk limit as an error, got {other:?}"),
     }
 }
