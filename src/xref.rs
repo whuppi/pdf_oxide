@@ -307,6 +307,35 @@ impl Default for CrossRefTable {
     }
 }
 
+// ── pdf_manipulator patch: file-level scans run in bounded windows ──
+const KEYWORD: &[u8] = b"startxref";
+
+/// What the search for the last `startxref` holds at a time.
+const SEARCH_STEP: u64 = 1024 * 1024;
+
+/// The offset on the first line of digits after the keyword.
+fn offset_after_keyword(after: &[u8]) -> Result<u64> {
+    let after_keyword = String::from_utf8_lossy(after);
+    if let std::borrow::Cow::Owned(text) = &after_keyword {
+        crate::work::add(crate::work::Work::XrefBufferBytes, text.capacity());
+    }
+
+    // Split lines manually to handle CR, LF, and CRLF line endings.
+    // Standard .lines() only handles LF and CRLF, not standalone CR.
+    for (start, end) in line_ranges(&after_keyword) {
+        let line = &after_keyword[start..end];
+        // Trim NUL padding as well as whitespace: a padded file leaves the
+        // offset line looking like "189089\0\0\0..." and `str::trim` alone
+        // does not strip NULs, so the all-digits check below would fail.
+        let trimmed = line.trim_matches(|c: char| c.is_whitespace() || c == '\0');
+        if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
+            return trimmed.parse::<u64>().map_err(|_| Error::InvalidXref);
+        }
+    }
+    Err(Error::InvalidXref)
+}
+// ── end pdf_manipulator patch ──
+
 /// Find the byte offset of the xref table by scanning from the end of the file.
 ///
 /// Searches for the "startxref" keyword in the last portion of the file,
@@ -332,7 +361,9 @@ pub fn find_xref_offset<R: Read + Seek>(reader: &mut R) -> Result<u64> {
     // document is rejected as InvalidXref - a TOTAL loss, not a degradation. Growing
     // the window costs nothing on a well-formed file (the first 2 KB read hits) and
     // recovers the padded ones.
-    const WINDOWS: [u64; 5] = [2048, 16 * 1024, 128 * 1024, 1024 * 1024, u64::MAX];
+    // ── pdf_manipulator patch: file-level scans run in bounded windows ──
+    const WINDOWS: [u64; 4] = [2048, 16 * 1024, 128 * 1024, SEARCH_STEP];
+    // ── end pdf_manipulator patch ──
     for &want in WINDOWS.iter() {
         let read_size = std::cmp::min(want, file_size);
         reader.seek(SeekFrom::End(-i64::try_from(read_size).unwrap_or(i64::MAX)))?;
@@ -345,33 +376,44 @@ pub fn find_xref_offset<R: Read + Seek>(reader: &mut R) -> Result<u64> {
         // reading keeps as it is, so the last one in the bytes is the last
         // one in the text. Only what follows it is read as text, as before.
         if let Some(pos) = memchr::memmem::rfind(&buf, b"startxref") {
-            let after_keyword = String::from_utf8_lossy(&buf[pos + 9..]); // 9 = len("startxref")
-            if let std::borrow::Cow::Owned(text) = &after_keyword {
-                crate::work::add(crate::work::Work::XrefBufferBytes, text.capacity());
-            }
-
-            // Split lines manually to handle CR, LF, and CRLF line endings.
-            // Standard .lines() only handles LF and CRLF, not standalone CR.
-            for (start, end) in line_ranges(&after_keyword) {
-                let line = &after_keyword[start..end];
-                // Trim NUL padding as well as whitespace: a padded file leaves the
-                // offset line looking like "189089\0\0\0..." and `str::trim` alone
-                // does not strip NULs, so the all-digits check below would fail.
-                let trimmed = line.trim_matches(|c: char| c.is_whitespace() || c == '\0');
-                if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
-                    return trimmed.parse::<u64>().map_err(|_| Error::InvalidXref);
-                }
-            }
-            // Keyword found but no offset after it - a wider window will not help.
-            return Err(Error::InvalidXref);
+            // ── pdf_manipulator patch: file-level scans run in bounded windows ──
+            return offset_after_keyword(&buf[pos + KEYWORD.len()..]);
+            // ── end pdf_manipulator patch ──
         }
 
         // Whole file already scanned: the keyword genuinely is not there.
         if read_size == file_size {
-            break;
+            // ── pdf_manipulator patch: file-level scans run in bounded windows ──
+            return Err(Error::InvalidXref);
+            // ── end pdf_manipulator patch ──
         }
     }
 
+    // ── pdf_manipulator patch: file-level scans run in bounded windows ──
+    // Further from the end than any window above: the file is searched from
+    // there back to its start, a step at a time, and never held whole. Each
+    // step reads the bytes a keyword needs that begins just before the last.
+    let overlap = KEYWORD.len() as u64 - 1;
+    let mut upto = file_size - SEARCH_STEP;
+    let mut buf = Vec::new();
+    while upto > 0 {
+        crate::cancel::poll()?;
+        let from = upto.saturating_sub(SEARCH_STEP);
+        reader.seek(SeekFrom::Start(from))?;
+        buf.clear();
+        reader
+            .by_ref()
+            .take(upto - from + overlap)
+            .read_to_end(&mut buf)?;
+        if let Some(pos) = memchr::memmem::rfind(&buf, KEYWORD) {
+            reader.seek(SeekFrom::Start(from + (pos + KEYWORD.len()) as u64))?;
+            buf.clear();
+            reader.take(SEARCH_STEP).read_to_end(&mut buf)?;
+            return offset_after_keyword(&buf);
+        }
+        upto = from;
+    }
+    // ── end pdf_manipulator patch ──
     Err(Error::InvalidXref)
 }
 
@@ -751,11 +793,9 @@ fn parse_traditional_xref<R: Read + Seek>(reader: &mut R, offset: u64) -> Result
         // §7.5.4: entry i is object `start_obj + i`. A subsection that runs
         // past the largest object number names objects no file can hold; its
         // entries wrapped round to object 0 and upwards.
-        if start_obj.checked_add(count).is_none() {
-            return Err(Error::InvalidPdf(format!(
-                "xref subsection {start_obj} {count} runs past the largest object number"
-            )));
-        }
+        // ── pdf_manipulator patch: more entries than are read is a limit ──
+        // The check adds in 64 bits: no sum wraps on its way to the limit.
+        // ── end pdf_manipulator patch ──
         check_object_range(start_obj, count, "xref subsection")?;
         // Room for the subsection's entries, at most one per line left: the
         // table is made at its size, not doubled up to it.
@@ -817,7 +857,13 @@ fn parse_traditional_xref<R: Read + Seek>(reader: &mut R, offset: u64) -> Result
 
         // Parse entries in this subsection
         let mut i = 0;
+        // ── pdf_manipulator patch: a cancel stops a scan of the file ──
+        let mut polls = crate::cancel::Stride::job();
+        // ── end pdf_manipulator patch ──
         while i < count && line_idx < lines.len() {
+            // ── pdf_manipulator patch: a cancel stops a scan of the file ──
+            polls.tick()?;
+            // ── end pdf_manipulator patch ──
             let trimmed = lines[line_idx].trim();
             // ── pdf_manipulator patch: one object number answers with one object ──
             xref.long_entries |= lines.is_long_entry(line_idx);
@@ -1003,7 +1049,9 @@ const OFFSET_UNKNOWN: u64 = 9_999_999_999;
 /// [`MAX_OBJECT_NUMBER`].
 fn check_object_range(start: u32, count: u32, what: &str) -> Result<()> {
     if count > 0 && u64::from(start) + u64::from(count) - 1 > u64::from(MAX_OBJECT_NUMBER) {
-        return Err(Error::InvalidPdf(format!(
+        // ── pdf_manipulator patch: more entries than are read is a limit ──
+        return Err(Error::ResourceLimit(format!(
+            // ── end pdf_manipulator patch ──
             "{what} {start} + {count} names objects past {MAX_OBJECT_NUMBER} (Annex C.2)"
         )));
     }
@@ -1312,7 +1360,13 @@ fn parse_xref_stream<R: Read + Seek>(reader: &mut R, offset: u64) -> Result<Cros
     let mut data_pos = 0;
 
     for (start_obj, count) in index_ranges {
+        // ── pdf_manipulator patch: a cancel stops a scan of the file ──
+        let mut polls = crate::cancel::Stride::job();
+        // ── end pdf_manipulator patch ──
         for i in 0..count {
+            // ── pdf_manipulator patch: a cancel stops a scan of the file ──
+            polls.tick()?;
+            // ── end pdf_manipulator patch ──
             if data_pos + entry_size > decoded_data.len() {
                 return Err(Error::InvalidPdf("truncated xref stream data".to_string()));
             }

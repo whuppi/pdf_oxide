@@ -58,6 +58,9 @@ fn xref_stream_trailers<R: Read + Seek>(
     let mut found = Vec::new();
     let mut parsed_up_to = None;
     for &m in xref_types {
+        // ── pdf_manipulator patch: a cancel stops a scan of the file ──
+        crate::cancel::poll()?;
+        // ── end pdf_manipulator patch ──
         // The object this dictionary belongs to: the last header before it.
         let at = headers.partition_point(|&(h, _)| h < m);
         let Some(&(start, end)) = at.checked_sub(1).and_then(|i| headers.get(i)) else {
@@ -258,7 +261,13 @@ pub fn reconstruct_xref<R: Read + Seek>(
     let (mut obj_resume, mut trailer_resume, mut xref_type_resume) = (0u64, 0u64, 0u64);
 
     let mut at = 0u64;
+    // ── pdf_manipulator patch: a cancel stops a scan of the file ──
+    let mut polls = crate::cancel::Stride::job();
+    // ── end pdf_manipulator patch ──
     while at < len {
+        // ── pdf_manipulator patch: a cancel stops a scan of the file ──
+        crate::cancel::poll()?;
+        // ── end pdf_manipulator patch ──
         let window = read_bytes_at(reader, at, SCAN_STEP + SCAN_OVERLAP)?;
         if window.is_empty() {
             break;
@@ -278,6 +287,9 @@ pub fn reconstruct_xref<R: Read + Seek>(
         // Pattern: one or more digits, whitespace, one or more digits, whitespace, "obj"
         let mut pos = resume_in(obj_resume);
         while let Some(capture) = RE_OBJ_PATTERN.captures_at(&window, pos) {
+            // ── pdf_manipulator patch: a cancel stops a scan of the file ──
+            polls.tick()?;
+            // ── end pdf_manipulator patch ──
             let Some(full_match) = capture.get(0) else {
                 break;
             };
@@ -484,6 +496,9 @@ fn find_trailer<R: Read + Seek>(
     let trailer_starts = found.trailer_starts;
     let mut candidates: Vec<(u64, Object)> = Vec::new();
     for (k, &trailer_start) in trailer_starts.iter().enumerate() {
+        // ── pdf_manipulator patch: a cancel stops a scan of the file ──
+        crate::cancel::poll()?;
+        // ── end pdf_manipulator patch ──
         log::debug!("Found trailer keyword at offset {}", trailer_start);
         let trailer_keyword_end = trailer_start + 7; // len("trailer")
         let end = trailer_starts.get(k + 1).copied().unwrap_or(found.len);
@@ -592,6 +607,9 @@ fn reconstruct_minimal_trailer<R: Read + Seek>(
     let obj_nums = xref.smallest_object_numbers(MAX_SCAN);
     let mut checked = 0usize;
     for obj_num in obj_nums {
+        // ── pdf_manipulator patch: a cancel stops a scan of the file ──
+        crate::cancel::poll()?;
+        // ── end pdf_manipulator patch ──
         if checked >= MAX_SCAN {
             break;
         }
@@ -726,6 +744,9 @@ fn synthesize_catalog_from_pages<R: Read + Seek>(
     let mut pages_any: Option<u32> = None;
     let mut page_objs: Vec<u32> = Vec::new();
     for obj_num in obj_nums {
+        // ── pdf_manipulator patch: a cancel stops a scan of the file ──
+        crate::cancel::poll()?;
+        // ── end pdf_manipulator patch ──
         let Some(entry) = xref.get(obj_num) else {
             continue;
         };
@@ -766,7 +787,12 @@ fn synthesize_catalog_from_pages<R: Read + Seek>(
     // including /Contents streams, which live UNCOMPRESSED in the rebuilt xref -
     // resolve normally.
     if page_objs.is_empty() {
-        if let Some(result) = recover_from_objstms(reader, xref, catalog_num) {
+        // ── pdf_manipulator patch: a cancel stops a scan of the file ──
+        let recovered = recover_from_objstms(reader, xref, catalog_num);
+        // The recovery answers a cancel with nothing found.
+        crate::cancel::poll()?;
+        if let Some(result) = recovered {
+            // ── end pdf_manipulator patch ──
             return Ok(result);
         }
         return Err(Error::InvalidPdf(
@@ -832,6 +858,12 @@ pub(crate) fn referenced_object_numbers_above<R: Read + Seek>(
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = vec![0u8; CHUNK];
     loop {
+        // ── pdf_manipulator patch: a cancel stops a scan of the file ──
+        // The caller polls after this and drops what was found so far.
+        if crate::cancel::poll().is_err() {
+            break;
+        }
+        // ── end pdf_manipulator patch ──
         let n = match reader.read(&mut chunk) {
             Ok(0) | Err(_) => break,
             Ok(n) => n,
@@ -920,6 +952,9 @@ fn recover_from_objstms<R: Read + Seek>(
     let mut containers: Vec<u32> = Vec::new();
     let mut extends: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
     for obj_num in xref.smallest_object_numbers(MAX_SCAN) {
+        // ── pdf_manipulator patch: a cancel stops a scan of the file ──
+        crate::cancel::poll().ok()?;
+        // ── end pdf_manipulator patch ──
         let Some(entry) = xref.get(obj_num) else {
             continue;
         };
@@ -973,6 +1008,9 @@ fn recover_from_objstms<R: Read + Seek>(
     }
     containers.sort_by_key(|num| (depth.get(num).copied().unwrap_or(0), *num));
     for obj_num in containers {
+        // ── pdf_manipulator patch: a cancel stops a scan of the file ──
+        crate::cancel::poll().ok()?;
+        // ── end pdf_manipulator patch ──
         let Some(entry) = xref.get(obj_num) else {
             continue;
         };
@@ -1272,3 +1310,9 @@ pub fn search_nearby_for_object<R: Read + Seek>(
 #[cfg(test)]
 #[path = "_tests/xref_reconstruction__tests.rs"]
 mod tests;
+
+// ── pdf_manipulator patch: a cancel stops a scan of the file ──
+#[cfg(test)]
+#[path = "_tests/xref_reconstruction__open_tests.rs"]
+mod open_tests;
+// ── end pdf_manipulator patch ──

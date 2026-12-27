@@ -4116,6 +4116,13 @@ impl PdfDocument {
                 }
             },
             Err(e) => {
+                // ── pdf_manipulator patch: a source that fails is not a damaged table ──
+                // Reading it again would fail again, or ignore a cancel, which
+                // a reader reports the same way. An end of the bytes is damage.
+                if matches!(&e, Error::Io(io) if io.kind() != std::io::ErrorKind::UnexpectedEof) {
+                    return Err(e);
+                }
+                // ── end pdf_manipulator patch ──
                 log::warn!("Regular xref parsing failed: {}, attempting reconstruction", e);
 
                 // Fall back to xref reconstruction
@@ -4127,6 +4134,9 @@ impl PdfDocument {
                         (reconstructed_xref, reconstructed_trailer)
                     },
                     Err(recon_err) => {
+                        // ── pdf_manipulator patch: a cancel stops a scan of the file ──
+                        crate::cancel::poll()?;
+                        // ── end pdf_manipulator patch ──
                         log::error!("XRef reconstruction also failed: {}", recon_err);
                         return Err(e); // Return original error
                     },
@@ -4190,7 +4200,12 @@ impl PdfDocument {
                     synthetic_objects = syn;
                     (x, t)
                 },
-                Err(_) => (xref, trailer), // Use original if reconstruction also fails
+                // ── pdf_manipulator patch: a cancel stops a scan of the file ──
+                Err(_) => {
+                    crate::cancel::poll()?;
+                    (xref, trailer) // Use original if reconstruction also fails
+                },
+                // ── end pdf_manipulator patch ──
             }
         } else {
             (xref, trailer)
@@ -7104,9 +7119,15 @@ impl PdfDocument {
             SCAN_WINDOW_OVERLAP,
             |base, window, from, to| {
                 scan_object_headers(window, from, to, base, &mut offsets);
-                true
+                // ── pdf_manipulator patch: a cancel stops a scan of the file ──
+                crate::cancel::poll().is_ok()
+                // ── end pdf_manipulator patch ──
             },
         )?;
+        // ── pdf_manipulator patch: a cancel stops a scan of the file ──
+        // A map cut short is not kept: it would answer for the whole file.
+        crate::cancel::poll()?;
+        // ── end pdf_manipulator patch ──
 
         log::info!("File scan found {} objects", offsets.len());
 
@@ -7185,10 +7206,15 @@ impl PdfDocument {
             SCAN_WINDOW_OVERLAP,
             |base, window, from, to| {
                 find_objstm_candidates(window, from, to, base, &mut candidates);
-                true
+                // ── pdf_manipulator patch: a cancel stops a scan of the file ──
+                crate::cancel::poll().is_ok()
+                // ── end pdf_manipulator patch ──
             },
         );
-        if scanned.is_err() {
+        // ── pdf_manipulator patch: a cancel stops a scan of the file ──
+        // Cancelled, the sweep is not done: a later load runs it.
+        if scanned.is_err() || crate::cancel::poll().is_err() {
+            // ── end pdf_manipulator patch ──
             return;
         }
 
@@ -7200,6 +7226,11 @@ impl PdfDocument {
         candidates.sort_unstable_by_key(|&(_, at)| std::cmp::Reverse(at));
         // ── end pdf_manipulator patch ──
         for (stream_obj_num, offset) in &candidates {
+            // ── pdf_manipulator patch: a cancel stops a scan of the file ──
+            if crate::cancel::poll().is_err() {
+                return;
+            }
+            // ── end pdf_manipulator patch ──
             // ── pdf_manipulator patch: one object number answers with one object ──
             // A stream whose number the table names as live is the one that
             // stands where the table says: another is an earlier revision of
@@ -7332,6 +7363,7 @@ impl PdfDocument {
     // ── pdf_manipulator patch: a limit met inside an object fails its load ──
     fn copy_in_object_stream(&self, id: u32) -> Result<Option<Object>> {
         self.recover_from_object_streams();
+        crate::cancel::poll()?;
         let at = self.objstm_copies.lock_or_recover().get(&id).copied();
         let Some((stream, offset)) = at else {
             return Ok(None);
@@ -7542,6 +7574,10 @@ impl PdfDocument {
                         // objects as `/Root` (§7.5.8.2). The same sweep as for
                         // a free entry below, which also decrypts (§7.5.7).
                         self.recover_from_object_streams();
+                        // ── pdf_manipulator patch: a cancel stops a scan of the file ──
+                        // What a cancelled sweep did not reach is not null.
+                        crate::cancel::poll()?;
+                        // ── end pdf_manipulator patch ──
                         if let Some(obj) =
                             self.object_cache.lock_or_recover().get(&obj_ref).cloned()
                         {
@@ -7639,6 +7675,9 @@ impl PdfDocument {
             // mis-flag every compressed object's xref slot as free, so
             // sweep the object streams once and recheck the cache.
             self.recover_from_object_streams();
+            // ── pdf_manipulator patch: a cancel stops a scan of the file ──
+            crate::cancel::poll()?;
+            // ── end pdf_manipulator patch ──
             if let Some(obj) = self.object_cache.lock_or_recover().get(&obj_ref).cloned() {
                 if !matches!(*obj, Object::Null) {
                     log::debug!("Object {} recovered from object-stream sweep", obj_ref.id);
@@ -8903,6 +8942,10 @@ impl PdfDocument {
                         return Ok(std::sync::Arc::new(found));
                     }
                 }
+                // ── pdf_manipulator patch: a cancel stops a scan of the file ──
+                // The searches above answer a cancel with nothing found.
+                crate::cancel::poll()?;
+                // ── end pdf_manipulator patch ──
                 log::warn!(
                     "Object {} at offset {} is corrupted ({}), using Null placeholder. \
                      This may result in missing content from the PDF.",
@@ -9434,10 +9477,14 @@ impl PdfDocument {
                         each_object_header(window, from, to, base, |num, at| {
                             found.entry(num).or_default().push(at);
                         });
-                        true
+                        // ── pdf_manipulator patch: a cancel stops a scan of the file ──
+                        crate::cancel::poll().is_ok()
+                        // ── end pdf_manipulator patch ──
                     },
                 );
-                if scanned.is_err() {
+                // ── pdf_manipulator patch: a cancel stops a scan of the file ──
+                if scanned.is_err() || crate::cancel::poll().is_err() {
+                    // ── end pdf_manipulator patch ──
                     return None;
                 }
                 *all = Some(found);
@@ -12081,7 +12128,11 @@ impl PdfDocument {
     /// Get a page by scanning all objects in the PDF (fallback for broken page trees)
     /// This method is used when the standard page tree traversal fails due to malformed structure.
     fn get_page_by_scanning(&self, target_index: usize) -> Result<Object> {
-        self.pages_by_scanning(Some(target_index.saturating_add(1)))
+        // ── pdf_manipulator patch: a cancel stops a scan of the file ──
+        let found = self.pages_by_scanning(Some(target_index.saturating_add(1)));
+        crate::cancel::poll()?;
+        found
+            // ── end pdf_manipulator patch ──
             .into_iter()
             .nth(target_index)
             .map(|(_, page)| page)

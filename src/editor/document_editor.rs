@@ -9219,6 +9219,9 @@ impl DocumentEditor {
             None => self.collect_saved_ids(),
         };
         let mut all_source_ids = self.source.save_object_ids();
+        // ── pdf_manipulator patch: a cancel stops a scan of the file ──
+        crate::cancel::poll()?;
+        // ── end pdf_manipulator patch ──
         let listed: HashSet<u32> = all_source_ids.iter().copied().collect();
         let mut extra: Vec<u32> = referenced
             .into_iter()
