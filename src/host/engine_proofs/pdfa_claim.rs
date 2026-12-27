@@ -38,6 +38,14 @@ fn document(fonts: &[&str]) -> Vec<u8> {
 #[test]
 fn a_translucent_mark_is_refused_or_reported_at_level_a1() {
     let _lane = crate::host::engine_state::EngineState::new();
+    // Without rendering there are no bundled faces: the app gives Helvetica.
+    #[cfg(not(feature = "rendering"))]
+    {
+        use crate::host::font_env::{self, FontEnv, FontSet, StandardFaces};
+        let face = crate::host::font_embed::standard_text_face("Helvetica").expect("a face");
+        let set = FontSet { regular: Some(face.into()), ..FontSet::default() };
+        font_env::install(FontEnv::new(StandardFaces::None, vec![("Helvetica".to_string(), set)], Vec::new()));
+    }
     let file = document(&["<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]);
     let mark = |editor: &mut crate::editor::DocumentEditor| {
         crate::host::dispatch::edit_watermark(
