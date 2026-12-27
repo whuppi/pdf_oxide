@@ -250,7 +250,7 @@ pub fn page_info(
         cancel.check()?;
         let page_ref = *page_refs
             .get(i)
-            .ok_or_else(|| Error::InvalidPdf(format!("Page {i} not found in tree")))?;
+            .ok_or_else(|| doc.unreached_page(i, Error::InvalidPdf(format!("Page {i} not found in tree"))))?;
         let facts = doc.page_facts(page_ref)?;
         let [x0, y0, x1, y1] = facts.media_box.unwrap_or([0.0, 0.0, 612.0, 792.0]);
         out.push(PageInfo {

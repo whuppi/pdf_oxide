@@ -2183,7 +2183,9 @@ impl DocumentEditor {
         let saved_order = std::mem::replace(&mut self.page_order, selected);
         let saved_is_modified = self.edit.is_modified();
         self.edit.record_edit();
+        let was_extracting = self.edit.set_extracting(true);
         let result = f(self);
+        self.edit.set_extracting(was_extracting);
         self.page_order = saved_order;
         self.edit.restore(saved_is_modified);
         Ok(result)
@@ -2702,6 +2704,8 @@ impl DocumentEditor {
         source_doc: PdfDocument,
         cancel: &crate::cancel::CancelCheck,
     ) -> Result<usize> {
+        // A page that does not parse is never left out.
+        source_doc.refuse_a_lost_page(cancel)?;
         let source_page_count = source_doc.page_count()?;
         let pages: Vec<usize> = (0..source_page_count).collect();
         self.merge_pages_from_document_cancellable(source_doc, &pages, cancel)
@@ -2738,11 +2742,11 @@ impl DocumentEditor {
         for &page in pages {
             cancel.check()?;
             if page >= page_refs.len() {
-                return Err(Error::InvalidPdf(format!(
+                return Err(source_doc.unreached_page(page, Error::InvalidPdf(format!(
                     "Page index {} out of range (source has {} pages)",
                     page,
                     page_refs.len()
-                )));
+                ))));
             }
         }
         if pages.is_empty() {
@@ -3387,12 +3391,17 @@ impl DocumentEditor {
             self.modified_objects.iter().map(|(&id, o)| (id, o.clone())).collect();
         if !self.modified_page_props.is_empty() {
             let refs = self.source.all_page_refs_cancellable(cancel)?;
+            // An edit of every page is one of the page that does not parse too,
+            // though the file does not count it.
+            if self.original_page_count > 1 && self.modified_page_props.len() >= self.original_page_count {
+                self.source.refuse_a_lost_page(cancel)?;
+            }
             let mut props: Vec<_> = self.modified_page_props.iter().collect();
             props.sort_by_key(|(i, _)| **i);
             for (&index, p) in props {
                 cancel.check()?;
                 let r = *refs.get(index).ok_or_else(|| {
-                    Error::InvalidPdf(format!("page {index} is not in the source"))
+                    self.source.unreached_page(index, Error::InvalidPdf(format!("page {index} is not in the source")))
                 })?;
                 let base = match objects.get(&r.id) {
                     Some(o) => o.clone(),
@@ -5838,6 +5847,25 @@ impl DocumentEditor {
     }
     // ── end pdf_manipulator patch ──
 
+    // ── pdf_manipulator patch: a page that does not parse is never left out ──
+    /// `Err` when the save would leave out a page that does not parse without a
+    /// word. A number past the pages that read is that page's: a save without
+    /// that number leaves it out because the caller did. A page the file does
+    /// not count has no number, so only taking pages out by number passes it.
+    fn refuse_to_leave_a_page_out(&self, cancel: &crate::cancel::CancelCheck) -> Result<()> {
+        let Some(lost) = self.source.lost_page(cancel)? else {
+            return Ok(());
+        };
+        let reached = self.source.all_page_refs_cancellable(cancel)?.len();
+        let named = self.page_order.iter().any(|slot| matches!(slot.key(), PageKey::Source(page) if page >= reached));
+        let uncounted = self.original_page_count <= reached;
+        if named || (uncounted && !self.edit.is_extracting()) {
+            return Err(lost);
+        }
+        Ok(())
+    }
+    // ── end pdf_manipulator patch ──
+
     /// Write a full rewrite of the PDF to a generic writer.
     // ── pdf_manipulator patch: pub(crate) + PositionedWrite output ──
     // Visibility (pub(crate) for dispatch) AND the output type: the
@@ -5851,6 +5879,9 @@ impl DocumentEditor {
         options: &SaveOptions,
         cancel: &crate::cancel::CancelCheck,
     ) -> Result<()> {
+        // ── pdf_manipulator patch: a page that does not parse is never left out ──
+        self.refuse_to_leave_a_page_out(cancel)?;
+        // ── end pdf_manipulator patch ──
         // ── pdf_manipulator patch: the ids a save allocates are the save's own ──
         // A second save of the same editor must write the bytes the first
         // did, so the editor's next id is what it was before the save, whether
@@ -9597,7 +9628,8 @@ impl DocumentEditor {
         // Get from original document
         let page_refs = self.get_page_refs()?;
         if source_index >= page_refs.len() {
-            return Err(Error::InvalidPdf(format!("Page index {} out of range", index)));
+            let unknown = Error::InvalidPdf(format!("Page index {} out of range", index));
+            return Err(self.source.unreached_page(source_index, unknown));
         }
 
         let page_ref = page_refs[source_index];
@@ -9723,7 +9755,8 @@ impl DocumentEditor {
         // Get from original document
         let page_refs = self.get_page_refs()?;
         if source_index >= page_refs.len() {
-            return Err(Error::InvalidPdf(format!("Page index {} out of range", index)));
+            let unknown = Error::InvalidPdf(format!("Page index {} out of range", index));
+            return Err(self.source.unreached_page(source_index, unknown));
         }
 
         let page_ref = page_refs[source_index];
@@ -14293,11 +14326,11 @@ impl EditableDocument for DocumentEditor {
         let page_refs = self.get_page_refs()?;
 
         if source_page >= page_refs.len() {
-            return Err(Error::InvalidPdf(format!(
+            return Err(self.source.unreached_page(source_page, Error::InvalidPdf(format!(
                 "Page index {} out of range (document has {} pages)",
                 index,
                 page_refs.len()
-            )));
+            ))));
         }
 
         let page_ref = page_refs[source_page];
