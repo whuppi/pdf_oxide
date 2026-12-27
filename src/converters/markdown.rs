@@ -245,6 +245,9 @@ impl MarkdownConverter {
             let detector_config = options.table_detection_config.clone().unwrap_or_default();
             let table_detector = SpatialTableDetector::with_config(detector_config);
             let tables = table_detector.detect_tables(spans);
+            // ── pdf_manipulator patch: a cancelled detection is no list of tables ──
+            crate::cancel::poll()?;
+            // ── end pdf_manipulator patch ──
 
             if !tables.is_empty() {
                 log::debug!("Detected {} table(s) from {} spans", tables.len(), spans.len());

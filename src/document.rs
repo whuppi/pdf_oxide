@@ -23925,8 +23925,13 @@ impl PdfDocument {
                 }
             };
 
-            let text_candidates =
-                detect_tables_from_spans_column_aware(fallback_spans, &relaxed_config);
+            // ── pdf_manipulator patch: a cancel ends the text pass ──
+            let text_candidates = {
+                let _job = crate::cancel::enter(cancel);
+                detect_tables_from_spans_column_aware(fallback_spans, &relaxed_config)
+            };
+            cancel.check()?;
+            // ── end pdf_manipulator patch ──
             let pre_filter = text_candidates.len();
             let text_tables: Vec<_> = text_candidates
                 .into_iter()

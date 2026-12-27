@@ -162,3 +162,42 @@ pub fn build_image_page(
     builder.end_page();
     dispatch::builder_save_to_writer(builder.compress_streams(true), writer)
 }
+// ── pdf_manipulator patch: the fuel wall's case for table detection ──
+/// Detects the tables of a lattice of `tables` ruled 3 x 3 tables, a number in
+/// every cell, between two calls of `mark`, so that only the detection is
+/// counted. Gives the number of tables found.
+pub fn table_lattice_detect(tables: usize, cancel: &CancelCheck, mark: fn()) -> usize {
+    use crate::elements::PathContent;
+    use crate::geometry::Rect;
+    use crate::host::ruling_grid::RulingGrid;
+    use crate::layout::TextSpan;
+    use crate::structure::spatial_table_detector::{detect_tables, TableDetectionConfig};
+
+    let per_row = 300usize;
+    let bounds = Rect::new(0.0, 0.0, 120.0 * per_row as f32, 120.0 * (tables / per_row + 1) as f32);
+    let mut grid = RulingGrid::new(bounds);
+    let mut spans = Vec::with_capacity(tables * 9);
+    for n in 0..tables {
+        let (x, y) = ((n % per_row) as f32 * 120.0 + 10.0, (n / per_row) as f32 * 120.0 + 10.0);
+        for i in 0..=3 {
+            let d = i as f32 * 30.0;
+            grid.add(&PathContent::line(x, y + d, x + 90.0, y + d));
+            grid.add(&PathContent::line(x + d, y, x + d, y + 90.0));
+        }
+        for r in 0..3 {
+            for c in 0..3 {
+                spans.push(TextSpan {
+                    text: "w".to_string(),
+                    bbox: Rect::new(x + c as f32 * 30.0 + 8.0, y + r as f32 * 30.0 + 10.0, 6.0, 8.0),
+                    font_size: 8.0,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    mark();
+    let found = detect_tables(&spans, &grid, &TableDetectionConfig::default(), cancel).unwrap();
+    mark();
+    found.len()
+}
+// ── end pdf_manipulator patch ──

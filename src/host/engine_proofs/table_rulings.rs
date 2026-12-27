@@ -622,38 +622,116 @@ fn a_cancel_set_before_detection_ends_it_at_once() {
     );
 }
 
-/// No Dart battery sees it, as above. A cancel lands a quarter of the way
-/// into a run, and the run must end soon after: the work between that poll
-/// and the next, read as the difference of two runs cancelled one poll apart,
-/// is one cluster, never a large share of the run.
+/// No Dart battery sees it, as above. The gaps between polls are judged by the
+/// fuel wall, which counts them; here is what can be said exactly. A cancel
+/// landing at a given poll, in the ruling part or in the text pass, lets no
+/// loop go on: only the checks on the way out poll again, and the cancel comes
+/// back.
 #[test]
-fn a_cancel_in_the_middle_of_detection_ends_it_within_a_cluster() {
+fn a_cancel_at_a_given_poll_ends_the_ruling_part_and_the_text_pass() {
     use crate::cancel::CancelCheck;
+    use crate::structure::spatial_table_detector::detect_tables_from_spans_column_aware;
     let (grid, spans) = lattice(CANCEL_TABLES);
     let config = TableDetectionConfig::default();
-    let run = |check: &CancelCheck| {
-        let started = thread_cpu_secs();
-        let result = detect_tables(&spans, &grid, &config, check);
-        (result, thread_cpu_secs() - started)
-    };
 
+    // The text pass alone polls, so a cancel can land inside it.
     let counting = CancelCheck::tripping_at(usize::MAX);
-    let (found, full) = run(&counting);
-    assert_eq!(found.unwrap().len(), CANCEL_TABLES);
-    let quarter = counting.polls() / 4;
-    assert!(quarter > 0, "the detection polls for a cancel");
-
-    let (at, ended) = run(&CancelCheck::tripping_at(quarter));
-    let (next, ended_next) = run(&CancelCheck::tripping_at(quarter + 1));
-    assert!(at.is_err() && next.is_err(), "the run finished before the cancel landed: raise the lattice");
-    let cluster = ended_next - ended;
-    eprintln!("cancel a quarter in: ended after {ended:.4} s, one cluster is {cluster:.4} s, a whole run is {full:.4} s");
-    // A difference of two readings is off by up to two ticks.
-    let tick = resolution_secs();
+    {
+        let _job = crate::cancel::enter(&counting);
+        detect_tables_from_spans_column_aware(&spans, &config);
+    }
+    let text = counting.polls();
+    assert!(text > 100, "the text pass polls {text} times");
+    let check = CancelCheck::tripping_at(text / 2);
+    {
+        let _job = crate::cancel::enter(&check);
+        detect_tables_from_spans_column_aware(&spans, &config);
+    }
     assert!(
-        cluster < 0.25_f64.min(full * 0.1) + 2.0 * tick,
-        "the work between two polls is {cluster:.4} s, a whole run is {full:.4} s (a clock tick is {tick:.4} s)"
+        check.polls() <= text / 2 + AFTER_A_CANCEL,
+        "{} polls after {}",
+        check.polls(),
+        text / 2
     );
+
+    // The whole detection: an early poll is in the ruling part, one near the
+    // end is in the text pass, which comes last.
+    let counting = CancelCheck::tripping_at(usize::MAX);
+    detect_tables(&spans, &grid, &config, &counting).unwrap();
+    let whole = counting.polls();
+    for trip in [whole / 8, whole - text / 4] {
+        let check = CancelCheck::tripping_at(trip);
+        let message = detect_tables(&spans, &grid, &config, &check)
+            .expect_err("cancelled")
+            .to_string();
+        assert!(message.contains("cancelled"), "{message}");
+        assert!(check.polls() <= trip + AFTER_A_CANCEL, "{} polls after {trip}", check.polls());
+    }
+}
+
+/// The polls a cancelled detection may still make: one by each caller on the
+/// way out.
+const AFTER_A_CANCEL: usize = 4;
+
+/// A page of 3,000 words at 3,000 places, so that the table pass over the text
+/// searches long lists of columns, and no ruling.
+fn scattered_words() -> Vec<u8> {
+    let mut content = String::new();
+    for r in 0..50 {
+        for c in 0..60 {
+            content.push_str(&format!(
+                "BT /F1 6 Tf {} {} Td ({r}{c}.5) Tj ET\n",
+                40 + c * 40 + r % 7 * 5,
+                60 + r * 12
+            ));
+        }
+    }
+    page_with(&content, 2600)
+}
+
+/// No Dart battery sees it: a battery cannot land a cancel inside one pass of
+/// one call. A detection cancelled in its text pass leaves nothing behind: the
+/// same document asked again gives what a fresh one gives.
+#[test]
+fn a_detection_cancelled_in_its_text_pass_leaves_no_trace() {
+    use crate::cancel::CancelCheck;
+    let config = TableDetectionConfig::default();
+    let shape = |tables: &[crate::structure::Table]| {
+        tables
+            .iter()
+            .map(|t| (t.rows.len(), t.col_count, format!("{:?}", t.bbox)))
+            .collect::<Vec<_>>()
+    };
+    let fresh = PdfDocument::from_bytes(scattered_words()).unwrap();
+    let counting = CancelCheck::tripping_at(usize::MAX);
+    let expected = fresh
+        .extract_tables_with_config_cancellable(0, config.clone(), &counting)
+        .unwrap();
+    let whole = counting.polls();
+
+    // The text pass comes last, and these words make it poll more than the
+    // cancel's distance from the end: the cancel lands inside it.
+    let words = fresh.extract_spans(0).unwrap();
+    let in_text = CancelCheck::tripping_at(usize::MAX);
+    {
+        let _job = crate::cancel::enter(&in_text);
+        crate::structure::spatial_table_detector::detect_tables_from_spans_column_aware(
+            &words, &config,
+        );
+    }
+    assert!(in_text.polls() > 20, "the text pass polls {} times", in_text.polls());
+
+    let doc = PdfDocument::from_bytes(scattered_words()).unwrap();
+    let check = CancelCheck::tripping_at(whole - 20);
+    let message = doc
+        .extract_tables_with_config_cancellable(0, config.clone(), &check)
+        .expect_err("cancelled")
+        .to_string();
+    assert!(message.contains("cancelled"), "{message}");
+    let again = doc
+        .extract_tables_with_config_cancellable(0, config, &CancelCheck::none())
+        .unwrap();
+    assert_eq!(shape(&again), shape(&expected));
 }
 
 /// No Dart battery sees it: the host calls these entry points and a battery

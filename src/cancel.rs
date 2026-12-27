@@ -167,10 +167,20 @@ impl<'a> Stride<'a> {
 
     /// Counts one iteration; every [`STRIDE`]th one checks for a cancel.
     pub(crate) fn tick(&mut self) -> Result<()> {
-        self.count = self.count.wrapping_add(1);
-        if self.count % STRIDE != 0 {
+        self.tick_by(1)
+    }
+
+    // ── pdf_manipulator patch: a search counted as a whole ──
+    /// Counts `iterations` at once, and checks for a cancel when they pass a
+    /// multiple of [`STRIDE`]: for a loop that knows how long its inner search
+    /// is, where a tick in every step of it would cost more than the step.
+    pub(crate) fn tick_by(&mut self, iterations: usize) -> Result<()> {
+        let passed = self.count / STRIDE;
+        self.count = self.count.wrapping_add(iterations as u32);
+        if self.count / STRIDE == passed {
             return Ok(());
         }
+        // ── end pdf_manipulator patch ──
         match self.cancel {
             Some(cancel) => cancel.check(),
             None => poll(),

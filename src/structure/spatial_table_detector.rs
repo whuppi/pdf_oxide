@@ -749,6 +749,11 @@ pub fn detect_tables_from_spans_column_aware(
             continue;
         }
         let mut tables = detect_tables_from_spans(&col_spans, config);
+        // ── pdf_manipulator patch: a cancelled column ends the pass ──
+        if crate::cancel::poll().is_err() {
+            return Vec::new();
+        }
+        // ── end pdf_manipulator patch ──
         all_tables.append(&mut tables);
     }
 
@@ -1353,8 +1358,19 @@ fn detect_text_edge_columns(
     }
 
     let mut x_clusters: Vec<XCluster> = Vec::new();
+    // ── pdf_manipulator patch: a cancel ends the two searches below ──
+    // Each word searches every cluster and then every column, so a page of
+    // many distinct X positions spends its time here. A cancelled pass gives
+    // no columns, and the caller that reads the cancel gives no tables.
+    let mut polls = crate::cancel::Stride::job();
+    // ── end pdf_manipulator patch ──
     for &(x, rid) in &edge_obs {
         let mut found = false;
+        // ── pdf_manipulator patch: the search of the clusters is counted ──
+        if polls.tick_by(x_clusters.len()).is_err() {
+            return Vec::new();
+        }
+        // ── end pdf_manipulator patch ──
         for cl in &mut x_clusters {
             if (x - cl.x_center).abs() < snap_tolerance {
                 let n = cl.count as f32;
@@ -1418,6 +1434,11 @@ fn detect_text_edge_columns(
 
     for (idx, span) in spans.iter().enumerate() {
         let sx = span.bbox.left();
+        // ── pdf_manipulator patch: the search of the columns is counted ──
+        if polls.tick_by(columns.len()).is_err() {
+            return Vec::new();
+        }
+        // ── end pdf_manipulator patch ──
         let best = columns
             .iter()
             .enumerate()
@@ -4248,10 +4269,15 @@ pub(crate) fn detect_tables(
         return Ok(Vec::new());
         // ── end pdf_manipulator patch ──
     }
+    // ── pdf_manipulator patch: the text passes below poll the job's check ──
+    let _job = crate::cancel::enter(cancel);
+    // ── end pdf_manipulator patch ──
     match (config.horizontal_strategy, config.vertical_strategy) {
         (TableStrategy::Text, TableStrategy::Text) => {
             // ── pdf_manipulator patch: the result carries the cancelled error ──
-            return Ok(detect_tables_from_spans_column_aware(spans, config));
+            let tables = detect_tables_from_spans_column_aware(spans, config);
+            cancel.check()?;
+            return Ok(tables);
             // ── end pdf_manipulator patch ──
         },
         (TableStrategy::Lines, TableStrategy::Lines) => {
@@ -4437,6 +4463,8 @@ pub(crate) fn detect_tables(
         }
     }
     // ── pdf_manipulator patch: the result carries the cancelled error ──
+    // A cancelled text pass above gave a short list: never an answer.
+    cancel.check()?;
     Ok(final_tables)
     // ── end pdf_manipulator patch ──
 }
