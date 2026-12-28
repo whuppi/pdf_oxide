@@ -3619,10 +3619,39 @@ impl<'doc> TextExtractor<'doc> {
         }
         let font = self.document?.deferred_font(name, font_ref)?;
         self.deferred_base_fonts.lock_or_recover().insert(font_ref, font.base_font.clone());
-        if !self.page_fonts.keep(font_ref, &font) {
-            self.small_fonts.lock_or_recover().put(font_ref, Arc::clone(&font));
+        if self.page_fonts.keep(font_ref, &font) {
+            return Some(font);
         }
+        let font = self.with_a_map_of_the_page(font);
+        self.small_fonts.lock_or_recover().put(font_ref, Arc::clone(&font));
         Some(font)
+    }
+
+    /// `font`, read when its text is shown, with the map a font of its family that
+    /// was read with the page lends it: what [`Self::share_truetype_cmaps`] does
+    /// for the fonts read together. A lending font that is itself unread stays so.
+    fn with_a_map_of_the_page(&self, font: Arc<FontInfo>) -> Arc<FontInfo> {
+        if !Self::may_borrow_a_map(&font) {
+            return font;
+        }
+        // No resource has this name: a null character ends none.
+        let late = "\0".to_string();
+        let mut fonts = self.fonts.clone();
+        fonts.insert(late.clone(), Arc::clone(&font));
+        Self::share_maps_among(&mut fonts);
+        fonts.remove(&late).unwrap_or(font)
+    }
+
+    /// Whether `font` is one that reads its codes through another font's map: a
+    /// composite font of identity codes without a map of its own.
+    fn may_borrow_a_map(font: &FontInfo) -> bool {
+        font.subtype == "Type0"
+            && match &font.encoding {
+                crate::fonts::Encoding::Identity => true,
+                crate::fonts::Encoding::Standard(name) => name.contains("Identity"),
+                _ => false,
+            }
+            && font.truetype_cmap().is_none()
     }
 
     /// The `/BaseFont` of the font the resource `name` names, read without
@@ -3681,6 +3710,12 @@ impl<'doc> TextExtractor<'doc> {
     /// When a CIDFontType2 Identity-H font has no truetype_cmap, borrow from
     /// another font on the same page with the same base font name (ignoring subset prefix).
     pub fn share_truetype_cmaps(&mut self) {
+        // ── pdf_manipulator patch: a font read late borrows a map too ──
+        Self::share_maps_among(&mut self.fonts);
+    }
+
+    fn share_maps_among(fonts: &mut HashMap<String, Arc<FontInfo>>) {
+        // ── end pdf_manipulator patch ──
         // Strip subset prefix (e.g., "QQPMQK+Impact" → "Impact")
         fn strip_subset(name: &str) -> &str {
             if name.len() > 7
@@ -3702,7 +3737,7 @@ impl<'doc> TextExtractor<'doc> {
             String,
             (crate::fonts::truetype_cmap::TrueTypeCMap, String),
         > = std::collections::HashMap::new();
-        for font in self.fonts.values() {
+        for font in fonts.values() {
             if let Some(cmap) = font.truetype_cmap() {
                 let stripped = strip_subset(&font.base_font).to_string();
                 let dominated =
@@ -3726,7 +3761,7 @@ impl<'doc> TextExtractor<'doc> {
         }
 
         // Second pass: find CIDFontType2 Identity-H fonts without truetype_cmap
-        for font_arc in self.fonts.values_mut() {
+        for font_arc in fonts.values_mut() {
             if font_arc.truetype_cmap().is_some() {
                 continue;
             }

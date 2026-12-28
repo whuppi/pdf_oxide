@@ -51,9 +51,13 @@ fn small_face(shift: u16) -> Vec<u8> {
 /// false the page's resources leave the simple font out. `width` tells the fonts
 /// of one case from those of another: every document shares equal fonts.
 fn page(lends: bool, width: u32, shown: &str) -> Vec<u8> {
-    let face = small_face(SHIFT);
     let codes: String = shown.chars().map(|c| format!("{:04X}", c as u16 - SHIFT)).collect();
     let content = format!("BT /F1 24 Tf 40 100 Td (201) Tj /F2 24 Tf <{codes}> Tj ET");
+    page_with(lends, width, &content, &small_face(SHIFT))
+}
+
+/// [`page`] with the content and the lending font's program given.
+fn page_with(lends: bool, width: u32, content: &str, face: &[u8]) -> Vec<u8> {
     let lender = if lends { "/F1 5 0 R " } else { "" };
     let descriptor = |id: u32, program: &str| {
         format!("{id} 0 obj\n<< /Type /FontDescriptor /FontName /LentFace /Flags 32 /FontBBox [-1021 -463 1793 1232] /ItalicAngle 0 /Ascent 928 /Descent -236 /CapHeight 729 /StemV 80 {program}>>\nendobj\n").into_bytes()
@@ -68,7 +72,7 @@ fn page(lends: bool, width: u32, shown: &str) -> Vec<u8> {
         b"7 0 obj\n<< /Type /Font /Subtype /Type0 /BaseFont /LentFace /Encoding /Identity-H /DescendantFonts [8 0 R] >>\nendobj\n".to_vec(),
         format!("8 0 obj\n<< /Type /Font /Subtype /CIDFontType2 /BaseFont /LentFace /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW {width} /FontDescriptor 9 0 R >>\nendobj\n").into_bytes(),
         descriptor(9, ""),
-        stream_object(10, &format!("/Length1 {}", face.len()), &face),
+        stream_object(10, &format!("/Length1 {}", face.len()), face),
     ])
 }
 
@@ -141,6 +145,26 @@ fn every_character_of_a_page_reads_after_it_was_drawn() {
     let text: String = without.extract_text(0).expect("reads").chars().filter(|c| !c.is_whitespace()).collect();
     let by_number: String = shown.chars().map(|c| char::from(c as u8 - SHIFT as u8)).filter(|c| !c.is_whitespace() && !c.is_control()).collect();
     assert_eq!(text, format!("201{by_number}"), "not another document's characters");
+}
+
+/// Past a size, the fonts of a page are read when their text is shown. Such a
+/// font borrows a map of a font read with the page as well, whatever was read
+/// before.
+#[test]
+fn a_font_read_when_its_text_is_shown_borrows_a_map() {
+    let _lane = EngineState::new();
+    // The whole face, more than the page's fonts may take together: its glyph of
+    // `7` is the one the small face gives by a shift of 29.
+    let large = |width: u32| {
+        let text = "BT /F1 24 Tf 40 100 Td (201) Tj /F2 24 Tf <001A> Tj ET";
+        assert_eq!(ttf_parser::Face::parse(FACE, 0).expect("a face").glyph_index('7').expect("a glyph").0, 0x1A);
+        assert!(FACE.len() > crate::host::font_budget::PAGE_FONT_BYTES);
+        page_with(true, width, text, FACE)
+    };
+    assert!(seven(&open(large(520))), "read alone");
+    let doc = open(large(521));
+    draw(&doc);
+    assert!(seven(&doc), "read after it was drawn");
 }
 
 /// Both documents are open and read at the same time, on two threads that share
