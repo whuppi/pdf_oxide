@@ -650,8 +650,9 @@ pub struct PdfDocument {
     /// re-load and re-hash each font's `/Widths` on every page.
     font_id_hash_cache: Mutex<HashMap<ObjectRef, Option<crate::fonts::global_cache::FontDigest>>>,
     // ── pdf_manipulator patch: backport of upstream 0.3.81: a font's identity is its whole content ──
-    /// The digest of each stream a font's identity took in, by its object: a
-    /// program that many fonts share is read for them once.
+    /// The digest of each large stream a font's identity took in, by its object: a
+    /// program that many fonts share is read for them once. A small one, such as a
+    /// font's own `/ToUnicode`, is read again and leaves nothing here.
     font_stream_digests: Mutex<HashMap<ObjectRef, [u8; 32]>>,
     // ── end pdf_manipulator patch ──
     /// Cached structure tree (None = not yet checked, Some(None) = untagged, Some(Some) = tagged).
@@ -22716,6 +22717,9 @@ impl PdfDocument {
     }
 
     // ── pdf_manipulator patch: backport of upstream 0.3.81: a font's identity is its whole content ──
+    /// The longest stream whose digest is not remembered.
+    const FONT_STREAM_READ_AGAIN: u64 = 8192;
+
     /// [`Self::font_identity_digest`] of the font `font_ref` names, found once for
     /// the document.
     fn cached_font_identity_digest(
@@ -22836,7 +22840,7 @@ impl PdfDocument {
                     Some(bytes) => bytes,
                     None => Self::digest_font_stream(body)?,
                 };
-                if let Some(at) = at {
+                if let Some(at) = at.filter(|_| body.len() > Self::FONT_STREAM_READ_AGAIN) {
                     self.font_stream_digests.lock_or_recover().insert(at, bytes);
                 }
                 hasher.update(bytes);
@@ -22968,7 +22972,9 @@ impl PdfDocument {
         let font = self.load_object(font_ref)?;
 
         // A font without a digest is built for itself, and no other is taken for it.
-        let identity = self.cached_font_identity_digest(font_ref);
+        // The digest is not remembered: a page can name tens of thousands of fonts,
+        // and the caches it is the key of are bounded.
+        let identity = self.font_identity_digest(&font);
 
         // Type 3 fonts and subset fonts must not cross
         // PdfDocument boundaries via the global cache — their
