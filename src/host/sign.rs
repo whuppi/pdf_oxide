@@ -55,14 +55,7 @@ pub(crate) fn sign_pdf(
         ));
     }
 
-    // Ids: the first free id is the trailer's /Size.
-    let next = doc
-        .trailer()
-        .as_dict()
-        .and_then(|d| d.get("Size"))
-        .and_then(|s| s.as_integer())
-        .and_then(|s| u32::try_from(s.max(0)).ok())
-        .ok_or_else(|| Error::InvalidPdf("sign: the source's trailer has no /Size".into()))?;
+    let next = doc.number_new_objects()?;
     let sig_id = next;
     let widget_id = next + 1;
     let widget_ref = ObjectRef::new(widget_id, 0);

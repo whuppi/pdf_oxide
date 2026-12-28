@@ -95,6 +95,9 @@ fn two_widgets() -> Vec<u8> {
         )
     };
     write_pdf(&[
+        // The file ends past the numbers of the extra objects: a number past its end
+        // names nothing.
+        obj(903, "<< /Last true >>"),
         obj(1, "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [8 0 R 9 0 R] >> >>"),
         obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
         obj(

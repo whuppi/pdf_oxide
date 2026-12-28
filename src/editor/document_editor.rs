@@ -1266,16 +1266,29 @@ impl DocumentEditor {
 pub(crate) struct XrefEntries {
     entries: Vec<(u32, u64, u16, bool)>,
     ids: HashSet<u32>,
+    /// Where the numbers a save gives out itself begin, and the first of them that
+    /// was written twice: two objects of one number are a file that no reader
+    /// opens. An object of the source or of an edit can be written again as it is:
+    /// content, or a drawn form, that two pages share.
+    new: u32,
+    twice: Option<u32>,
 }
 
 impl XrefEntries {
-    fn new() -> Self {
-        Self { entries: Vec::new(), ids: HashSet::new() }
+    pub(crate) fn new(new: u32) -> Self {
+        Self { entries: Vec::new(), ids: HashSet::new(), new, twice: None }
     }
 
     pub(crate) fn push(&mut self, entry: (u32, u64, u16, bool)) {
-        self.ids.insert(entry.0);
+        if !self.ids.insert(entry.0) && entry.0 >= self.new {
+            self.twice.get_or_insert(entry.0);
+        }
         self.entries.push(entry);
+    }
+
+    /// The first number of the save's own that was written twice.
+    pub(crate) fn twice(&self) -> Option<u32> {
+        self.twice
     }
 
     fn contains_id(&self, id: u32) -> bool {
@@ -1594,7 +1607,9 @@ impl DocumentEditor {
         let page_count = source.page_count()?;
 
         // Find the highest object ID to know where to start for new objects
-        let next_id = Self::find_max_object_id(&source) + 1;
+        // ── pdf_manipulator patch: a new object takes no number the source names for a missing one ──
+        let next_id = source.number_new_objects()?;
+        // ── end pdf_manipulator patch ──
 
         // Initialize page order as sequential
         // ── pdf_manipulator patch: one page order for source and merged pages ──
@@ -1658,7 +1673,9 @@ impl DocumentEditor {
     /// Open a PDF document for editing from an existing PdfDocument object.
     pub fn from_document(mut source: PdfDocument) -> Result<Self> {
         let page_count = source.page_count()?;
-        let next_id = Self::find_max_object_id(&source) + 1;
+        // ── pdf_manipulator patch: a new object takes no number the source names for a missing one ──
+        let next_id = source.number_new_objects()?;
+        // ── end pdf_manipulator patch ──
         // ── pdf_manipulator patch: one page order for source and merged pages ──
         let page_order: Vec<PageSlot> = (0..page_count).map(PageSlot::source).collect();
         // ── end pdf_manipulator patch ──
@@ -1724,7 +1741,9 @@ impl DocumentEditor {
     pub fn from_bytes(data: Vec<u8>) -> Result<Self> {
         let mut source = PdfDocument::from_bytes(data)?;
         let page_count = source.page_count()?;
-        let next_id = Self::find_max_object_id(&source) + 1;
+        // ── pdf_manipulator patch: a new object takes no number the source names for a missing one ──
+        let next_id = source.number_new_objects()?;
+        // ── end pdf_manipulator patch ──
         // ── pdf_manipulator patch: one page order for source and merged pages ──
         let page_order: Vec<PageSlot> = (0..page_count).map(PageSlot::source).collect();
         // ── end pdf_manipulator patch ──
@@ -1820,6 +1839,7 @@ impl DocumentEditor {
     /// and the largest object number in the xref. A source can claim a
     /// `/Size` smaller than its real content (or none at all), so only
     /// the xref's own numbers prove which ids are taken; callers add 1.
+    #[cfg(test)]
     fn find_max_object_id(doc: &PdfDocument) -> u32 {
         let size_max = doc
             .trailer()
@@ -1876,7 +1896,9 @@ impl DocumentEditor {
         self.source_page_refs = None;
         self.modified_objects.clear();
         self.new_objects.clear();
-        self.next_object_id = Self::find_max_object_id(&self.source) + 1;
+        // ── pdf_manipulator patch: a new object takes no number the source names for a missing one ──
+        self.next_object_id = self.source.number_new_objects()?;
+        // ── end pdf_manipulator patch ──
         self.edit.saved();
         Ok(())
     }
@@ -2076,7 +2098,9 @@ impl DocumentEditor {
         self.source_page_refs = None;
         self.modified_objects.clear();
         self.new_objects.clear();
-        self.next_object_id = Self::find_max_object_id(&self.source) + 1;
+        // ── pdf_manipulator patch: a new object takes no number the source names for a missing one ──
+        self.next_object_id = self.source.number_new_objects()?;
+        // ── end pdf_manipulator patch ──
         self.edit.forget_reading();
         // is_modified stays false: the source already holds the new bytes and
         // no objects are staged, so commit_in_place() would be a no-op anyway.
@@ -4219,9 +4243,11 @@ impl DocumentEditor {
                 return Some((target, writer_id));
             }
             let (ids, bound) = source_ids.get_or_insert_with(|| {
-                (self.source.all_object_ids(), Self::find_max_object_id(&self.source) + 1)
+                (self.source.all_object_ids(), self.source.new_numbers_from())
             });
-            let on_hand = if target < *bound {
+            let on_hand = if self.source.holds_past_the_table(target) {
+                true
+            } else if target < *bound {
                 ids.binary_search(&target).is_ok() && !self.source.is_free_entry(target)
             } else {
                 target < self.next_object_id
@@ -4742,6 +4768,10 @@ impl DocumentEditor {
         while let Some(batch) = packer.take_batch(rest) {
             let id = *next_object_id;
             *next_object_id += 1;
+            // Two objects of one number are a file that no reader opens.
+            if xref_entries.contains_id(id) {
+                return Err(Error::InvalidPdf(format!("the number {id} of a new object is taken")));
+            }
             let ids: Vec<u32> = batch.iter().map(|(member, _)| *member).collect();
             let stream = crate::host::object_streams::object_stream(batch, deflate);
             let offset = writer.position();
@@ -5971,6 +6001,12 @@ impl DocumentEditor {
         options: &SaveOptions,
         cancel: &crate::cancel::CancelCheck,
     ) -> Result<()> {
+        // A page that the table does not list keeps its number too.
+        let of_the_edits = self.next_object_id;
+        let pages = self.source.all_page_refs_cancellable(cancel).unwrap_or_default();
+        let past_the_pages = pages.iter().map(|page| page.id.saturating_add(1)).max().unwrap_or(0);
+        self.next_object_id = self.source.past_the_unlisted(of_the_edits.max(past_the_pages));
+        let of_the_save = self.next_object_id;
         // What each /Pages node hands down is found once a save.
         let mut page_inherits = std::collections::HashMap::new();
         // ── end pdf_manipulator patch ──
@@ -6306,7 +6342,7 @@ impl DocumentEditor {
         };
         // ── end pdf_manipulator patch ──
 
-        let mut xref_entries = XrefEntries::new();
+        let mut xref_entries = XrefEntries::new(of_the_save);
         // ── pdf_manipulator patch: a merged duplicate is never written ──
         for &duplicate in aliases.keys() {
             xref_entries.claim_id(duplicate);
@@ -8846,7 +8882,26 @@ impl DocumentEditor {
         let all_source_ids = self.source.all_object_ids();
         // The walk above ends early on a cancel; what it found is not a set to write by.
         cancel.check()?;
-        for obj_id in all_source_ids.iter().copied() {
+        // ── pdf_manipulator patch: a new object takes no number the source names for a missing one ──
+        // An object that the table does not list is written like the others once
+        // something written names it. The numbers given to new objects are kept, in
+        // runs: past an unlisted object a new run begins.
+        let mut given = vec![self.source.new_numbers_from()..of_the_edits];
+        let mut begun = of_the_save;
+        let mut past_the_unlisted = |source: &PdfDocument, next: &mut u32| {
+            let past = source.past_the_unlisted(*next);
+            if past != *next {
+                given.push(begun..*next);
+                (begun, *next) = (past, past);
+            }
+        };
+        let mut to_write = all_source_ids.clone();
+        let mut listed = true;
+        let mut tried = HashSet::new();
+        while !to_write.is_empty() {
+        past_the_unlisted(&self.source, &mut self.next_object_id);
+        // ── end pdf_manipulator patch ──
+        for obj_id in to_write.iter().copied() {
             // ── pdf_manipulator patch: a cancel stops the write before the next object ──
             cancel.check()?;
             // ── end pdf_manipulator patch ──
@@ -8855,6 +8910,7 @@ impl DocumentEditor {
             }
             // ── pdf_manipulator patch: full batches of queued objects become object streams ──
             if packer.is_full() {
+                past_the_unlisted(&self.source, &mut self.next_object_id);
                 Self::write_object_streams(
                     &packer,
                     &mut self.next_object_id,
@@ -8899,7 +8955,9 @@ impl DocumentEditor {
             }
             // ── end pdf_manipulator patch ──
             if let Some(ref reachable) = reachable_ids {
-                if !reachable.contains(&obj_id) {
+                // ── pdf_manipulator patch: a new object takes no number the source names for a missing one ──
+                if listed && !reachable.contains(&obj_id) {
+                    // ── end pdf_manipulator patch ──
                     continue;
                 }
             }
@@ -8979,6 +9037,17 @@ impl DocumentEditor {
                 // ── end pdf_manipulator patch ──
             }
         }
+        // ── pdf_manipulator patch: a new object takes no number the source names for a missing one ──
+            listed = false;
+            past_the_unlisted(&self.source, &mut self.next_object_id);
+            to_write = serializer
+                .written_references()
+                .into_iter()
+                .map(|(id, _)| id)
+                .filter(|&id| !xref_entries.contains_id(id) && self.source.holds_past_the_table(id) && tried.insert(id))
+                .collect();
+        }
+        // ── end pdf_manipulator patch ──
 
 
 
@@ -9053,6 +9122,16 @@ impl DocumentEditor {
         )?;
         // ── end pdf_manipulator patch ──
 
+        // ── pdf_manipulator patch: a new object takes no number the source names for a missing one ──
+        given.push(begun..self.next_object_id);
+        let taken = |id: &u32| given.iter().any(|run| run.contains(id)) && xref_entries.contains_id(*id);
+        if let Some(id) = self.source.unlisted_met().into_iter().find(taken) {
+            return Err(Error::InvalidPdf(format!("object {id} is in the file and not in its table, and a new object has its number")));
+        }
+        if let Some(id) = xref_entries.twice() {
+            return Err(Error::InvalidPdf(format!("two objects of the save have the number {id}")));
+        }
+        // ── end pdf_manipulator patch ──
         // ── pdf_manipulator patch: the written objects are closed under reference ──
         if let Some((target, writer_id)) =
             self.first_unwritten_reference(&serializer.written_references(), &xref_entries)

@@ -610,6 +610,10 @@ pub struct PdfDocument {
     xref_repaired: bool,
     /// Whether a row of the table did not read, and the file was searched for it.
     rows_unread: bool,
+    /// The number an edit counts its new objects from; 0 where there is none.
+    new_numbers: std::sync::atomic::AtomicU32,
+    /// The objects met that the file holds and its table does not list.
+    unlisted: Mutex<std::collections::BTreeSet<u32>>,
     // ── end pdf_manipulator patch ──
     // ── pdf_manipulator patch: the font caches are bounded by the bytes their fonts take ──
     /// Font cache keyed by indirect ObjectRef to avoid re-parsing fonts across pages.
@@ -1404,6 +1408,8 @@ impl PdfDocument {
             header_offset: _,
             xref_repaired: _,
             rows_unread: _,
+            new_numbers: _,
+            unlisted: _,
             staged: _,
             // Counters, the caller's own edits and the warnings to report.
             page_walks: _,
@@ -1730,6 +1736,8 @@ impl PdfDocument {
             // ── pdf_manipulator patch: the incremental save refuses a repaired file ──
             xref_repaired: xref_reconstructed,
             rows_unread: false,
+            new_numbers: std::sync::atomic::AtomicU32::new(0),
+            unlisted: Default::default(),
             // ── end pdf_manipulator patch ──
             // ── pdf_manipulator patch: the font caches are bounded by the bytes their fonts take ──
             font_cache: Mutex::new(ByteCache::keeping_two(DOCUMENT_FONT_BYTES)),
@@ -2767,13 +2775,140 @@ impl PdfDocument {
     /// `DescendantFonts`, `FontFile2`, `ToUnicode`, `FontDescriptor`).
     pub fn all_object_ids(&self) -> Vec<u32> {
         let mut ids: Vec<u32> = self.xref.all_object_numbers().collect();
-        for r in self.object_cache.lock_or_recover().keys() {
-            ids.push(r.id);
+        // ── pdf_manipulator patch: a new object takes no number the source names for a missing one ──
+        // An object that was looked up and is not in the file is held as null.
+        for (r, object) in &self.object_cache.lock_or_recover().map {
+            if !matches!(object, Object::Null) {
+                ids.push(r.id);
+            }
         }
+        // ── end pdf_manipulator patch ──
         ids.sort_unstable();
         ids.dedup();
         ids
     }
+
+    // ── pdf_manipulator patch: a new object takes no number the source names for a missing one ──
+    /// The number new objects of an edit of this document are counted from: past
+    /// every object of the file, and past every missing one that the trailer, the
+    /// catalog or an object already read names. From now on a reference of the
+    /// source to this number or a later one reads as null, which a missing object
+    /// is (ISO 32000-1 7.3.10): it can name nothing else, and would name a new
+    /// object once one has the number. The file's untouched bytes still say it.
+    ///
+    /// A named number, or a `/Size`, that no file of this length has is not
+    /// counted past: qpdf takes a number above a third of the file's length in
+    /// bytes for damage and refuses the file.
+    pub(crate) fn number_new_objects(&self) -> Result<u32> {
+        fn names(object: &Object, found: &mut Vec<u32>) {
+            match object {
+                Object::Reference(r) => found.push(r.id),
+                Object::Array(items) => items.iter().for_each(|o| names(o, found)),
+                Object::Dictionary(dict) | Object::Stream { dict, .. } => dict.values().for_each(|o| names(o, found)),
+                _ => {},
+            }
+        }
+        let highest = self.all_object_ids().last().copied().unwrap_or(0);
+        let mut named = Vec::new();
+        names(&self.trailer, &mut named);
+        if let Ok(catalog) = self.catalog() {
+            names(&catalog, &mut named);
+        }
+        self.object_cache.lock_or_recover().map.values().for_each(|object| names(object, &mut named));
+        let of_this_file = self.source_len()? / 4;
+        // Where something past the table is named, what stands there unlisted is
+        // found now, before a new object can take its number.
+        if named.iter().any(|&n| n > highest && self.stands_unlisted(n)) {
+            let found = self.scanned_object_offsets.lock_or_recover();
+            named.extend(found.iter().flatten().map(|(id, _)| *id));
+        }
+        let size = self.trailer.as_dict().and_then(|d| d.get("Size")).and_then(|s| s.as_integer());
+        named.extend(size.and_then(|size| u32::try_from(size.saturating_sub(1)).ok()));
+        let named = named.into_iter().filter(|&n| u64::from(n) <= of_this_file).max().unwrap_or(0);
+        let highest = highest.max(named);
+        // Room for more objects than a file is written with.
+        const ROOM: u32 = 1 << 24;
+        if highest > u32::MAX - ROOM {
+            return Err(Error::Unsupported(format!(
+                "the file has an object of the number {highest}, and leaves no number for a new one"
+            )));
+        }
+        self.new_numbers.store(highest + 1, Ordering::Relaxed);
+        // A page read before this holds its references as the file has them.
+        self.page_cache.lock_or_recover().clear();
+        Ok(highest + 1)
+    }
+
+    /// The number [`Self::number_new_objects`] gave.
+    pub(crate) fn new_numbers_from(&self) -> u32 {
+        self.new_numbers.load(Ordering::Relaxed)
+    }
+
+    /// Whether the file has a header for object `id`, though its table lists none.
+    fn stands_unlisted(&self, id: u32) -> bool {
+        self.xref.get(id).is_none()
+            && (!matches!(self.scan_for_object(ObjectRef::new(id, 0)), Err(Error::ObjectNotFound(..)))
+                || !matches!(self.recover_from_object_streams(), Ok(Some(found)) if !found.contains_key(&id)))
+    }
+
+    /// [`Self::stands_unlisted`], remembered, so no new object takes the number. A
+    /// save writes such an object with the others, one that does not read as the
+    /// null it is to every reader.
+    fn holds_unlisted(&self, id: u32) -> bool {
+        if self.unlisted.lock_or_recover().contains(&id) {
+            return true;
+        }
+        let holds = self.stands_unlisted(id);
+        if holds {
+            self.unlisted.lock_or_recover().insert(id);
+        }
+        holds
+    }
+
+    /// The objects met so far that the table does not list, in the numbers of new
+    /// ones.
+    pub(crate) fn unlisted_met(&self) -> Vec<u32> {
+        let new = self.new_numbers_from();
+        self.unlisted.lock_or_recover().iter().copied().filter(|&id| id >= new).collect()
+    }
+
+    /// `next`, or the number past every unlisted object of the file once one was
+    /// met: the file was searched for it, so all are known.
+    pub(crate) fn past_the_unlisted(&self, next: u32) -> u32 {
+        let Some(met) = self.unlisted.lock_or_recover().last().copied() else { return next };
+        let of_this_file = self.source_len().unwrap_or(0) / 4;
+        let found = self.scanned_object_offsets.lock_or_recover();
+        let standing = found.iter().flatten().map(|(id, _)| *id);
+        let last = standing.filter(|&id| u64::from(id) <= of_this_file && self.xref.get(id).is_none()).fold(met, u32::max);
+        next.max(last.saturating_add(1))
+    }
+
+    /// Whether a reference of the source to `id` names nothing, where an edit
+    /// counts its new objects.
+    fn names_nothing(&self, id: u32) -> bool {
+        let new = self.new_numbers.load(Ordering::Relaxed);
+        new != 0 && id >= new && !self.holds_unlisted(id)
+    }
+
+    fn end_the_names(&self, object: &mut Object) {
+        match object {
+            Object::Reference(r) => {
+                if self.names_nothing(r.id) {
+                    *object = Object::Null;
+                }
+            },
+            Object::Array(items) => items.iter_mut().for_each(|o| self.end_the_names(o)),
+            Object::Dictionary(dict) | Object::Stream { dict, .. } => dict.values_mut().for_each(|o| self.end_the_names(o)),
+            _ => {},
+        }
+    }
+
+    /// Whether the source holds object `id` past its table, which does not list it:
+    /// a save that names it and does not write it loses it.
+    pub(crate) fn holds_past_the_table(&self, id: u32) -> bool {
+        self.xref.get(id).is_none() && self.holds_unlisted(id)
+    }
+    // ── end pdf_manipulator patch ──
 
     // ── pdf_manipulator patch: raw source access for the incremental save ──
     /// The source's length in bytes.
@@ -3008,9 +3143,13 @@ impl PdfDocument {
 
         // Try borrow from cache first — zero-clone hot path.
         {
+            let begun = out.len();
             let cache = self.object_cache.lock_or_recover();
             if let Some(obj) = cache.get(&obj_ref) {
                 push_refs(obj, out);
+                drop(cache);
+                let named = out.split_off(begun);
+                out.extend(named.into_iter().filter(|&id| !self.names_nothing(id)));
                 return;
             }
         }
@@ -3414,6 +3553,17 @@ impl PdfDocument {
         }
         // ── end pdf_manipulator patch ──
 
+        // ── pdf_manipulator patch: a new object takes no number the source names for a missing one ──
+        let mut object = self.load_as_written(obj_ref)?;
+        if self.new_numbers.load(Ordering::Relaxed) != 0 {
+            self.end_the_names(&mut object);
+        }
+        Ok(object)
+    }
+
+    /// Object `obj_ref` with its references as the file has them.
+    fn load_as_written(&self, obj_ref: ObjectRef) -> Result<Object> {
+        // ── end pdf_manipulator patch ──
         // Check recursion depth (per-thread counter; no lock needed)
         {
             let depth = RECURSION_DEPTH.with(|d| *d.borrow());
