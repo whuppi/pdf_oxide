@@ -120,8 +120,12 @@ fn remove_page_then_save_decrypts_remaining_pages() {
         .expect("save encrypted 2-page pdf");
 
     let doc = PdfDocument::from_bytes(encrypted).expect("parse encrypted pdf");
-    doc.authenticate(USER_PASSWORD.as_bytes())
-        .expect("authenticate");
+    // ── pdf_manipulator patch: backport of upstream 0.3.81: an object stream is enciphered whole ──
+    // A file whose page tree does not read is `EncryptedPdf` too, so the password
+    // is asked about on its own.
+    let taken = doc.authenticate(USER_PASSWORD.as_bytes());
+    assert!(matches!(taken, Ok(true)), "the password was not taken: {taken:?}");
+    // ── end pdf_manipulator patch ──
     let mut editor = DocumentEditor::from_document(doc).expect("wrap authenticated document");
 
     EditableDocument::remove_page(&mut editor, 0).expect("remove first page");

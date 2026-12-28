@@ -1311,6 +1311,22 @@ pub(crate) struct KeptEncryption {
 }
 // ── end pdf_manipulator patch ──
 
+// ── pdf_manipulator patch: backport of upstream 0.3.81: an object stream is enciphered whole ──
+/// Whether `error` is not about the data that was read: the reader failed, or a
+/// limit was met. Data that ends early or does not decode is, and a decoder's
+/// own error can stand inside the one of a read.
+fn of_the_source(error: &Error) -> bool {
+    match error {
+        Error::Io(io) => match io.get_ref().and_then(|inner| inner.downcast_ref::<Error>()) {
+            Some(inner) => of_the_source(inner),
+            None => !matches!(io.kind(), std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof),
+        },
+        Error::ResourceLimit(_) => true,
+        _ => false,
+    }
+}
+// ── end pdf_manipulator patch ──
+
 impl PdfDocument {
     /// Open a PDF document from in-memory bytes.
     ///
@@ -3272,7 +3288,7 @@ impl PdfDocument {
         if kind != Some("ObjStm") {
             return None;
         }
-        // ISO 32000-2 7.6.3: an object stream is not encrypted on its own.
+        // Read as it is stored: in an encrypted file only a stream in the clear is found.
         crate::objstm::parse_object_stream(&stream)
             .map_err(|e| log::debug!("Skipping ObjStm {} in the sweep: {}", stream_num, e))
             .ok()
@@ -4811,15 +4827,14 @@ impl PdfDocument {
             stream_obj_num
         );
 
-        // Per PDF §7.6.3, object streams (/Type /ObjStm) shall NOT be individually
-        // encrypted. Encryption initialization is therefore not required to read an
-        // ObjStm: the unencrypted parse path below is always attempted first. If
-        // initialization fails (e.g. unsupported algorithm, no legacy-crypto feature),
-        // log and continue — the handler will be None and we'll use the no-decryption
-        // path, which is exactly what the spec mandates for ObjStm content.
+        // ── pdf_manipulator patch: backport of upstream 0.3.81: an object stream is enciphered whole ──
+        // An object stream is enciphered whole in an encrypted file (ISO 32000-1
+        // 7.5.7), so its key must be there. Without one (an algorithm this build
+        // does not have) the stream is read as it is stored.
+        // ── end pdf_manipulator patch ──
         if let Err(e) = self.ensure_encryption_initialized() {
             log::debug!(
-                "Encryption init skipped for ObjStm {} load ({}); will parse without decryption",
+                "Encryption init failed for ObjStm {} load ({}); will parse without decryption",
                 stream_obj_num,
                 e
             );
@@ -4831,7 +4846,7 @@ impl PdfDocument {
         // than the object cache holds), so each next member cost the same
         // again. The decoded stream is kept in a one-slot memo and only the
         // requested member is parsed and cached.
-        let Some(decoded) = self.decoded_object_stream(stream_obj_num)? else {
+        let Some(decoded) = self.decoded_object_stream(stream_obj_num, obj_ref.id)? else {
             // PDF Spec §7.3.10: treat as null
             log::warn!(
                 "Object stream {} not in xref, treating compressed object {} as Null",
@@ -4870,15 +4885,15 @@ impl PdfDocument {
 
     /// The decoded object stream `stream_obj_num`, from the memo when it
     /// holds that stream, else loaded, decoded and memoised. `Ok(None)` when
-    /// the xref has no entry for the stream.
+    /// the xref has no entry for the stream. `wanted` is the object asked for, by
+    /// which the reading of an encrypted file's stream is told.
     fn decoded_object_stream(
         &self,
         stream_obj_num: u32,
+        wanted: u32,
     ) -> Result<Option<Arc<crate::objstm::DecodedObjStm>>> {
-        use crate::objstm::decode_object_stream;
-
         if let Some((held, decoded)) = self.objstm_memo.lock_or_recover().as_ref() {
-            if *held == stream_obj_num {
+            if *held == stream_obj_num && (decoded.holds(wanted) || self.source.handler().is_none()) {
                 return Ok(Some(Arc::clone(decoded)));
             }
         }
@@ -4901,40 +4916,60 @@ impl PdfDocument {
             stream_entry.offset
         })?;
 
-        // Per ISO 32000-2:2020 Section 7.6.3, object streams (/Type /ObjStm)
-        // cross-reference streams (/Type /XRef) shall NOT be individually encrypted.
-        // The stream data is only compressed, not encrypted. Many PDF producers
-        // (including many real-world producers) follow this rule even under
-        // PDF 1.x, so attempting AES decryption on the raw stream bytes fails
-        // because the data length is not a multiple of the AES block size (16).
-        //
-        // We therefore always decode object streams WITHOUT decryption. If a
-        // future PDF is encountered where the producer DID encrypt the ObjStm
-        // (non-standard), the unencrypted decode will fail and we fall back to
-        // trying with decryption.
         self.objstm_inflations.fetch_add(1, Ordering::Relaxed);
-        // The extent of an object stream reads as it is stored (spec-compliant
-        // path); only when that fails on an encrypted document is it read as
-        // an enciphered stream, for non-standard producers.
-        let decoded = match decode_object_stream(&stream_obj) {
-            Ok(decoded) => decoded,
-            Err(stored_err) => match &stream_obj {
-                Object::Stream { dict, body: StreamBody::Extent(extent) }
-                    if self.source.handler().is_some() =>
-                {
-                    let enciphered = Object::Stream {
-                        dict: dict.clone(),
-                        body: StreamBody::Extent(extent.enciphered()),
-                    };
-                    decode_object_stream(&enciphered)?
-                },
-                _ => return Err(stored_err),
-            },
-        };
+        let decoded = self.decode_as_it_reads(&stream_obj, stream_obj_num, wanted)?;
 
         let decoded = Arc::new(decoded);
         *self.objstm_memo.lock_or_recover() = Some((stream_obj_num, Arc::clone(&decoded)));
         Ok(Some(decoded))
+    }
+
+    /// Object stream `number` decoded by the reading that is the right one.
+    ///
+    /// In an encrypted file it is enciphered whole (ISO 32000-1 7.5.7), and some
+    /// producers leave it in the clear. Enciphered bytes can pass for damaged
+    /// data and yield something, so neither reading is taken for yielding: one
+    /// counts when its list is whole and names `wanted`, the deciphered one
+    /// first. Damage is recovered from only when both have failed as they stand.
+    fn decode_as_it_reads(&self, stored: &Object, number: u32, wanted: u32) -> Result<crate::objstm::DecodedObjStm> {
+        use crate::objstm::{decode_object_stream, lists};
+
+        let (Object::Stream { dict, body: StreamBody::Extent(extent) }, Some(handler)) = (stored, self.source.handler()) else {
+            return decode_object_stream(stored);
+        };
+        let enciphered = Object::Stream {
+            dict: dict.clone(),
+            body: StreamBody::Extent(extent.enciphered()),
+        };
+        if !handler.is_authenticated() {
+            // Without the password only a stream in the clear reads.
+            return match lists(stored, wanted, true) {
+                Ok(_) => decode_object_stream(stored),
+                Err(e) if of_the_source(&e) => Err(e),
+                Err(_) => decode_object_stream(&enciphered),
+            };
+        }
+        for strict in [true, false] {
+            let mut without = None;
+            for reading in [&enciphered, stored] {
+                match lists(reading, wanted, strict) {
+                    Ok(true) => return decode_object_stream(reading),
+                    Ok(false) => without = without.or(Some(reading)),
+                    Err(e) if of_the_source(&e) => return Err(e),
+                    Err(_) => {},
+                }
+            }
+            // Undamaged, and the object is not in it: the table is wrong, and the
+            // object is null (7.3.10), as in a file that is not encrypted.
+            if let Some(reading) = without.filter(|_| strict) {
+                return decode_object_stream(reading);
+            }
+        }
+        self.unparsed.lock_or_recover().insert(wanted);
+        Err(Error::ParseError {
+            offset: self.xref.get(number).map_or(0, |entry| usize::try_from(entry.offset).unwrap_or(usize::MAX)),
+            reason: format!("object {wanted} is in the file, in object stream {number}, and does not read"),
+        })
     }
 
     /// The object stream that holds `id`, from its xref entry; `None` for an
@@ -35344,11 +35379,10 @@ mod tests {
     #[cfg(feature = "legacy-crypto")]
     #[test]
     fn test_encrypted_pdf_with_compressed_object_streams() {
-        // Encrypted PDFs with /Type /ObjStm streams must NOT have those streams
-        // decrypted, per ISO 32000-1 Section 7.6.2. Object streams and XRef
-        // streams are never individually encrypted; only the overall stream
-        // data is compressed. Attempting to decrypt them causes AES errors
-        // because the data length is not a multiple of the block size.
+        // ── pdf_manipulator patch: backport of upstream 0.3.81: an object stream is enciphered whole ──
+        // The object stream of this file is in the clear, against ISO 32000-1
+        // 7.5.7, as a few producers leave it. It reads all the same.
+        // ── end pdf_manipulator patch ──
         let pdf_path = "tests/fixtures/encrypted_objstm.pdf";
         if !std::path::Path::new(pdf_path).exists() {
             eprintln!("Skipping: fixture not found at {}", pdf_path);

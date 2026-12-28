@@ -30,6 +30,7 @@ mod office_depth;
 #[cfg(feature = "rendering")]
 mod render_limits;
 mod determinism;
+mod encrypted_object_streams;
 mod encrypted_streams;
 mod executor_state;
 mod text_string_codec;

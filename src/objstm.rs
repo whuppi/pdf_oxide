@@ -34,8 +34,7 @@ use std::collections::HashMap;
 /// Parse an object stream and extract all objects.
 ///
 // ── pdf_manipulator patch: a stream is its dictionary and an extent that reads itself ──
-/// The stream's own extent decides whether its data is decrypted (an object
-/// stream is not, per ISO 32000-2 §7.6.3).
+/// The stream's own extent decides whether its data is decrypted.
 // ── end pdf_manipulator patch ──
 ///
 /// # Arguments
@@ -284,6 +283,76 @@ impl DecodedObjStm {
 pub fn decode_object_stream(stream_obj: &Object) -> Result<DecodedObjStm> {
     use std::io::Read;
 
+    let (dict, body, n, first) = head_of(stream_obj)?;
+    let open: Box<dyn Fn() -> Result<Box<dyn Read>> + Send + Sync> = {
+        let dict = dict.clone();
+        let body = body.clone();
+        Box::new(move || {
+            let owned = body.clone();
+            crate::decoders::stream::reader_in(&dict, body.origin(), move || owned.owned_reader())
+        })
+    };
+    let mut reader = open()?;
+    let mut table = Vec::new();
+    reader
+        .by_ref()
+        .take(first as u64)
+        .read_to_end(&mut table)
+        .map_err(crate::encryption::stream::from_io)?;
+    if table.len() < first {
+        return Err(Error::InvalidPdf(format!(
+            "object stream data too short: {} bytes, expected at least {}",
+            table.len(),
+            first
+        )));
+    }
+    let pairs = parse_object_number_pairs(&table, n)?;
+    let offsets: HashMap<u32, usize> = pairs.iter().copied().collect();
+    let mut starts: Vec<usize> = pairs.iter().map(|&(_, offset)| offset).collect();
+    starts.sort_unstable();
+    starts.dedup();
+    Ok(DecodedObjStm {
+        first,
+        pairs,
+        offsets,
+        starts,
+        bytes: crate::host::forward::Forward::new(open, Some((reader, first as u64))),
+    })
+}
+
+/// Whether the list of `stream_obj` names object `wanted`. An error where the
+/// list is not whole: fewer than `/N` pairs, or a first member past the end of
+/// the data. `strict` takes damaged data for an error and recovers nothing from
+/// it, for data that may not be this stream's.
+pub(crate) fn lists(stream_obj: &Object, wanted: u32, strict: bool) -> Result<bool> {
+    use std::io::Read;
+
+    let (dict, body, n, first) = head_of(stream_obj)?;
+    let open = || body.owned_reader().map(|reader| reader as Box<dyn Read>);
+    let mut reader = if strict {
+        crate::decoders::stream::reader_strict(dict, open)?
+    } else {
+        crate::decoders::stream::reader_in(dict, body.origin(), open)?
+    };
+    let from_io = crate::encryption::stream::from_io;
+    let mut table = Vec::new();
+    reader.by_ref().take(first as u64).read_to_end(&mut table).map_err(from_io)?;
+    let short = || Error::InvalidPdf("the list of an object stream is not whole".to_string());
+    if table.len() < first {
+        return Err(short());
+    }
+    let pairs = parse_object_number_pairs(&table, n)?;
+    if let Some(start) = pairs.iter().map(|&(_, offset)| offset as u64).min() {
+        std::io::copy(&mut reader.by_ref().take(start), &mut std::io::sink()).map_err(from_io)?;
+        if reader.take(1).read_to_end(&mut table).map_err(from_io)? == 0 {
+            return Err(short());
+        }
+    }
+    Ok(pairs.iter().any(|&(number, _)| number == wanted))
+}
+
+/// The dictionary and the body of an object stream, its `/N` and its `/First`.
+fn head_of(stream_obj: &Object) -> Result<(&HashMap<String, Object>, &crate::object::StreamBody, usize, usize)> {
     let (dict, body) = match stream_obj {
         Object::Stream { dict, body } => (dict, body),
         _ => return Err(Error::InvalidPdf("object stream is not a Stream object".to_string())),
@@ -310,42 +379,7 @@ pub fn decode_object_stream(stream_obj: &Object) -> Result<DecodedObjStm> {
     if !(0..=10_000_000).contains(&first) {
         return Err(Error::InvalidPdf(format!("invalid object stream /First value: {}", first)));
     }
-    let first = first as usize;
-
-    let open: Box<dyn Fn() -> Result<Box<dyn Read>> + Send + Sync> = {
-        let dict = dict.clone();
-        let body = body.clone();
-        Box::new(move || {
-            let owned = body.clone();
-            crate::decoders::stream::reader_in(&dict, body.origin(), move || owned.owned_reader())
-        })
-    };
-    let mut reader = open()?;
-    let mut table = Vec::new();
-    reader
-        .by_ref()
-        .take(first as u64)
-        .read_to_end(&mut table)
-        .map_err(crate::encryption::stream::from_io)?;
-    if table.len() < first {
-        return Err(Error::InvalidPdf(format!(
-            "object stream data too short: {} bytes, expected at least {}",
-            table.len(),
-            first
-        )));
-    }
-    let pairs = parse_object_number_pairs(&table, n as usize)?;
-    let offsets: HashMap<u32, usize> = pairs.iter().copied().collect();
-    let mut starts: Vec<usize> = pairs.iter().map(|&(_, offset)| offset).collect();
-    starts.sort_unstable();
-    starts.dedup();
-    Ok(DecodedObjStm {
-        first,
-        pairs,
-        offsets,
-        starts,
-        bytes: crate::host::forward::Forward::new(open, Some((reader, first as u64))),
-    })
+    Ok((dict, body, n as usize, first as usize))
 }
 // ── end pdf_manipulator patch ──
 

@@ -186,7 +186,7 @@ enum Phase {
 ///
 /// It runs raw deflate and checks the zlib header and Adler-32 itself, so a
 /// failed checksum is told apart from damage inside the deflate data.
-struct Inflate<'a> {
+pub(crate) struct Inflate<'a> {
     raw: Box<dyn Read + 'a>,
     inflater: Decompress,
     /// `Some` for a zlib stream: the check kept as the data goes by.
@@ -201,7 +201,7 @@ struct Inflate<'a> {
 
 impl<'a> Inflate<'a> {
     /// `zlib` selects the zlib wrapper; without it the data is raw deflate.
-    fn new(raw: Box<dyn Read + 'a>, zlib: bool) -> Self {
+    pub(crate) fn new(raw: Box<dyn Read + 'a>, zlib: bool) -> Self {
         Self {
             raw,
             inflater: Decompress::new(false),

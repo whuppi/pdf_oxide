@@ -74,8 +74,9 @@ impl Cipher {
     }
 }
 
-/// Whether the handler leaves this stream as it is: an object stream or a
-/// cross-reference stream (ISO 32000-2 §7.6.3), or one whose first filter is
+/// Whether the handler leaves this stream as it is: a cross-reference stream
+/// (ISO 32000-1 §7.5.8.2), an object stream, whose two readings the document
+/// tells apart itself, or one whose first filter is
 /// `/Crypt` naming `/Identity` or nothing (§7.4.10).
 pub(crate) fn is_exempt(dict: &HashMap<String, Object>) -> bool {
     if matches!(

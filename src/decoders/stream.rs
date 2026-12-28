@@ -44,6 +44,8 @@ struct Spec<'a> {
     stages: Vec<Stage>,
     open: Box<Open<'a>>,
     origin: Option<Origin>,
+    /// Damaged Flate data is an error, never recovered from.
+    strict: bool,
 }
 
 /// Where a stream comes from, for the warnings its decoding raises.
@@ -90,6 +92,20 @@ pub fn reader_in<'a>(
     chain_in(&filters, params.as_ref(), origin, open)
 }
 
+/// [`reader`] that takes data for what it is or not at all: damage is an error,
+/// for data that may not be this stream's.
+pub(crate) fn reader_strict<'a>(
+    dict: &HashMap<String, Object>,
+    open: impl Fn() -> Result<Box<dyn Read + 'a>> + 'a,
+) -> Result<Box<dyn Read + 'a>> {
+    let filters = dict
+        .get("Filter")
+        .map(crate::object::extract_filter_names)
+        .unwrap_or_default();
+    let params = crate::object::extract_decode_params(dict.get("DecodeParms"));
+    chain_as(&filters, params.as_ref(), None, true, open)
+}
+
 /// The filters `filters`, in order, over the data `open` yields, then the
 /// predictor `params` names. One `DecodeParms` serves every stage, as it
 /// does in `decode_stream_with_params`.
@@ -108,6 +124,16 @@ pub fn chain_in<'a>(
     origin: Option<Origin>,
     open: impl Fn() -> Result<Box<dyn Read + 'a>> + 'a,
 ) -> Result<Box<dyn Read + 'a>> {
+    chain_as(filters, params, origin, false, open)
+}
+
+fn chain_as<'a>(
+    filters: &[String],
+    params: Option<&DecodeParams>,
+    origin: Option<Origin>,
+    strict: bool,
+    open: impl Fn() -> Result<Box<dyn Read + 'a>> + 'a,
+) -> Result<Box<dyn Read + 'a>> {
     let mut stages = Vec::with_capacity(filters.len());
     for name in filters {
         stages.push(match normalize_filter_name(name)? {
@@ -120,7 +146,7 @@ pub fn chain_in<'a>(
             _ => Stage::Codec,
         });
     }
-    let spec = Rc::new(Spec { stages, open: Box::new(open), origin });
+    let spec = Rc::new(Spec { stages, open: Box::new(open), origin, strict });
     let decoded = build(&spec, spec.stages.len())?;
     match params {
         Some(p) if p.predictor != 1 => predictor_reader(decoded, p),
@@ -135,6 +161,7 @@ fn build<'a>(spec: &Rc<Spec<'a>>, upto: usize) -> Result<Box<dyn Read + 'a>> {
     }
     let up = build(spec, upto - 1)?;
     Ok(match spec.stages[upto - 1] {
+        Stage::Flate if spec.strict => Box::new(super::flate::Inflate::new(up, true)),
         Stage::Flate => {
             let again = Rc::clone(spec);
             Box::new(FlateReader::new(
