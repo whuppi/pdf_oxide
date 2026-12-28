@@ -608,6 +608,8 @@ pub struct PdfDocument {
     /// Whether opening rebuilt the cross-reference table from a scan, so
     /// the source's own xref does not describe it.
     xref_repaired: bool,
+    /// Whether a row of the table did not read, and the file was searched for it.
+    rows_unread: bool,
     // ── end pdf_manipulator patch ──
     // ── pdf_manipulator patch: the font caches are bounded by the bytes their fonts take ──
     /// Font cache keyed by indirect ObjectRef to avoid re-parsing fonts across pages.
@@ -1401,6 +1403,7 @@ impl PdfDocument {
             options: _,
             header_offset: _,
             xref_repaired: _,
+            rows_unread: _,
             staged: _,
             // Counters, the caller's own edits and the warnings to report.
             page_walks: _,
@@ -1726,6 +1729,7 @@ impl PdfDocument {
             header_offset,
             // ── pdf_manipulator patch: the incremental save refuses a repaired file ──
             xref_repaired: xref_reconstructed,
+            rows_unread: false,
             // ── end pdf_manipulator patch ──
             // ── pdf_manipulator patch: the font caches are bounded by the bytes their fonts take ──
             font_cache: Mutex::new(ByteCache::keeping_two(DOCUMENT_FONT_BYTES)),
@@ -1811,6 +1815,9 @@ impl PdfDocument {
         // way to reach them. Done before encryption init so the /Root resolves.
         // ── pdf_manipulator patch: a freed page is not a page ──
         document.use_long_free_entries_at_their_own_header()?;
+        // ── end pdf_manipulator patch ──
+        // ── pdf_manipulator patch: a row of the table that does not read deletes nothing ──
+        document.find_the_objects_of_unread_rows()?;
         // ── end pdf_manipulator patch ──
 
         if !synthetic_objects.is_empty() {
@@ -2805,7 +2812,7 @@ impl PdfDocument {
 
     /// Whether opening rebuilt the cross-reference table from a scan.
     pub(crate) fn xref_repaired(&self) -> bool {
-        self.xref_repaired
+        self.xref_repaired || self.rows_unread
     }
 
     /// Whether the cross-reference table holds object `id` as an in-use member
@@ -2877,6 +2884,47 @@ impl PdfDocument {
                 self.xref.add_entry(id, crate::xref::XRefEntry::new(offset, generation, true));
             }
         }
+        Ok(())
+    }
+
+    /// Gives each row that does not read the entry its object has in the file, so
+    /// every reader and writer of the document sees the same table. An unread row
+    /// says neither where the object is nor that it was deleted:
+    /// - the newest header of the number is the object, wherever an older table
+    ///   puts it: an update is written after what it updates;
+    /// - one that an older table freed, and that was not written again after that
+    ///   table, stays deleted;
+    /// - one without a header is where an older table has it in an object stream,
+    ///   else it is not in the file.
+    ///
+    /// The file is read once for this, whole, and only where a row does not read.
+    fn find_the_objects_of_unread_rows(&mut self) -> Result<()> {
+        use crate::xref::{XRefEntry, XRefEntryType};
+        let unread = std::mem::take(&mut self.xref.unread);
+        // Object 0 heads the free list and is none. A rebuilt table has no rows.
+        let mut unread: Vec<_> = unread.into_iter().filter(|(id, _)| *id != 0).collect();
+        if self.xref_repaired || unread.is_empty() {
+            return Ok(());
+        }
+        unread.sort_unstable_by_key(|(id, _)| *id);
+        let newest = crate::host::scan::newest_offsets(&self.source, |id| unread.binary_search_by_key(&id, |(id, _)| *id).is_ok())?;
+        for (id, older) in unread {
+            crate::cancel::poll()?;
+            let entry = match (newest.get(&id), older) {
+                (Some(&at), Some((older, table))) if !older.in_use && at < table => older,
+                (Some(&at), _) => {
+                    let mut head = [0u8; 48];
+                    let read = self.source.read_at(at, &mut head)?;
+                    let HeaderScan::Found { generation: Some(generation), .. } = scan_object_header(&head[..read]) else { continue };
+                    XRefEntry::uncompressed(at, generation)
+                },
+                (None, Some((older, _))) if older.entry_type == XRefEntryType::Compressed => older,
+                (None, _) => continue,
+            };
+            log::warn!("The table's row of object {id} does not read; the file says {entry:?}");
+            self.xref.add_entry(id, entry);
+        }
+        self.rows_unread = true;
         Ok(())
     }
 
@@ -4490,6 +4538,22 @@ impl PdfDocument {
                 reason: "Expected object header".to_string(),
             });
         };
+
+        // ── pdf_manipulator patch: a row of the table that does not read deletes nothing ──
+        // Rows that stand one off, as one row too few or too many leaves them, name
+        // the place of a neighbour: what is there is another object. The object's own
+        // header is read, when the file has one.
+        if obj_num != obj_ref.id && !already_corrected {
+            match self.scan_for_object(obj_ref) {
+                Ok(own) if own != offset => {
+                    log::warn!("Object {} {}: the table's offset {offset} holds object {obj_num}; read from its own header at {own}", obj_ref.id, obj_ref.gen);
+                    return self.load_uncompressed_object_impl::<N>(obj_ref, own, true, facts);
+                },
+                Ok(_) | Err(Error::ObjectNotFound(..)) => {},
+                Err(e) => return Err(e),
+            }
+        }
+        // ── end pdf_manipulator patch ──
 
         // Verify object reference matches (warn but don't fail on mismatch)
         if obj_num != obj_ref.id || gen_num != obj_ref.gen {

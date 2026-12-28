@@ -104,6 +104,15 @@ pub struct CrossRefTable {
     /// its own object's header is not believed.
     pub(crate) long_entries: bool,
     // ── end pdf_manipulator patch ──
+    // ── pdf_manipulator patch: a row of the table that does not read deletes nothing ──
+    /// The objects whose newest row does not read. The row stands in `entries` as
+    /// a free one, which says that the object was deleted, and this one says
+    /// nothing: the document looks for the object in the file. Beside each, what
+    /// the newest older table that has a row for it says, and where that table is.
+    pub(crate) unread: HashMap<u32, Option<(XRefEntry, u64)>>,
+    /// Where the table stands in the file.
+    pub(crate) at: u64,
+    // ── end pdf_manipulator patch ──
 }
 
 impl CrossRefTable {
@@ -116,6 +125,10 @@ impl CrossRefTable {
             layout_faulty: false,
             uses_stream: false,
             long_entries: false,
+            // ── end pdf_manipulator patch ──
+            // ── pdf_manipulator patch: a row of the table that does not read deletes nothing ──
+            unread: HashMap::new(),
+            at: 0,
             // ── end pdf_manipulator patch ──
         }
     }
@@ -132,8 +145,19 @@ impl CrossRefTable {
 
     /// Add an entry to the cross-reference table.
     pub fn add_entry(&mut self, object_number: u32, entry: XRefEntry) {
+        // ── pdf_manipulator patch: a row of the table that does not read deletes nothing ──
+        self.unread.remove(&object_number);
+        // ── end pdf_manipulator patch ──
         self.entries.insert(object_number, entry);
     }
+
+    // ── pdf_manipulator patch: a row of the table that does not read deletes nothing ──
+    /// Holds the place of a row that does not read.
+    fn add_unread(&mut self, object_number: u32) {
+        self.add_entry(object_number, XRefEntry::free(0, 65535));
+        self.unread.insert(object_number, None);
+    }
+    // ── end pdf_manipulator patch ──
 
     /// Get an entry by object number.
     pub fn get(&self, object_number: u32) -> Option<&XRefEntry> {
@@ -193,9 +217,24 @@ impl CrossRefTable {
         self.long_entries |= other.long_entries;
         // ── end pdf_manipulator patch ──
         // Add entries from other that don't exist in self
+        // ── pdf_manipulator patch: a row of the table that does not read deletes nothing ──
         for (obj_num, entry) in other.entries {
-            self.entries.entry(obj_num).or_insert(entry);
+            let read = !other.unread.contains_key(&obj_num);
+            match self.entries.entry(obj_num) {
+                std::collections::hash_map::Entry::Vacant(place) => {
+                    place.insert(entry);
+                    if !read {
+                        self.unread.insert(obj_num, None);
+                    }
+                },
+                std::collections::hash_map::Entry::Occupied(_) => {
+                    if let Some(older @ None) = self.unread.get_mut(&obj_num).filter(|_| read) {
+                        *older = Some((entry, other.at));
+                    }
+                },
+            }
         }
+        // ── end pdf_manipulator patch ──
 
         // If self doesn't have a trailer but other does, use other's trailer
         if self.trailer.is_none() && other.trailer.is_some() {
@@ -459,7 +498,9 @@ fn parse_xref_iterative<R: Read + Seek>(
         );
 
         // Parse the current xref (either traditional or stream)
-        let xref = if trimmed.starts_with("xref") {
+        // ── pdf_manipulator patch: a row of the table that does not read deletes nothing ──
+        let mut xref = if trimmed.starts_with("xref") {
+        // ── end pdf_manipulator patch ──
             log::debug!("Detected traditional xref at offset {}", actual_offset);
             parse_traditional_xref(reader, actual_offset)?
         } else if trimmed.chars().next().is_some_and(|c| c.is_ascii_digit()) {
@@ -494,6 +535,9 @@ fn parse_xref_iterative<R: Read + Seek>(
             return Err(Error::InvalidXref);
         };
 
+        // ── pdf_manipulator patch: a row of the table that does not read deletes nothing ──
+        xref.at = actual_offset;
+        // ── end pdf_manipulator patch ──
         // Extract /Prev and /XRefStm pointers before `xref` is moved by the merge.
         let prev_offset = xref
             .trailer()
@@ -530,6 +574,7 @@ fn parse_xref_iterative<R: Read + Seek>(
                     // ── pdf_manipulator patch: a cross-reference stream is told apart from a table ──
                     Ok(mut stm_xref) => {
                         stm_xref.uses_stream = true;
+                        stm_xref.at = stm_off;
                         // ── end pdf_manipulator patch ──
                         log::debug!("Merged /XRefStm supplement at offset {}", stm_off);
                         match &mut result_xref {
@@ -669,7 +714,10 @@ fn parse_traditional_xref<R: Read + Seek>(reader: &mut R, offset: u64) -> Result
             // ── end pdf_manipulator patch ──
 
             // Skip empty lines (don't increment counter)
-            if trimmed.is_empty() {
+            // ── pdf_manipulator patch: a row of the table that does not read deletes nothing ──
+            // A comment is no row either, and takes no row's number.
+            if trimmed.is_empty() || trimmed.starts_with('%') {
+                // ── end pdf_manipulator patch ──
                 continue;
             }
 
@@ -693,9 +741,9 @@ fn parse_traditional_xref<R: Read + Seek>(reader: &mut R, offset: u64) -> Result
                 log::warn!("Malformed xref entry (too few parts) at index {}: {:?}", i, trimmed);
 
                 // Still increment counter to maintain object numbering
-                // Add a placeholder free entry to maintain object number sequence
-                let entry = XRefEntry::free(0, 65535);
-                xref.add_entry(start_obj + i, entry);
+                // ── pdf_manipulator patch: a row of the table that does not read deletes nothing ──
+                xref.add_unread(start_obj + i);
+                // ── end pdf_manipulator patch ──
                 i += 1;
                 continue;
             }
@@ -709,9 +757,9 @@ fn parse_traditional_xref<R: Read + Seek>(reader: &mut R, offset: u64) -> Result
                 Ok(v) => v,
                 Err(_) => {
                     log::warn!("Failed to parse offset at index {}: {:?}", i, parts[0]);
-                    // Add free entry to maintain numbering
-                    let entry = XRefEntry::free(0, 65535);
-                    xref.add_entry(start_obj + i, entry);
+                    // ── pdf_manipulator patch: a row of the table that does not read deletes nothing ──
+                    xref.add_unread(start_obj + i);
+                    // ── end pdf_manipulator patch ──
                     i += 1;
                     continue;
                 },
@@ -721,9 +769,9 @@ fn parse_traditional_xref<R: Read + Seek>(reader: &mut R, offset: u64) -> Result
                 Ok(v) => v,
                 Err(_) => {
                     log::warn!("Failed to parse generation at index {}: {:?}", i, parts[1]);
-                    // Add free entry to maintain numbering
-                    let entry = XRefEntry::free(0, 65535);
-                    xref.add_entry(start_obj + i, entry);
+                    // ── pdf_manipulator patch: a row of the table that does not read deletes nothing ──
+                    xref.add_unread(start_obj + i);
+                    // ── end pdf_manipulator patch ──
                     i += 1;
                     continue;
                 },
@@ -739,13 +787,12 @@ fn parse_traditional_xref<R: Read + Seek>(reader: &mut R, offset: u64) -> Result
                 'n' => true,
                 'f' => false,
                 _ => {
-                    log::warn!(
-                        "Invalid type flag at index {}: {:?}, treating as free",
-                        i,
-                        type_flag
-                    );
-                    // Treat as free entry instead of skipping
-                    false
+                    // ── pdf_manipulator patch: a row of the table that does not read deletes nothing ──
+                    log::warn!("Invalid type flag at index {}: {:?}, the row says nothing", i, type_flag);
+                    xref.add_unread(start_obj + i);
+                    i += 1;
+                    continue;
+                    // ── end pdf_manipulator patch ──
                 },
             };
 

@@ -446,6 +446,22 @@ pub(crate) fn first_non_space<R: ReadAt>(
 /// header starts a line, and `obj` is followed by a line ending, a space, a
 /// tab, `<` or the end. The first header of a number wins.
 pub(crate) fn object_offsets(source: &Source) -> Result<HashMap<u32, u64>> {
+    headers(source, |offsets, number, at| {
+        offsets.entry(number).or_insert(at);
+    })
+}
+
+/// [`object_offsets`] of the objects `wanted`, where the last header of a number
+/// wins: an update is written after what it updates.
+pub(crate) fn newest_offsets(source: &Source, wanted: impl Fn(u32) -> bool) -> Result<HashMap<u32, u64>> {
+    headers(source, |offsets, number, at| {
+        if wanted(number) {
+            offsets.insert(number, at);
+        }
+    })
+}
+
+fn headers(source: &Source, mut keep: impl FnMut(&mut HashMap<u32, u64>, u32, u64)) -> Result<HashMap<u32, u64>> {
     let mut offsets = HashMap::new();
     scan(&mut OfSource(source), 0, &[pat::OBJ], |hit, r| {
         let Some(header) = header_before(hit, r, Spacing::Single, Before::LineStart)? else {
@@ -462,7 +478,7 @@ pub(crate) fn object_offsets(source: &Source) -> Result<HashMap<u32, u64>> {
             Some(c) => matches!(c, b'\n' | b'\r' | b' ' | b'\t' | b'<'),
         };
         if valid_end {
-            offsets.entry(number).or_insert(header.start);
+            keep(&mut offsets, number, header.start);
         }
         Ok(Flow::Continue)
     })?;
