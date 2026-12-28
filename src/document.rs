@@ -634,7 +634,7 @@ pub struct PdfDocument {
     /// ToUnicode + FontDescriptor + DescendantFonts references). Skips expensive
     /// `FontInfo::from_dict()` when a structurally identical font was already parsed.
     /// Bounded at `DOCUMENT_FONT_BYTES`.
-    font_identity_cache: Mutex<ByteCache<u64, Arc<crate::fonts::FontInfo>>>,
+    font_identity_cache: Mutex<ByteCache<crate::fonts::global_cache::FontDigest, Arc<crate::fonts::FontInfo>>>,
     /// The font parses a proof counts.
     #[cfg(test)]
     font_parses: std::sync::atomic::AtomicUsize,
@@ -645,10 +645,15 @@ pub struct PdfDocument {
     /// The hold of large fonts of each page an extraction has in progress, by
     /// the thread reading it.
     page_holds: Mutex<Vec<(std::thread::ThreadId, usize, crate::extractors::text::PageFonts)>>,
-    /// Per-object `font_identity_hash_cheap`, memoized. An object's content is
+    /// Per-object `font_identity_digest`, memoized; `None` for a font without one. An object's content is
     /// fixed within a document, so the Layer-4 cache guard (#408) need not
     /// re-load and re-hash each font's `/Widths` on every page.
-    font_id_hash_cache: Mutex<HashMap<ObjectRef, u64>>,
+    font_id_hash_cache: Mutex<HashMap<ObjectRef, Option<crate::fonts::global_cache::FontDigest>>>,
+    // ── pdf_manipulator patch: backport of upstream 0.3.81: a font's identity is its whole content ──
+    /// The digest of each stream a font's identity took in, by its object: a
+    /// program that many fonts share is read for them once.
+    font_stream_digests: Mutex<HashMap<ObjectRef, [u8; 32]>>,
+    // ── end pdf_manipulator patch ──
     /// Cached structure tree (None = not yet checked, Some(None) = untagged, Some(Some) = tagged).
     /// Uses Arc to avoid expensive deep clones on every page extraction.
     /// Mutex provides interior mutability for `&self` read-path methods (#398).
@@ -1419,6 +1424,7 @@ impl PdfDocument {
             #[cfg(test)]
             form_image_reads: _,
             font_id_hash_cache,
+            font_stream_digests,
             structure_tree_cache,
             structure_page_cache,
             actualtext_index_cache,
@@ -1451,6 +1457,7 @@ impl PdfDocument {
         font_name_set_cache.lock_or_recover().clear();
         font_identity_cache.lock_or_recover().clear();
         font_id_hash_cache.lock_or_recover().clear();
+        font_stream_digests.lock_or_recover().clear();
         *structure_tree_cache.lock_or_recover() = None;
         *structure_page_cache.lock_or_recover() = None;
         *actualtext_index_cache.lock_or_recover() = None;
@@ -1716,6 +1723,7 @@ impl PdfDocument {
             // ── end pdf_manipulator patch ──
             page_holds: Mutex::new(Vec::new()),
             font_id_hash_cache: Mutex::new(HashMap::new()),
+            font_stream_digests: Mutex::new(HashMap::new()),
             structure_tree_cache: Mutex::new(None),
             structure_page_cache: Mutex::new(None),
             actualtext_index_cache: Mutex::new(None),
@@ -22636,455 +22644,189 @@ impl PdfDocument {
         Ok(arc)
     }
 
-    /// Compute a cheap content-based font identity hash from a loaded font object.
-    /// Uses only inline fields (no reference resolution / load_object calls) to keep
-    /// the cost at ~200ns. Relies on BaseFont + Subtype + Encoding (when inline) to
-    /// uniquely identify fonts within a document. For reference-only fields (ToUnicode,
-    /// FontDescriptor, DescendantFonts), hashes their presence to avoid false positives
-    /// between fonts with vs without these features.
-    /// `font_identity_hash_cheap` of `font_ref`'s object, memoized (an object's
-    /// content is fixed within a document).
-    fn cached_font_identity_hash(&self, font_ref: ObjectRef) -> Option<u64> {
-        if let Some(&h) = self.font_id_hash_cache.lock_or_recover().get(&font_ref) {
-            return Some(h);
+    // ── pdf_manipulator patch: backport of upstream 0.3.81: a font's identity is its whole content ──
+    /// [`Self::font_identity_digest`] of the font `font_ref` names, found once for
+    /// the document.
+    fn cached_font_identity_digest(
+        &self,
+        font_ref: ObjectRef,
+    ) -> Option<crate::fonts::global_cache::FontDigest> {
+        if let Some(&digest) = self.font_id_hash_cache.lock_or_recover().get(&font_ref) {
+            return digest;
         }
-        let font = self.load_object(font_ref).ok()?;
-        let h = self.font_identity_hash_with_descendants(&font);
+        let digest = self.font_identity_digest(&self.load_object(font_ref).ok()?);
         self.font_id_hash_cache
             .lock_or_recover()
-            .insert(font_ref, h);
-        Some(h)
+            .insert(font_ref, digest);
+        digest
     }
 
-    /// Document-aware extension of `font_identity_hash_cheap` that folds the
-    /// *content* of a font's document-specific streams — its `/ToUnicode` CMap
-    /// and embedded font program(s) — plus the descendant CIDFont's width
-    /// metrics (`/DW`, `/DW2`, `/W`, `/W2`) and stream-form `/CIDToGIDMap` into
-    /// the identity hash.
+    /// The SHA-256 digest of everything `font_obj` is built from, its full
+    /// identity: every entry of the font dictionary and of all it reaches, each
+    /// reference followed to its content, streams by their bytes. Not a list of
+    /// the entries that matter: such a list missed the descriptor's weight and
+    /// flags and the widths of a referenced array, and one document's font was
+    /// served for another's. Left out are the entries of [`Self::FONT_UNREAD`]
+    /// alone.
     ///
-    /// Why content, not just references: `font_identity_hash_cheap` folds only
-    /// the *reference* (object id/gen) of `/ToUnicode`, and the global cache is
-    /// skipped only for *canonical* subset fonts (`AAAAAA+`, six uppercase
-    /// letters + `+`; see `is_subset_basefont`). A non-canonical subset tag
-    /// such as `/CIDFont+F1` is therefore still shared cross-document, and
-    /// PDFs emitted from a common template reuse the same `/ToUnicode` object
-    /// number — so two genuinely different fonts that merely share a
-    /// `/BaseFont` name produce an identical cheap hash. Keyed only by that
-    /// hash, the cross-document global cache (Layer 6) served a later document
-    /// the *earlier* font's parsed `FontInfo`, and its glyph→Unicode mapping
-    /// came out as a constant-offset cipher or control/PUA junk (e.g.
-    /// `SUMMARY` → `6800$5<`). Folding the `/ToUnicode` stream bytes — and the
-    /// embedded `/FontFile{,2,3}` bytes — gives such fonts distinct keys so
-    /// they can never collide regardless of subset-tag form or object reuse,
-    /// while genuinely identical fonts still dedup. This completes the
-    /// cross-document hardening from #595/#597/#598 (which folded the
-    /// `/ToUnicode` *reference* and the `/Widths`, and excluded canonical
-    /// `AAAAAA+` subsets), applied to the field that actually decodes text.
+    /// Two documents of one template use the same object numbers for different
+    /// fonts, so a number is never part of it: a repeated reference, or a cycle,
+    /// is told by its place in the walk.
     ///
-    /// Cost: a few extra `load_object` calls (the `/ToUnicode` stream, each
-    /// descendant CIDFont, the `/FontDescriptor`s and their font programs) on
-    /// the first encounter of a font per document; subsequent calls hit
-    /// `font_id_hash_cache`, and the loads themselves are served from the
-    /// object cache that `FontInfo::from_dict` populates anyway. Stream bytes
-    /// are folded *raw* (still encoded) — see `fold_stream_bytes`.
-    fn font_identity_hash_with_descendants(&self, font_obj: &Object) -> u64 {
-        use std::hash::{Hash, Hasher};
-        // Seed with the cheap inline hash so existing identity coverage is
-        // preserved bit-for-bit when there are no streams/descendants to fold.
-        let base = Self::font_identity_hash_cheap(font_obj);
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        base.hash(&mut hasher);
-
-        if let Some(d) = font_obj.as_dict() {
-            // /ToUnicode stream BYTES — the decisive discriminator. The cheap
-            // hash folds only this stream's reference; folding its content is
-            // what stops same-named, differently-mapped fonts from colliding
-            // across documents when the cheap key matches (#595).
-            if let Some(to_unicode) = d.get("ToUnicode") {
-                17u8.hash(&mut hasher);
-                self.fold_stream_bytes(to_unicode, &mut hasher);
-            }
-
-            // /Encoding CONTENT for a referenced or inline encoding dictionary.
-            // The cheap hash can only fold a constant marker for a
-            // referenced/dict /Encoding (it does not resolve), so two simple
-            // fonts that share a /BaseFont name but re-encode through DIFFERENT
-            // /Differences arrays collide on the cheap key. That is common in
-            // subsetted PDFs: several /BaseFont "Times-Roman" instances each
-            // carry a per-instance, frequency-ordered /Encoding (code 1 -> first
-            // glyph used, ...). With no /ToUnicode and no embedded program (a
-            // non-embedded base font) NOTHING else distinguishes them, so the
-            // per-document cache served the first font's parsed FontInfo for the
-            // second, decoding its body text through the wrong /Differences - a
-            // substitution-cipher scramble ("the" -> "bis"). Fold the resolved
-            // base encoding name and the /Differences [code -> glyph name] pairs
-            // so such fonts get distinct keys, while genuinely identical
-            // encodings still dedup.
-            if let Some(enc) = d.get("Encoding") {
-                if let Some(enc_obj) = self.resolve_indirect_for_hash(enc) {
-                    if let Some(enc_dict) = enc_obj.as_dict() {
-                        20u8.hash(&mut hasher);
-                        if let Some(Object::Name(base)) = enc_dict.get("BaseEncoding") {
-                            base.hash(&mut hasher);
-                        }
-                        if let Some(diffs) = enc_dict.get("Differences") {
-                            if let Some(diffs_obj) = self.resolve_indirect_for_hash(diffs) {
-                                if let Some(arr) = diffs_obj.as_array() {
-                                    for item in arr {
-                                        match item {
-                                            Object::Integer(i) => i.hash(&mut hasher),
-                                            Object::Name(n) => n.hash(&mut hasher),
-                                            Object::Reference(r) => {
-                                                r.id.hash(&mut hasher);
-                                                r.gen.hash(&mut hasher);
-                                            },
-                                            _ => {},
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Simple fonts (Type1/TrueType) carry their embedded program on the
-            // top-level /FontDescriptor. Two subset fonts that share a
-            // /BaseFont name but embed different glyph programs must not alias.
-            if let Some(fd) = d.get("FontDescriptor") {
-                if let Some(fd_obj) = self.resolve_indirect_for_hash(fd) {
-                    self.fold_font_program(&fd_obj, 18, &mut hasher);
-                }
-            }
-
-            if let Some(Object::Array(arr)) = d.get("DescendantFonts") {
-                // Domain separator for the descendant section.
-                11u8.hash(&mut hasher);
-                for item in arr {
-                    let resolved = match item {
-                        Object::Reference(r) => self.load_object(*r).ok(),
-                        Object::Dictionary(_) => Some(item.clone()),
-                        _ => None,
-                    };
-                    let desc = match resolved {
-                        Some(d) => d,
-                        None => continue,
-                    };
-                    let dd = match desc.as_dict() {
-                        Some(dd) => dd,
-                        None => continue,
-                    };
-
-                    // /DW — default horizontal width on the CIDFont. Always
-                    // int in well-formed PDFs; we accept Real defensively.
-                    if let Some(dw) = dd.get("DW") {
-                        12u8.hash(&mut hasher);
-                        Self::hash_pdf_object_deterministic(dw, &mut hasher);
-                    }
-                    // /DW2 — default vertical metrics [v_y w1y]. Two-element
-                    // numeric array per ISO 32000-1 §9.7.4.3.
-                    if let Some(dw2) = dd.get("DW2") {
-                        13u8.hash(&mut hasher);
-                        Self::hash_pdf_object_deterministic(dw2, &mut hasher);
-                    }
-                    // /W — per-CID horizontal widths, may use form-a
-                    // (c [w1 w2 …]) or form-b (c_first c_last w).
-                    if let Some(w) = dd.get("W") {
-                        14u8.hash(&mut hasher);
-                        Self::hash_pdf_object_deterministic(w, &mut hasher);
-                    }
-                    // /W2 — per-CID vertical metrics, analogous to /W.
-                    if let Some(w2) = dd.get("W2") {
-                        15u8.hash(&mut hasher);
-                        Self::hash_pdf_object_deterministic(w2, &mut hasher);
-                    }
-                    // /CIDSystemInfo — folded so otherwise-identical dicts
-                    // targeting different registries don't collide.
-                    if let Some(csi) = dd.get("CIDSystemInfo") {
-                        16u8.hash(&mut hasher);
-                        Self::hash_pdf_object_deterministic(csi, &mut hasher);
-                    }
-                    // Descendant /Subtype: CIDFontType0 (CFF) and CIDFontType2
-                    // (TrueType) are not interchangeable even with identical
-                    // name + metrics; the top-level Subtype is `Type0` for both.
-                    if let Some(st) = dd.get("Subtype") {
-                        19u8.hash(&mut hasher);
-                        Self::hash_pdf_object_deterministic(st, &mut hasher);
-                    }
-                    // Embedded CIDFont program lives on the descendant's
-                    // /FontDescriptor (/FontFile2 for TrueType, /FontFile3 for
-                    // CFF). Folded under a distinct section so it cannot alias
-                    // a simple font's top-level program.
-                    if let Some(fd) = dd.get("FontDescriptor") {
-                        if let Some(fd_obj) = self.resolve_indirect_for_hash(fd) {
-                            self.fold_font_program(&fd_obj, 20, &mut hasher);
-                        }
-                    }
-                    // Descendant /CIDToGIDMap: the *stream* form remaps
-                    // CID→glyph (§9.7.4.3), so two otherwise-identical embedded
-                    // CIDFontType2 fonts with different maps select different
-                    // glyphs and must not alias. The `/Identity` name — and an
-                    // absent entry, which defaults to Identity — fold nothing,
-                    // so the common path's key is unchanged (and an explicit
-                    // `/Identity` still dedups with an absent one).
-                    if let Some(c2g) = dd.get("CIDToGIDMap") {
-                        if !matches!(c2g, Object::Name(_)) {
-                            21u8.hash(&mut hasher);
-                            self.fold_stream_bytes(c2g, &mut hasher);
-                        }
-                    }
-                }
-            }
-        }
-
-        hasher.finish()
-    }
-
-    /// Resolve a single level of indirection for hashing: returns the
-    /// referenced object, the object itself when already inline, or `None`
-    /// when a reference cannot be loaded (cycle/missing). Used only to reach a
-    /// `/FontDescriptor` dict — it never re-enters the font dict, so it cannot
-    /// loop.
-    fn resolve_indirect_for_hash(&self, obj: &Object) -> Option<Object> {
-        match obj {
-            Object::Reference(r) => self.load_object(*r).ok(),
-            other => Some(other.clone()),
-        }
-    }
-
-    /// Fold the *raw* bytes of a (possibly indirectly-referenced) stream into
-    /// the hash. Folds nothing when the object is absent, unreadable, or not a
-    /// stream.
-    ///
-    /// Raw — still-encoded — bytes are deliberate. They are a sufficient
-    /// discriminator: different decoded content yields different encoded bytes
-    /// under any deterministic filter, so this never produces a *false* dedup
-    /// (two different fonts sharing a key). It avoids inflating large font
-    /// programs on the cache-key path. The only cost is a *missed* dedup when
-    /// the same logical content is stored under two different filters
-    /// (e.g. raw vs. FlateDecode) — harmless, and not a pattern a single
-    /// producer emits within a corpus.
-    fn fold_stream_bytes<H: std::hash::Hasher>(&self, obj: &Object, hasher: &mut H) {
-        use std::hash::Hash;
-        let owned;
-        let stream: &Object = match obj {
-            Object::Stream { .. } => obj,
-            Object::Reference(r) => match self.load_object(*r) {
-                Ok(o) => {
-                    owned = o;
-                    &owned
-                },
-                Err(_) => return,
-            },
-            _ => return,
-        };
-        // ── pdf_manipulator patch: stream bodies are StreamBody ──
-        if let Object::Stream { body, .. } = stream {
-            (body.len()).hash(hasher);
-            // The data is folded in pieces: a stream of any size is never held.
-            if let Ok(mut data) = body.raw_reader() {
-                let mut piece = [0u8; 8192];
-                while let Ok(n @ 1..) = data.read(&mut piece) {
-                    hasher.write(&piece[..n]);
-                }
-            }
-            // ── end pdf_manipulator patch ──
-        }
-    }
-
-    /// Fold any embedded font program (`/FontFile`, `/FontFile2`,
-    /// `/FontFile3`) reachable from a `/FontDescriptor` dict into the hash,
-    /// namespaced by `section` so a simple font's program and a descendant
-    /// CIDFont's program cannot alias each other.
-    fn fold_font_program<H: std::hash::Hasher>(
+    /// `None` is a font that no other may be taken for: a part of it cannot be
+    /// read, or it is deeper or wider than the walk goes.
+    pub(crate) fn font_identity_digest(
         &self,
-        descriptor: &Object,
-        section: u8,
-        hasher: &mut H,
-    ) {
-        use std::hash::Hash;
-        let dict = match descriptor.as_dict() {
-            Some(d) => d,
-            None => return,
-        };
-        for (variant, key) in ["FontFile", "FontFile2", "FontFile3"].iter().enumerate() {
-            if let Some(ff) = dict.get(*key) {
-                section.hash(hasher);
-                (variant as u8).hash(hasher);
-                self.fold_stream_bytes(ff, hasher);
-            }
-        }
+        font_obj: &Object,
+    ) -> Option<crate::fonts::global_cache::FontDigest> {
+        use sha2::Digest;
+        let mut hasher = sha2::Sha256::new();
+        self.digest_font_object(font_obj, None, 0, &mut HashMap::new(), &mut hasher)?;
+        Some(crate::fonts::global_cache::FontDigest(hasher.finalize().into()))
     }
 
-    /// Hash a PDF `Object` deterministically. Used by the descendant-aware
-    /// font identity hash to fold raw width-array content into the key.
-    ///
-    /// Cycles are not possible for /W, /W2, /DW2 or /CIDSystemInfo content
-    /// in any conformant PDF: these are pure data subtrees (numbers,
-    /// arrays of numbers, occasional name/integer dicts), never indirect
-    /// references back to a font dict. We still avoid recursing into
-    /// streams (whose data we deliberately exclude from the cheap hash)
-    /// and into unresolved references (we hash the ref's id/gen, not the
-    /// pointed-to bytes — the per-font cache key already covers the
-    /// referenced descendant CIDFont).
-    fn hash_pdf_object_deterministic<H: std::hash::Hasher>(obj: &Object, hasher: &mut H) {
-        use std::hash::Hash;
+    /// The entries of a font's objects that building a `FontInfo` never reads:
+    /// the drawings of a Type 3 font and what they use, which are the document's
+    /// own and can be most of it, the list of a subset's glyphs, and metadata.
+    pub(crate) const FONT_UNREAD: [&'static str; 4] = ["CharProcs", "Resources", "CIDSet", "Metadata"];
+    /// A font reaches its descendant, its descriptor and their streams in a few
+    /// levels.
+    const FONT_DIGEST_DEPTH: usize = 24;
+    /// The objects of a font are a dozen; one that leads into the rest of the
+    /// document is not followed through it.
+    const FONT_DIGEST_OBJECTS: usize = 256;
+
+    /// Feeds `obj` to `hasher` so that no two graphs feed alike: a tag for each
+    /// type, a length before each string, name, list and dictionary, the
+    /// entries in the order of their keys. `at` is the object `obj` was read from.
+    fn digest_font_object(
+        &self,
+        obj: &Object,
+        at: Option<ObjectRef>,
+        depth: usize,
+        seen: &mut HashMap<ObjectRef, u32>,
+        hasher: &mut sha2::Sha256,
+    ) -> Option<()> {
+        use sha2::Digest;
+        if depth > Self::FONT_DIGEST_DEPTH {
+            return None;
+        }
+        fn sized(hasher: &mut sha2::Sha256, tag: u8, bytes: &[u8]) {
+            hasher.update([tag]);
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        }
         match obj {
-            Object::Null => 0u8.hash(hasher),
-            Object::Boolean(b) => {
-                1u8.hash(hasher);
-                b.hash(hasher);
-            },
+            Object::Null => hasher.update([0]),
+            Object::Boolean(b) => hasher.update([1, u8::from(*b)]),
             Object::Integer(i) => {
-                2u8.hash(hasher);
-                i.hash(hasher);
+                hasher.update([2]);
+                hasher.update(i.to_le_bytes());
             },
-            // Bit-pattern hash so two equal values hash identically without
-            // tripping over f64's missing `Hash` impl. NaN is not produced
-            // by PDF parsers from numeric tokens.
             Object::Real(r) => {
-                3u8.hash(hasher);
-                r.to_bits().hash(hasher);
+                hasher.update([3]);
+                hasher.update(r.to_bits().to_le_bytes());
             },
-            Object::String(s) => {
-                4u8.hash(hasher);
-                s.hash(hasher);
-            },
-            Object::Name(n) => {
-                5u8.hash(hasher);
-                n.hash(hasher);
-            },
-            Object::Array(arr) => {
-                6u8.hash(hasher);
-                (arr.len() as u64).hash(hasher);
-                for item in arr {
-                    Self::hash_pdf_object_deterministic(item, hasher);
-                }
-            },
-            Object::Dictionary(d) => {
-                7u8.hash(hasher);
-                // Sort keys for deterministic ordering — HashMap iteration
-                // is randomized per process.
-                let mut keys: Vec<&str> = d.keys().map(|k| k.as_str()).collect();
-                keys.sort_unstable();
-                (keys.len() as u64).hash(hasher);
-                for k in keys {
-                    k.hash(hasher);
-                    if let Some(v) = d.get(k) {
-                        Self::hash_pdf_object_deterministic(v, hasher);
-                    }
+            Object::String(s) => sized(hasher, 4, s),
+            Object::Name(n) => sized(hasher, 5, n.as_bytes()),
+            Object::Array(items) => {
+                hasher.update([6]);
+                hasher.update((items.len() as u64).to_le_bytes());
+                for item in items {
+                    self.digest_font_object(item, None, depth + 1, seen, hasher)?;
                 }
             },
             Object::Reference(r) => {
-                8u8.hash(hasher);
-                r.id.hash(hasher);
-                r.gen.hash(hasher);
-            },
-            // Streams: dict shape only; we do not pull stream data into
-            // the font identity hash (kept consistent with the cheap path).
-            Object::Stream { dict, .. } => {
-                9u8.hash(hasher);
-                let mut keys: Vec<&str> = dict.keys().map(|k| k.as_str()).collect();
-                keys.sort_unstable();
-                (keys.len() as u64).hash(hasher);
-                for k in keys {
-                    k.hash(hasher);
-                    if let Some(v) = dict.get(k) {
-                        Self::hash_pdf_object_deterministic(v, hasher);
-                    }
+                if let Some(place) = seen.get(r) {
+                    hasher.update([8]);
+                    hasher.update(place.to_le_bytes());
+                    return Some(());
                 }
+                if seen.len() >= Self::FONT_DIGEST_OBJECTS {
+                    return None;
+                }
+                seen.insert(*r, seen.len() as u32);
+                let target = self.load_object(*r).ok()?;
+                // An object that is there and does not parse is read as null.
+                if target.is_null() && self.unparsed.lock_or_recover().contains(&r.id) {
+                    return None;
+                }
+                self.digest_font_object(&target, Some(*r), depth + 1, seen, hasher)?;
             },
+            Object::Dictionary(dict) => {
+                hasher.update([7]);
+                self.digest_font_entries(dict, depth, seen, hasher)?;
+            },
+            Object::Stream { dict, body } => {
+                hasher.update([9]);
+                self.digest_font_entries(dict, depth, seen, hasher)?;
+                let known = at.and_then(|at| self.font_stream_digests.lock_or_recover().get(&at).copied());
+                let bytes = match known {
+                    Some(bytes) => bytes,
+                    None => Self::digest_font_stream(body)?,
+                };
+                if let Some(at) = at {
+                    self.font_stream_digests.lock_or_recover().insert(at, bytes);
+                }
+                hasher.update(bytes);
+            },
+        }
+        Some(())
+    }
+
+    /// The digest of a stream's bytes as they are stored, read in pieces: a
+    /// stream of any size is never held, and different data is stored as
+    /// different bytes. Kept out of the walk, whose every level would hold the
+    /// piece on the stack.
+    #[inline(never)]
+    fn digest_font_stream(body: &crate::object::StreamBody) -> Option<[u8; 32]> {
+        use sha2::Digest;
+        let mut hasher = sha2::Sha256::new();
+        let mut data = body.raw_reader().ok()?;
+        let mut piece = [0u8; 8192];
+        loop {
+            match std::io::Read::read(&mut data, &mut piece).ok()? {
+                0 => return Some(hasher.finalize().into()),
+                n => hasher.update(&piece[..n]),
+            }
         }
     }
 
-    fn font_identity_hash_cheap(font_obj: &Object) -> u64 {
+    fn digest_font_entries(
+        &self,
+        dict: &HashMap<String, Object>,
+        depth: usize,
+        seen: &mut HashMap<ObjectRef, u32>,
+        hasher: &mut sha2::Sha256,
+    ) -> Option<()> {
+        use sha2::Digest;
+        let mut keys: Vec<&String> = dict.keys().filter(|key| !Self::FONT_UNREAD.contains(&key.as_str())).collect();
+        keys.sort_unstable();
+        hasher.update((keys.len() as u64).to_le_bytes());
+        for key in keys {
+            hasher.update((key.len() as u64).to_le_bytes());
+            hasher.update(key.as_bytes());
+            self.digest_font_object(&dict[key], None, depth + 1, seen, hasher)?;
+        }
+        Some(())
+    }
+    // ── end pdf_manipulator patch ──
+
+    // ── pdf_manipulator patch: backport of upstream 0.3.81: a font's identity is its whole content ──
+    /// One value for the fonts of a page, each name with its font's identity.
+    /// `None` when a font has none, so that its set is neither kept nor served.
+    fn font_set_check(&self, entries: &[(&String, &Object)]) -> Option<u64> {
         use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-
-        if let Some(d) = font_obj.as_dict() {
-            // BaseFont: primary identity — unique per font within a document
-            if let Some(Object::Name(n)) = d.get("BaseFont") {
-                1u8.hash(&mut hasher);
-                n.hash(&mut hasher);
-            }
-            // Subtype: Type1, TrueType, Type0, CIDFontType0, CIDFontType2
-            if let Some(Object::Name(n)) = d.get("Subtype") {
-                2u8.hash(&mut hasher);
-                n.hash(&mut hasher);
-            }
-            // Encoding: hash inline name or presence of reference
-            if let Some(enc) = d.get("Encoding") {
-                3u8.hash(&mut hasher);
-                match enc {
-                    Object::Name(n) => n.hash(&mut hasher),
-                    Object::Reference(_) => b"enc_ref".hash(&mut hasher),
-                    Object::Dictionary(_) => b"enc_dict".hash(&mut hasher),
-                    _ => {},
-                }
-            }
-            // ToUnicode: hash content via reference or inline presence
-            if let Some(to_unicode) = d.get("ToUnicode") {
-                4u8.hash(&mut hasher);
-                if let Some(r) = to_unicode.as_reference() {
-                    r.id.hash(&mut hasher);
-                    r.gen.hash(&mut hasher);
-                }
-            }
-            // FontDescriptor: hash presence
-            if d.get("FontDescriptor").is_some() {
-                5u8.hash(&mut hasher);
-            }
-            // DescendantFonts: hash references for Type0 fonts
-            if let Some(Object::Array(arr)) = d.get("DescendantFonts") {
-                6u8.hash(&mut hasher);
-                for item in arr {
-                    if let Some(r) = item.as_reference() {
-                        r.id.hash(&mut hasher);
-                        r.gen.hash(&mut hasher);
-                    }
-                }
-            }
-            // #598: width metrics. Two non-subset fonts can share
-            // BaseFont + Subtype + Encoding yet ship different glyph widths —
-            // Standard-14 fonts may carry producer-specific /Widths overrides
-            // (§9.6.2.2), and differently-optimized embeds of the same named
-            // font diverge similarly. Without folding widths into the key,
-            // such fonts collide on the cross-document cache and the second
-            // document gets the first's advances. We hash the simple-font
-            // char range + width table and the Type0 default width. Only
-            // values present inline on this dict are reachable (this is a pure
-            // function over the font object); a referenced /Widths or the
-            // descendant CIDFont /W array falls back to the coarser key — an
-            // accepted, documented limitation, not a new regression.
-            if let Some(Object::Integer(first_char)) = d.get("FirstChar") {
-                7u8.hash(&mut hasher);
-                first_char.hash(&mut hasher);
-            }
-            if let Some(Object::Integer(last_char)) = d.get("LastChar") {
-                8u8.hash(&mut hasher);
-                last_char.hash(&mut hasher);
-            }
-            if let Some(Object::Array(widths)) = d.get("Widths") {
-                9u8.hash(&mut hasher);
-                (widths.len() as u64).hash(&mut hasher);
-                for w in widths {
-                    match w {
-                        Object::Integer(i) => i.hash(&mut hasher),
-                        // Bit-pattern hash so equal widths hash equally
-                        // (these are glyph advances, never NaN in practice).
-                        Object::Real(r) => r.to_bits().hash(&mut hasher),
-                        _ => 0u8.hash(&mut hasher),
-                    }
-                }
-            }
-            // Type0 default width, when present inline on the font dict.
-            if let Some(Object::Integer(dw)) = d.get("DW") {
-                10u8.hash(&mut hasher);
-                dw.hash(&mut hasher);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for (name, font_obj) in entries {
+            if let Some(font_ref) = font_obj.as_reference() {
+                name.as_str().hash(&mut h);
+                self.cached_font_identity_digest(font_ref)?.hash(&mut h);
             }
         }
-        hasher.finish()
+        Some(h.finish())
     }
+    // ── end pdf_manipulator patch ──
 
     /// Whether a font dictionary describes a font that is *document-local* and
     /// therefore must never be served from / inserted into the cross-document
@@ -23154,14 +22896,8 @@ impl PdfDocument {
         }
         let font = self.load_object(font_ref)?;
 
-        // Compute identity hash. For Type0 fonts this also
-        // resolves the descendant CIDFont and folds its
-        // /DW, /DW2, /W, /W2 into the key — otherwise two
-        // Type0 fonts whose top-level dicts have identical
-        // inline shape but whose CIDFonts ship different
-        // horizontal or vertical metrics would collide on
-        // the Layer 5/6 caches.
-        let id_hash = self.font_identity_hash_with_descendants(&font);
+        // A font without a digest is built for itself, and no other is taken for it.
+        let identity = self.cached_font_identity_digest(font_ref);
 
         // Type 3 fonts and subset fonts must not cross
         // PdfDocument boundaries via the global cache — their
@@ -23172,7 +22908,8 @@ impl PdfDocument {
 
         // Layer 5: Per-font identity cache — skip from_dict when a
         // structurally identical font was already parsed elsewhere.
-        let cached_identity_opt = self.font_identity_cache.lock_or_recover().get(&id_hash).cloned();
+        let cached_identity_opt =
+            identity.and_then(|identity| self.font_identity_cache.lock_or_recover().get(&identity).cloned());
         if let Some(cached) = cached_identity_opt {
             self.font_cache.lock_or_recover().put(font_ref, Arc::clone(&cached));
             return Ok(Some((cached, false)));
@@ -23181,9 +22918,9 @@ impl PdfDocument {
         // Layer 6: Global cross-document font cache — reuse fonts
         // parsed by previous PdfDocument instances in this process.
         // Skipped entirely for document-local fonts (#597).
-        if !is_document_local {
-            if let Some(cached) = crate::fonts::global_cache::global_font_cache_get(id_hash) {
-                self.font_identity_cache.lock_or_recover().put(id_hash, Arc::clone(&cached));
+        if let Some(identity) = identity.filter(|_| !is_document_local) {
+            if let Some(cached) = crate::host::caches::with(|e| e.font(identity)) {
+                self.font_identity_cache.lock_or_recover().put(identity, Arc::clone(&cached));
                 self.font_cache.lock_or_recover().put(font_ref, Arc::clone(&cached));
                 return Ok(Some((cached, false)));
             }
@@ -23195,10 +22932,12 @@ impl PdfDocument {
                 // Populate the document-level caches always; the
                 // global cross-document cache only for fonts that
                 // are safe to share across documents (#597).
-                if !is_document_local {
-                    crate::fonts::global_cache::global_font_cache_insert(id_hash, Arc::clone(&arc));
+                if let Some(identity) = identity {
+                    if !is_document_local {
+                        crate::host::caches::with(|e| e.put_font(identity, Arc::clone(&arc)));
+                    }
+                    self.font_identity_cache.lock_or_recover().put(identity, Arc::clone(&arc));
                 }
-                self.font_identity_cache.lock_or_recover().put(id_hash, Arc::clone(&arc));
                 self.font_cache.lock_or_recover().put(font_ref, Arc::clone(&arc));
                 Ok(Some((arc, false)))
             },
@@ -23380,20 +23119,8 @@ impl PdfDocument {
                     // spot-check is insufficient because it only guards one entry
                     // lets differing sibling fonts (F2, F3 …) slip through unchecked.
                     // Fixes the regression described in issue #408.
-                    let current_combined = {
-                        use std::hash::{Hash, Hasher};
-                        let mut h = std::collections::hash_map::DefaultHasher::new();
-                        for (name, font_obj) in &sorted_font_entries {
-                            if let Some(font_ref) = font_obj.as_reference() {
-                                if let Some(fh) = self.cached_font_identity_hash(font_ref) {
-                                    name.as_str().hash(&mut h);
-                                    fh.hash(&mut h);
-                                }
-                            }
-                        }
-                        h.finish()
-                    };
-                    if current_combined == check_hash {
+                    let current_combined = self.font_set_check(&sorted_font_entries);
+                    if current_combined == Some(check_hash) {
                         for (name, font_arc) in cached_set.iter() {
                             extractor.add_font_shared(name.clone(), Arc::clone(font_arc));
                         }
@@ -23508,20 +23235,8 @@ impl PdfDocument {
                 // name), so a hit requires every font in the Resources dict to match,
                 // not just one. This prevents false positives when pages reuse the
                 // same font key names with different per-page subsets.
-                if !all_from_cache {
-                    let combined_check_hash = {
-                        use std::hash::{Hash, Hasher};
-                        let mut h = std::collections::hash_map::DefaultHasher::new();
-                        for (name, font_obj) in &sorted_font_entries {
-                            if let Some(font_ref) = font_obj.as_reference() {
-                                if let Some(fh) = self.cached_font_identity_hash(font_ref) {
-                                    name.as_str().hash(&mut h);
-                                    fh.hash(&mut h);
-                                }
-                            }
-                        }
-                        h.finish()
-                    };
+                let check = (!all_from_cache).then(|| self.font_set_check(&sorted_font_entries)).flatten();
+                if let Some(combined_check_hash) = check {
                     let l4_set: Vec<(String, Arc<FontInfo>)> = font_set
                         .iter()
                         .filter(|(k, _)| !extractor_names_before.contains(k.as_str()))
@@ -31681,8 +31396,15 @@ mod tests {
     }
 
     // ========================================================================
-    // font_identity_hash_cheap tests
+    // font_identity_digest tests
     // ========================================================================
+
+    // ── pdf_manipulator patch: backport of upstream 0.3.81: a font's identity is its whole content ──
+    /// The identity of a font of a document that holds none of what it names.
+    fn font_key(font: &Object) -> Option<crate::fonts::global_cache::FontDigest> {
+        PdfDocument::from_bytes(build_minimal_pdf(b"")).unwrap().font_identity_digest(font)
+    }
+    // ── end pdf_manipulator patch ──
 
     #[test]
     fn test_font_identity_hash_same_font() {
@@ -31694,8 +31416,8 @@ mod tests {
         dict2.insert("BaseFont".to_string(), Object::Name("Helvetica".to_string()));
         dict2.insert("Subtype".to_string(), Object::Name("Type1".to_string()));
 
-        let hash1 = PdfDocument::font_identity_hash_cheap(&Object::Dictionary(dict1));
-        let hash2 = PdfDocument::font_identity_hash_cheap(&Object::Dictionary(dict2));
+        let hash1 = font_key(&Object::Dictionary(dict1));
+        let hash2 = font_key(&Object::Dictionary(dict2));
         assert_eq!(hash1, hash2);
     }
 
@@ -31707,14 +31429,14 @@ mod tests {
         let mut dict2 = std::collections::HashMap::new();
         dict2.insert("BaseFont".to_string(), Object::Name("Times-Roman".to_string()));
 
-        let hash1 = PdfDocument::font_identity_hash_cheap(&Object::Dictionary(dict1));
-        let hash2 = PdfDocument::font_identity_hash_cheap(&Object::Dictionary(dict2));
+        let hash1 = font_key(&Object::Dictionary(dict1));
+        let hash2 = font_key(&Object::Dictionary(dict2));
         assert_ne!(hash1, hash2);
     }
 
     #[test]
     fn test_font_identity_hash_null_object() {
-        let hash = PdfDocument::font_identity_hash_cheap(&Object::Null);
+        let hash = font_key(&Object::Null);
         // Should not panic, returns some hash
         let _ = hash;
     }
@@ -31752,8 +31474,8 @@ mod tests {
             ]),
         );
 
-        let hash_a = PdfDocument::font_identity_hash_cheap(&Object::Dictionary(a));
-        let hash_b = PdfDocument::font_identity_hash_cheap(&Object::Dictionary(b));
+        let hash_a = font_key(&Object::Dictionary(a));
+        let hash_b = font_key(&Object::Dictionary(b));
         assert_ne!(
             hash_a, hash_b,
             "#598: fonts with identical BaseFont but different /Widths must not collide"
@@ -31779,8 +31501,8 @@ mod tests {
             ]),
         );
         assert_eq!(
-            PdfDocument::font_identity_hash_cheap(&Object::Dictionary(c)),
-            PdfDocument::font_identity_hash_cheap(&Object::Dictionary(a2)),
+            font_key(&Object::Dictionary(c)),
+            font_key(&Object::Dictionary(a2)),
             "#598: identical fonts must still share a cache key"
         );
     }
@@ -33162,7 +32884,7 @@ mod tests {
     }
 
     // ========================================================================
-    // NEW COVERAGE TESTS — Batch 9: font_identity_hash_cheap
+    // NEW COVERAGE TESTS — Batch 9: font_identity_digest
     // ========================================================================
 
     #[test]
@@ -33173,7 +32895,7 @@ mod tests {
         let mut enc = std::collections::HashMap::new();
         enc.insert("Type".to_string(), Object::Name("Encoding".to_string()));
         font_dict.insert("Encoding".to_string(), Object::Dictionary(enc));
-        assert_ne!(PdfDocument::font_identity_hash_cheap(&Object::Dictionary(font_dict)), 0);
+        assert!(font_key(&Object::Dictionary(font_dict)).is_some());
     }
 
     #[test]
@@ -33181,7 +32903,7 @@ mod tests {
         let mut font_dict = std::collections::HashMap::new();
         font_dict.insert("BaseFont".to_string(), Object::Name("Helvetica".to_string()));
         font_dict.insert("Encoding".to_string(), Object::Reference(ObjectRef::new(99, 0)));
-        assert_ne!(PdfDocument::font_identity_hash_cheap(&Object::Dictionary(font_dict)), 0);
+        assert!(font_key(&Object::Dictionary(font_dict)).is_some());
     }
 
     #[test]
@@ -33189,11 +32911,11 @@ mod tests {
         let mut d1 = std::collections::HashMap::new();
         d1.insert("BaseFont".to_string(), Object::Name("Arial".to_string()));
         d1.insert("ToUnicode".to_string(), Object::Reference(ObjectRef::new(50, 0)));
-        let h1 = PdfDocument::font_identity_hash_cheap(&Object::Dictionary(d1));
+        let h1 = font_key(&Object::Dictionary(d1));
 
         let mut d2 = std::collections::HashMap::new();
         d2.insert("BaseFont".to_string(), Object::Name("Arial".to_string()));
-        let h2 = PdfDocument::font_identity_hash_cheap(&Object::Dictionary(d2));
+        let h2 = font_key(&Object::Dictionary(d2));
         assert_ne!(h1, h2);
     }
 
@@ -33206,16 +32928,14 @@ mod tests {
             "DescendantFonts".to_string(),
             Object::Array(vec![Object::Reference(ObjectRef::new(20, 0))]),
         );
-        assert_ne!(PdfDocument::font_identity_hash_cheap(&Object::Dictionary(d)), 0);
+        assert!(font_key(&Object::Dictionary(d)).is_some());
     }
 
     // Regression: two same-named, non-embedded simple fonts whose /Encoding are
     // REFERENCES to different /Differences arrays must not share an identity
-    // hash. The cheap hash folds only a constant marker for a referenced
-    // /Encoding, so without folding the referenced encoding's CONTENT they
-    // collide and the second font decodes through the first's /Differences (a
-    // substitution-cipher scramble). font_identity_hash_with_descendants must
-    // distinguish them.
+    // hash: without the referenced encoding's CONTENT they collide and the
+    // second font decodes through the first's /Differences (a
+    // substitution-cipher scramble). font_identity_digest must distinguish them.
     #[test]
     fn test_font_identity_hash_folds_referenced_encoding_differences() {
         let doc = PdfDocument::from_bytes(build_minimal_pdf(b"")).unwrap();
@@ -33244,14 +32964,14 @@ mod tests {
             Object::Dictionary(f)
         };
 
-        let h100 = doc.font_identity_hash_with_descendants(&font(100));
-        let h101 = doc.font_identity_hash_with_descendants(&font(101));
+        let h100 = doc.font_identity_digest(&font(100));
+        let h101 = doc.font_identity_digest(&font(101));
         assert_ne!(h100, h101, "fonts with different referenced /Differences must not collide");
 
         // Two fonts pointing at the SAME encoding object still dedup.
         assert_eq!(
-            doc.font_identity_hash_with_descendants(&font(100)),
-            doc.font_identity_hash_with_descendants(&font(100)),
+            doc.font_identity_digest(&font(100)),
+            doc.font_identity_digest(&font(100)),
         );
     }
 

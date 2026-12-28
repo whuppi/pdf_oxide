@@ -317,3 +317,5 @@ mod caller_face_reads;
 mod unreadable_page;
 #[cfg(feature = "rendering")]
 mod borrowed_map;
+#[cfg(feature = "rendering")]
+mod font_identity;

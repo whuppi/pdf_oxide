@@ -24,7 +24,7 @@
 
 use crate::cache::MutexExt;
 use crate::fonts::cmap::{CMap, CMapKey};
-use crate::fonts::global_cache::FifoFontCache;
+use crate::fonts::global_cache::{FifoFontCache, FontDigest};
 use crate::host::font_env::FontEnv;
 use crate::fonts::FontInfo;
 use crate::host::font_budget::{ByteCache, CMAP_CACHE_BYTES, GLOBAL_FONT_BYTES};
@@ -65,14 +65,14 @@ impl EngineCaches {
     }
 
     /// The parsed font cached under `identity_hash`.
-    pub(crate) fn font(&self, identity_hash: u64) -> Option<Arc<FontInfo>> {
-        self.fonts.borrow().get(identity_hash)
+    pub(crate) fn font(&self, identity: FontDigest) -> Option<Arc<FontInfo>> {
+        self.fonts.borrow().get(identity)
     }
 
-    /// Keeps `font` under `identity_hash`, evicting the oldest fonts until it
+    /// Keeps `font` under `identity`, evicting the oldest fonts until it
     /// fits; a font larger than the whole budget is not kept.
-    pub(crate) fn put_font(&self, identity_hash: u64, font: Arc<FontInfo>) {
-        self.fonts.borrow_mut().insert(identity_hash, font);
+    pub(crate) fn put_font(&self, identity: FontDigest, font: Arc<FontInfo>) {
+        self.fonts.borrow_mut().insert(identity, font);
     }
 
     pub(crate) fn clear_fonts(&self) {

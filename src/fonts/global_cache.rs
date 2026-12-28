@@ -40,6 +40,22 @@ use crate::host::font_budget::ByteCache;
 // ── end pdf_manipulator patch ──
 use std::sync::Arc;
 
+// ── pdf_manipulator patch: backport of upstream 0.3.81: a font's identity is its whole content ──
+/// The SHA-256 digest of everything a font is built from: its full identity, so
+/// a cached font is only ever served for a font with the same content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct FontDigest(pub(crate) [u8; 32]);
+
+impl From<u64> for FontDigest {
+    /// The key of a caller's own hash, which is no digest.
+    fn from(hash: u64) -> Self {
+        let mut key = [0; 32];
+        key[..8].copy_from_slice(&hash.to_be_bytes());
+        Self(key)
+    }
+}
+// ── end pdf_manipulator patch ──
+
 // ── pdf_manipulator patch: the cache is bounded by the bytes its fonts take, not by their number ──
 /// A bounded font cache with FIFO eviction, charged by the bytes each font
 /// takes ([`font_bytes`]).
@@ -48,7 +64,7 @@ use std::sync::Arc;
 /// rather than LRU; the cache is correctness-neutral (a miss just re-parses the
 /// same font to the same result), so the policy only affects memory/perf.
 pub(crate) struct FifoFontCache {
-    fonts: ByteCache<u64, Arc<FontInfo>>,
+    fonts: ByteCache<FontDigest, Arc<FontInfo>>,
 }
 
 impl FifoFontCache {
@@ -56,14 +72,14 @@ impl FifoFontCache {
         Self { fonts: ByteCache::fifo(max_bytes) }
     }
 
-    pub(crate) fn get(&self, key: u64) -> Option<Arc<FontInfo>> {
-        self.fonts.peek(&key).map(Arc::clone)
+    pub(crate) fn get(&self, key: impl Into<FontDigest>) -> Option<Arc<FontInfo>> {
+        self.fonts.peek(&key.into()).map(Arc::clone)
     }
 
     /// Keeps `font` under `key`, evicting the oldest fonts until it fits; a
     /// font larger than the whole budget is not kept.
-    pub(crate) fn insert(&mut self, key: u64, font: Arc<FontInfo>) {
-        self.fonts.put(key, font);
+    pub(crate) fn insert(&mut self, key: impl Into<FontDigest>, font: Arc<FontInfo>) {
+        self.fonts.put(key.into(), font);
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -101,7 +117,7 @@ pub fn global_font_cache_get(identity_hash: u64) -> Option<Arc<FontInfo>> {
     // Concurrent read lock; on poison (another thread panicked) skip the cache
     // rather than propagating the panic — font loading should still work.
     // ── pdf_manipulator patch: the executor's cache ──
-    caches::with(|e| e.font(identity_hash))
+    caches::with(|e| e.font(identity_hash.into()))
     // ── end pdf_manipulator patch ──
 }
 
@@ -112,7 +128,7 @@ pub fn global_font_cache_get(identity_hash: u64) -> Option<Arc<FontInfo>> {
 /// in other documents will get a cache hit.
 pub fn global_font_cache_insert(identity_hash: u64, font: Arc<FontInfo>) {
     // ── pdf_manipulator patch: the executor's cache ──
-    caches::with(|e| e.put_font(identity_hash, font));
+    caches::with(|e| e.put_font(identity_hash.into(), font));
     // ── end pdf_manipulator patch ──
 }
 
