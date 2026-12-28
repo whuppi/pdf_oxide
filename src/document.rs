@@ -3032,6 +3032,56 @@ impl PdfDocument {
         Ok(out)
     }
 
+    // ── pdf_manipulator patch: a page the reader never shows is not redacted around ──
+    /// Whether each page of the tree is read under a number of its own, below
+    /// `count`: whether its place among all pages is the number a reader finds it
+    /// by, which passes over a group by the count the group states. Where a count
+    /// is wrong a page can be in the file and under no number.
+    pub(crate) fn every_page_is_shown(&self, count: usize, cancel: &crate::cancel::CancelCheck) -> Result<bool> {
+        if self.all_page_refs_cancellable(cancel)?.len() > count {
+            return Ok(false);
+        }
+        let catalog = self.catalog()?;
+        let Some(root) = catalog.as_dict().and_then(|c| c.get("Pages")).and_then(|p| p.as_reference()) else {
+            return Ok(true);
+        };
+        // Each group being walked: its kids still to come, the number after it as
+        // it states it, and the number its pages end before.
+        let mut inside: Vec<(std::vec::IntoIter<ObjectRef>, Option<usize>, usize)> = vec![(vec![root].into_iter(), None, usize::MAX)];
+        let mut visited: HashSet<ObjectRef> = HashSet::new();
+        let (mut number, mut place) = (0usize, 0usize);
+        while let Some((kids, after, end)) = inside.last_mut() {
+            let (after, end) = (*after, *end);
+            let Some(kid) = kids.next() else {
+                number = after.unwrap_or(number);
+                inside.pop();
+                continue;
+            };
+            cancel.check()?;
+            if !visited.insert(kid) {
+                continue;
+            }
+            let node = self.load_object(kid)?;
+            let Some(dict) = node.as_dict() else { continue };
+            let Some(kids) = dict.get("Kids").and_then(|k| k.as_array()) else {
+                if dict.get("Type").and_then(|t| t.as_name()) != Some("Pages") {
+                    if number != place || number >= end {
+                        return Ok(false);
+                    }
+                    number += 1;
+                    place += 1;
+                }
+                continue;
+            };
+            let states = dict.get("Count").and_then(|c| c.as_integer()).and_then(|c| usize::try_from(c).ok());
+            let after = states.filter(|&c| c > 0 && inside.len() > 1).map(|c| number.saturating_add(c));
+            let kids: Vec<ObjectRef> = kids.iter().filter_map(|k| k.as_reference()).collect();
+            inside.push((kids.into_iter(), after, after.map_or(end, |after| after.min(end))));
+        }
+        Ok(true)
+    }
+    // ── end pdf_manipulator patch ──
+
     // ── pdf_manipulator patch: an object that does not parse is no null page ──
     /// The error of the page [`all_page_refs`](Self::all_page_refs) leaves out:
     /// a kid of the page tree that is in the file and does not parse. One written
@@ -6006,10 +6056,20 @@ impl PdfDocument {
         }
         let checked = match self.pages_beside_freed_kids(pages_ref)? {
             Some(pages) => pages,
-            None => self.page_count_its_kids_bear_out(pages_dict, count as usize)?,
+            None => self.page_count_its_kids_bear_out(pages_ref, pages_dict, count as usize)?,
         };
         Ok(*self.checked_page_count.get_or_init(|| checked))
         // ── end pdf_manipulator patch ──
+    }
+
+    /// The pages a kid of the page tree says it holds: one for a page, and for a
+    /// group the larger of its count and the kids it lists.
+    fn pages_a_kid_says(&self, kid: &Object) -> usize {
+        let node = kid.as_reference().and_then(|r| self.load_object(r).ok());
+        let Some(dict) = node.as_ref().and_then(|n| n.as_dict()) else { return 1 };
+        let Some(listed) = dict.get("Kids") else { return 1 };
+        let counted = dict.get("Count").and_then(|c| c.as_integer()).map_or(0, |c| c.max(0) as usize);
+        counted.max(listed.as_array().map_or(0, |kids| kids.len()))
     }
 
     // ── pdf_manipulator patch: backport of upstream 0.3.81: a page tree that counts too few keeps its pages ──
@@ -6019,26 +6079,37 @@ impl PdfDocument {
     /// pages past it, and a save would drop them; the answer is never less than
     /// `count`, and is worked out once. A count that is the number of kids is
     /// not checked, nor one above it under a root of more than 64 kids.
-    fn page_count_its_kids_bear_out(&self, root: &HashMap<String, Object>, count: usize) -> Result<usize> {
+    fn page_count_its_kids_bear_out(&self, at: ObjectRef, root: &HashMap<String, Object>, count: usize) -> Result<usize> {
         let kids = root.get("Kids").and_then(|k| k.as_array()).map_or(&[][..], |k| k.as_slice());
         // Loading every kid is a read of the source for each, so an ordinary
-        // tree must not pay it: a count that is the number of kids is believed,
-        // and so is a larger one under a root too wide to load for a check. A
+        // tree must not pay it: a larger count is believed under a root too wide
+        // to load for a check. A count that is the number of kids is believed
+        // when the first and the last of them hold one page each, and those that
+        // stand in the file beside the root, which cost no read of their own. A
+        // group elsewhere is not seen here; a save still writes its pages. A
         // count below the number of kids is always checked.
-        if kids.len() == count || (count > kids.len() && kids.len() > Self::MOST_KIDS_LOADED) {
+        if count > kids.len() && kids.len() > Self::MOST_KIDS_LOADED {
             return Ok(count);
+        }
+        if count == kids.len() {
+            const BLOCK: u64 = 64 * 1024;
+            let block = |id: u32| self.xref.get(id).filter(|e| e.in_use && e.entry_type == crate::xref::XRefEntryType::Uncompressed).map(|e| e.offset / BLOCK);
+            let beside = block(at.id);
+            let mut looked = kids
+                .iter()
+                .enumerate()
+                .filter(|(i, kid)| *i == 0 || i + 1 == kids.len() || (beside.is_some() && kid.as_reference().and_then(|r| block(r.id)) == beside))
+                .take(Self::MOST_KIDS_LOADED)
+                .map(|(_, kid)| kid)
+                .chain(kids.last());
+            if looked.all(|kid| self.pages_a_kid_says(kid) == 1) {
+                return Ok(count);
+            }
         }
         let mut below = 0usize;
         for kid in kids {
             crate::cancel::poll()?;
-            let node = kid.as_reference().and_then(|r| self.load_object(r).ok());
-            let held = match node.as_ref().and_then(|n| n.as_dict()) {
-                Some(dict) if dict.contains_key("Kids") => {
-                    dict.get("Count").and_then(|c| c.as_integer()).map_or(0, |c| c.max(0) as usize)
-                },
-                _ => 1,
-            };
-            below = below.saturating_add(held);
+            below = below.saturating_add(self.pages_a_kid_says(kid));
         }
         let checked = if below > count {
             log::warn!("/Count {count} is less than the {below} pages its kids hold, counting the tree");

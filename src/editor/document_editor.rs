@@ -1001,6 +1001,11 @@ pub struct DocumentEditor {
     // ── end pdf_manipulator patch ──
     /// Number of pages in original document
     original_page_count: usize,
+    // ── pdf_manipulator patch: a page the reader never shows is not redacted around ──
+    /// Whether every page of the source is shown under a number, once a redaction
+    /// asked.
+    pages_all_shown: Option<bool>,
+    // ── end pdf_manipulator patch ──
     /// Track if document has been modified
     edit: EditState,
     /// Modified page content (page_index → new structure, full replacement)
@@ -1171,6 +1176,7 @@ impl DocumentEditor {
             modified_info: _,
             page_order: _,
             original_page_count: _,
+            pages_all_shown: _,
             edit: _,
             modified_content: _,
             overlay_additions: _,
@@ -1214,6 +1220,7 @@ impl DocumentEditor {
             ("modified_info", IncrementalClass::Carried.name(), "written as the append's /Info object (build_info_object)"),
             ("page_order", IncrementalClass::Refused.name(), "'pages were removed or reordered' (the identity check)"),
             ("original_page_count", IncrementalClass::Source.name(), "the page count at open; the identity check compares against it"),
+            ("pages_all_shown", IncrementalClass::Cache.name(), "a fact of the source, asked by a redaction, which is refused"),
             ("edit", IncrementalClass::Cache.name(), "a dirty flag and a reading for the save; the append writes what is staged"),
             ("modified_content", IncrementalClass::Refused.name(), "'page content was drawn, erased or rebuilt'"),
             ("overlay_additions", IncrementalClass::Refused.name(), "'page content was drawn, erased or rebuilt'; no editor call stages it today"),
@@ -1603,6 +1610,7 @@ impl DocumentEditor {
             modified_info: None,
             page_order,
             original_page_count: page_count,
+            pages_all_shown: None,
             edit: EditState::default(),
             modified_content: JournalMap::new(),
             overlay_additions: JournalMap::new(),
@@ -1664,6 +1672,7 @@ impl DocumentEditor {
             modified_info: None,
             page_order,
             original_page_count: page_count,
+            pages_all_shown: None,
             edit: EditState::default(),
             modified_content: JournalMap::new(),
             overlay_additions: JournalMap::new(),
@@ -1729,6 +1738,7 @@ impl DocumentEditor {
             modified_info: None,
             page_order,
             original_page_count: page_count,
+            pages_all_shown: None,
             edit: EditState::default(),
             modified_content: JournalMap::new(),
             overlay_additions: JournalMap::new(),
@@ -1922,6 +1932,7 @@ impl DocumentEditor {
             source_path: _,
             source_fields: _,
             original_page_count: _,
+            pages_all_shown: _,
             checkpoint: _,
             // What watermark calls share is checked against the staged
             // objects before use, so an undone step leaves nothing to restore.
@@ -2706,7 +2717,8 @@ impl DocumentEditor {
     ) -> Result<usize> {
         // A page that does not parse is never left out.
         source_doc.refuse_a_lost_page(cancel)?;
-        let source_page_count = source_doc.page_count()?;
+        // The pages past the count come too: the whole file is asked for.
+        let source_page_count = source_doc.page_count()?.max(source_doc.all_page_refs_cancellable(cancel)?.len());
         let pages: Vec<usize> = (0..source_page_count).collect();
         self.merge_pages_from_document_cancellable(source_doc, &pages, cancel)
     }
@@ -5866,6 +5878,28 @@ impl DocumentEditor {
     }
     // ── end pdf_manipulator patch ──
 
+    // ── pdf_manipulator patch: a page past the count is written too ──
+    /// The pages the tree holds beyond the count it states, after the last page.
+    /// No number shows them, so a save of the whole document that left them out
+    /// would lose them without a word. Once a page of the source was taken out, the
+    /// caller has chosen what the file holds: a page they never saw is not added.
+    fn pages_past_the_count(&self, cancel: &crate::cancel::CancelCheck) -> Result<std::ops::Range<usize>> {
+        let mut listed = vec![false; self.original_page_count];
+        for slot in &self.page_order {
+            cancel.check()?;
+            if let PageKey::Source(page) = slot.key() {
+                if let Some(seen) = listed.get_mut(page) {
+                    *seen = true;
+                }
+            }
+        }
+        if self.edit.is_extracting() || listed.contains(&false) {
+            return Ok(0..0);
+        }
+        Ok(self.original_page_count..self.source.all_page_refs_cancellable(cancel)?.len())
+    }
+    // ── end pdf_manipulator patch ──
+
     /// Write a full rewrite of the PDF to a generic writer.
     // ── pdf_manipulator patch: pub(crate) + PositionedWrite output ──
     // Visibility (pub(crate) for dispatch) AND the output type: the
@@ -5918,11 +5952,15 @@ impl DocumentEditor {
                 .as_dict()
                 .and_then(|d| d.get("ID"))
                 .is_some_and(crate::host::file_id::usable);
+        let numbered = self.page_order.len();
+        let past = self.pages_past_the_count(cancel)?;
+        self.page_order.extend(past.map(PageSlot::source));
         let result = self.write_full_to_writer_allocating(
             &mut crate::host::positioned_write::DigestWriter::new(writer, hash_output),
             options,
             cancel,
         );
+        self.page_order.truncate(numbered);
         self.next_object_id = next_object_id;
         result
     }
@@ -13112,6 +13150,7 @@ impl DocumentEditor {
         // ── end pdf_manipulator patch ──
         // ── pdf_manipulator patch: every page with a queued mark or a /Redact annotation ──
         // Every page with a queued mark or a /Redact annotation is applied.
+        self.refuse_redacting_beside_an_unseen_page(cancel)?;
         let mut pages: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
         for src in 0..self.source.page_count()? {
             cancel.check()?;
@@ -13156,6 +13195,24 @@ impl DocumentEditor {
         self.name_text_elsewhere(&mut total)?;
         Ok(total)
     }
+
+    // ── pdf_manipulator patch: a page the reader never shows is not redacted around ──
+    /// `Err` when the file holds a page that no number shows. What a caller
+    /// searched and redacted leaves that page as it is, and a save writes it: the
+    /// text that was to go would be in the output.
+    fn refuse_redacting_beside_an_unseen_page(&mut self, cancel: &crate::cancel::CancelCheck) -> Result<()> {
+        if self.pages_all_shown.is_none() {
+            let shown = self.source.every_page_is_shown(self.original_page_count, cancel)?;
+            self.pages_all_shown = Some(shown);
+        }
+        if self.pages_all_shown == Some(false) {
+            return Err(Error::Unsupported(
+                "redaction: the file holds a page that it does not count, so no page number shows it; it cannot be redacted, and a save would keep its text".to_string(),
+            ));
+        }
+        Ok(())
+    }
+    // ── end pdf_manipulator patch ──
 
     /// Destructively apply queued redactions (programmatic rectangles +
     /// source `/Redact` annotations) for a single source page. Shared by
@@ -13380,6 +13437,7 @@ impl DocumentEditor {
         opts: &crate::redaction::RedactionOptions,
         cancel: &crate::cancel::CancelCheck,
     ) -> Result<crate::redaction::RedactionReport> {
+        self.refuse_redacting_beside_an_unseen_page(cancel)?;
         use crate::redaction::{RedactionRegion, RegionSet};
 
         if page >= self.current_page_count() {

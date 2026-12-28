@@ -319,3 +319,4 @@ mod unreadable_page;
 mod borrowed_map;
 #[cfg(feature = "rendering")]
 mod font_identity;
+mod root_count;
