@@ -415,6 +415,12 @@ impl FontInfo {
         } else {
             let _ = self.truetype_cmap.set(None);
         }
+        // ── pdf_manipulator patch: a font that borrows a map decodes for itself ──
+        // What its codes read as was decided without this map, and a clone shares
+        // those answers with the font it was made from, which every document of
+        // the executor may hold: this font starts with none, of its own.
+        self.type0_unicode_memo = Default::default();
+        // ── end pdf_manipulator patch ──
     }
 
     /// Check if a TrueType cmap is available (either already extracted or extractable).

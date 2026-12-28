@@ -315,3 +315,5 @@ mod form_images_reread;
 #[cfg(feature = "rendering")]
 mod caller_face_reads;
 mod unreadable_page;
+#[cfg(feature = "rendering")]
+mod borrowed_map;
