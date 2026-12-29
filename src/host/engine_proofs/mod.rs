@@ -245,6 +245,8 @@ mod stream_head;
 mod support;
 mod table_rulings;
 mod text_dense_baseline;
+#[cfg(feature = "extract")]
+mod text_known_widths;
 #[cfg(feature = "rendering")]
 mod text_render_modes;
 mod text_search_agree;

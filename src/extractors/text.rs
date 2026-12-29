@@ -5189,7 +5189,9 @@ impl<'doc> TextExtractor<'doc> {
                 // ── pdf_manipulator patch: a font the page names is read when its content selects it ──
                 .font_named(&current.font_name)
                 // ── end pdf_manipulator patch ──
-                .map(|f| f.has_explicit_widths())
+                // ── pdf_manipulator patch: the widths of a standard face are known, not guessed ──
+                .map(|f| f.has_explicit_widths() || f.has_standard_widths())
+                // ── end pdf_manipulator patch ──
                 .unwrap_or(true);
             let space_gap = corrected_space_gap(
                 gap,

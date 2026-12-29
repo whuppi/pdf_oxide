@@ -306,6 +306,11 @@ impl Clone for InkMemo {
 }
 
 impl FontInfo {
+    /// Whether the file embeds a program for the font, one that loaded or not.
+    pub(crate) fn embeds_a_program(&self) -> bool {
+        self.embedded_font_data.is_some() || self.ink.unread_program
+    }
+
     /// The embedded Type 1 program, read once; `None` when the font embeds no
     /// program or another kind of one.
     pub(crate) fn type1_program(&self) -> Option<Result<&Type1Program, Unreadable>> {

@@ -4679,6 +4679,25 @@ impl FontInfo {
         self.widths.is_some() || self.cid_widths.is_some() || self.has_explicit_dw
     }
 
+    // ── pdf_manipulator patch: the widths of a standard face are known, not guessed ──
+    /// Whether every advance of the font is one the reader knows: a standard 14
+    /// font, by its name or a core face's with the same metrics, that brings
+    /// neither `/Widths` nor a program of its own (ISO 32000-1:2008 9.6.2.2). A
+    /// box measured by such advances ends where the text ends. A `/Differences`
+    /// name the metrics do not hold leaves its code a guess, and the font with
+    /// it.
+    pub(crate) fn has_standard_widths(&self) -> bool {
+        !self.has_explicit_widths()
+            && !self.embeds_a_program()
+            && self.width_assumed_from_name(0x20).is_some()
+            && self.diff_glyph_names.iter().all(|(&code, name)| {
+                let known = glyph_name_to_unicode(name).is_some()
+                    || self.symbol_font_named_char(u32::from(code)).is_some();
+                name == ".notdef" || (known && self.width_assumed_from_name(u16::from(code)).is_some())
+            })
+    }
+    // ── end pdf_manipulator patch ──
+
     /// Check if this font is likely italic based on the font name.
     ///
     /// This is a heuristic check looking for "Italic" or "Oblique" in the font name.
