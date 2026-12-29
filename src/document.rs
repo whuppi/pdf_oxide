@@ -4909,7 +4909,12 @@ impl PdfDocument {
         };
 
         let mut dict = match crate::parser::parse_object_with::<N>(&window.buf[content_start..keyword]) {
-            Ok((rest, Object::Dictionary(d))) if rest.iter().all(|&b| is_space(b)) => d,
+            // A comment there is white space (7.2.3).
+            Ok((rest, Object::Dictionary(d)))
+                if crate::lexer::skip_ws(rest).is_ok_and(|(rest, _)| rest.iter().all(|&b| is_space(b))) =>
+            {
+                d
+            },
             Err(nom::Err::Failure(e)) if e.code == crate::parser::PAST_LIMIT => {
                 return Err(crate::host::heap::past_limit());
             },

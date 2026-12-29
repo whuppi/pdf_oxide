@@ -317,6 +317,7 @@ mod form_images_reread;
 mod caller_face_reads;
 mod new_numbers;
 mod unread_rows;
+mod stream_comment;
 mod unparsed_object;
 mod unreadable_page;
 #[cfg(feature = "rendering")]

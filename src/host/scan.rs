@@ -636,8 +636,9 @@ fn object_end<R: ReadAt>(r: &mut R, from: u64) -> Result<u64> {
 enum Head {
     /// The object, whole.
     Whole(Object),
-    /// A stream: its dictionary, its data not read.
-    Stream(HashMap<String, Object>),
+    /// A stream: its dictionary, and the bytes up to the end of its keyword; its data
+    /// is not read.
+    Stream(HashMap<String, Object>, usize),
     /// More bytes are needed, or the bytes are not an object.
     Short(Error),
 }
@@ -668,12 +669,13 @@ fn parse_head(buf: &[u8], complete: bool) -> Head {
             let Object::Dictionary(dict) = dict else {
                 return short("failed to parse object: not a dictionary".to_string());
             };
-            let tail = remaining.iter().take_while(|b| is_space(**b)).count();
-            if !complete && remaining.len() - tail < b"stream".len() {
+            // A comment may stand before the keyword, and may run past the bytes read.
+            let after = crate::lexer::skip_ws(remaining).map_or(remaining, |(after, _)| after);
+            if !complete && after.len() < b"stream".len() {
                 return short("the object runs past the bytes read".to_string());
             }
             match token(remaining) {
-                Ok((_, Token::StreamStart)) => Head::Stream(dict),
+                Ok((data, Token::StreamStart)) => Head::Stream(dict, buf.len() - data.len()),
                 _ => Head::Whole(Object::Dictionary(dict)),
             }
         },
@@ -703,13 +705,14 @@ pub(crate) fn load_object<R: ReadAt>(r: &mut R, offset: u64) -> Result<Object> {
         let complete = n < len || offset + n as u64 >= to;
         match parse_head(&buf, complete) {
             Head::Whole(object) => return Ok(object),
-            Head::Stream(dict) => {
+            Head::Stream(dict, head) => {
                 let object_stream =
                     dict.get("Type").and_then(|t| t.as_name()) == Some("ObjStm");
                 if !object_stream {
                     return Ok(Object::stream(dict, Vec::new()));
                 }
-                let end = object_end(r, offset)?;
+                // A comment before the keyword may say `endobj`.
+                let end = object_end(r, offset + head as u64)?;
                 let mut content = vec![0u8; (end - offset) as usize];
                 let n = r.read_at(offset, &mut content)?;
                 content.truncate(n);

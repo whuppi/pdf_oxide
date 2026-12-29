@@ -116,7 +116,9 @@ fn comment(input: &[u8]) -> IResult<&[u8], ()> {
 ///
 /// This is used before parsing each token to handle arbitrary
 /// amounts of whitespace and comments between tokens.
-fn skip_ws(input: &[u8]) -> IResult<&[u8], &[u8]> {
+// ── pdf_manipulator patch: a comment before `stream` is white space ──
+pub(crate) fn skip_ws(input: &[u8]) -> IResult<&[u8], &[u8]> {
+    // ── end pdf_manipulator patch ──
     let mut remaining = input;
 
     loop {
