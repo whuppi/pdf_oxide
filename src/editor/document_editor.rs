@@ -3031,7 +3031,7 @@ impl DocumentEditor {
             let new_id = self.allocate_object_id();
             id_map.insert(r.id, new_id);
             out.push((new_id, r.id));
-            Self::push_walk_refs(&doc.load_object(r)?, &mut pending);
+            Self::push_walk_refs(&doc.load_to_write(r)?, &mut pending);
         }
         Ok(())
     }
@@ -4413,7 +4413,7 @@ impl DocumentEditor {
     /// `collect_reachable_ids`'s graph walk just above, which only inspects
     /// references and never emits bytes.
     fn load_source_object(&self, r: ObjectRef) -> Result<Object> {
-        self.source.load_object(r)
+        self.source.load_to_write(r)
     }
 
     /// The object `r` as the session holds it: a staged one, else the

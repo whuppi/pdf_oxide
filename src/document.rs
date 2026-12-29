@@ -3302,6 +3302,27 @@ impl PdfDocument {
         }))
     }
 
+    /// Object `r` for a file that is being written. One that is in the source and does
+    /// not parse is null to every reader; written as null it would be gone, so here
+    /// it is an error.
+    pub(crate) fn load_to_write(&self, r: ObjectRef) -> Result<Object> {
+        let object = self.load_object(r)?;
+        if object.is_null() && self.unparsed.lock_or_recover().contains(&r.id) {
+            // A member of an object stream stands where the stream does, and one the
+            // table does not list where its own header is.
+            let holder = self.container_stream_of(r.id).unwrap_or(r.id);
+            let at = match self.xref.get(holder) {
+                Some(entry) => entry.offset,
+                None => self.scan_for_object(r)?,
+            };
+            return Err(Error::ParseError {
+                offset: usize::try_from(at).unwrap_or(usize::MAX),
+                reason: format!("object {r} is in the file and does not parse"),
+            });
+        }
+        Ok(object)
+    }
+
     /// `Err` with the error of a page left out of the list, if there is one.
     pub(crate) fn refuse_a_lost_page(&self, cancel: &crate::cancel::CancelCheck) -> Result<()> {
         self.lost_page(cancel)?.map_or(Ok(()), Err)

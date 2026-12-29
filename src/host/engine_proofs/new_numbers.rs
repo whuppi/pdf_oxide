@@ -211,15 +211,18 @@ fn an_object_the_table_does_not_list_is_written() {
     }
 }
 
-/// One that does not read is null to every reader, and a save says no more than
-/// that: the page is there and shows nothing. A page itself is never left out.
+/// One that does not parse is null to every reader and an error to a save that
+/// needs it, as a listed one is: written as null it would be lost. A page itself
+/// is never left out.
 #[test]
-fn an_unlisted_object_that_does_not_read_is_null_and_a_page_is_an_error() {
+fn an_unlisted_object_that_does_not_parse_is_an_error_and_so_is_a_page() {
     let _lane = crate::host::engine_state::EngineState::new();
     let broken = b"9 0 obj\n<< /Length (( >>\nendobj\n";
     let pdf = unlisted(9, broken);
-    let out = save(&mut edited(&pdf), &SaveOptions::full_rewrite()).expect("saves as before");
-    assert_sound("an unlisted object does not read", Ok(out), &["one", ""], "");
+    assert_eq!(PdfDocument::from_bytes(pdf.clone()).expect("opens").extract_text(1).expect("reads").trim(), "", "null to a reader");
+    let at = pdf.windows(broken.len()).position(|w| w == broken).expect("the object");
+    let refused = save(&mut edited(&pdf), &SaveOptions::full_rewrite()).expect_err("saved without the object").to_string();
+    assert!(refused.contains(&format!("at byte {at}: object 9 0 R is in the file")), "{refused}");
     let mut pdf = file("", "", "9 0 R");
     let table = pdf.windows(10).rposition(|w| w == b"xref\n0 8\n0").expect("a table");
     let end = pdf.windows(9).rposition(|w| w == b"startxref").expect("an end");
